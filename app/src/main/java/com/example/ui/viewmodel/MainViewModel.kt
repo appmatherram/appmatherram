@@ -32,6 +32,7 @@ import com.example.data.repository.ReceptionRepository
 import com.example.data.repository.StaffAccessResult
 import com.example.data.repository.UserRepository
 import com.example.data.sync.OfflineSyncWorker
+import com.example.data.sync.DriveDeletionWorker
 import com.example.data.sync.SystemHealthUiState
 import com.example.domain.catalog.CodeInterpreter
 import com.example.domain.catalog.LocalProductComparator
@@ -617,6 +618,7 @@ class MainViewModel(
         }
         viewModelScope.launch {
             _isPruningStorage.value = true
+            appContext?.let { DriveDeletionWorker.schedule(it) }
             userRepository.pruneDatabaseStorage().fold(
                 onSuccess = { summary ->
                     showMessage(summary)
@@ -2814,8 +2816,8 @@ class MainViewModel(
         }
         viewModelScope.launch {
             operationsRepository.deleteUnstartedInvoice(actor, invoiceId, reason).fold(
-                onSuccess = {
-                    showMessage("Factura eliminada correctamente.")
+                onSuccess = { pending ->
+                    showMessage(if (pending) "Factura eliminada. Archivos de Drive pendientes de eliminar." else "Factura eliminada correctamente.")
                     if (_activeInvoiceId.value == invoiceId) _activeInvoiceId.value = null
                 },
                 onFailure = { showMessage(toUserFacingErrorMessage(it, "No se pudo eliminar la factura.")) },
@@ -2857,9 +2859,11 @@ class MainViewModel(
                         res.driveRowsDeleted > 0 -> " y ${res.driveRowsDeleted} referencia(s) de archivo limpiadas"
                         else -> ""
                     }
-                    val warnNote = if (res.driveErrors.isNotEmpty()) {
-                        " (aviso Drive: ${res.driveErrors.first()})"
-                    } else ""
+                    val warnNote = when {
+                        res.drivePending -> " (archivos de Drive pendientes de eliminar)"
+                        res.driveErrors.isNotEmpty() -> " (aviso Drive: ${res.driveErrors.first()})"
+                        else -> ""
+                    }
                     showMessage("Recepción ${invoice.folio} eliminada$fileNote$warnNote.")
                     loadSystemHealthMetrics(force = true)
                     onResult(true)

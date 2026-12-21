@@ -274,19 +274,28 @@ export async function downloadPrivateFileFromDrive(driveFileId: string): Promise
   return res;
 }
 
-export async function deletePrivateFileFromDrive(driveFileId: string): Promise<{ deleted: boolean; notFound: boolean }> {
+// Only delete an individual file the queue identified as belonging to our folder.
+// Drive 404 may mean absent OR inaccessible: leave the job for review rather than
+// incorrectly reporting physical deletion as confirmed.
+export async function deletePrivateFileFromDrive(driveFileId: string, expectedParentId: string): Promise<{ deleted: boolean; notFound: boolean }> {
+  if (!/^[A-Za-z0-9_-]{1,256}$/.test(driveFileId) || !expectedParentId) {
+    throw new Error("Identificador o carpeta de evidencia inválidos.");
+  }
   const accessToken = await getDriveAccessToken();
-  const res = await fetch(`${DRIVE_API_BASE}/files/${encodeURIComponent(driveFileId)}`, {
-    method: "DELETE",
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (res.status === 404) {
-    return { deleted: false, notFound: true };
+  const url = `${DRIVE_API_BASE}/files/${encodeURIComponent(driveFileId)}`;
+  const headers = { Authorization: `Bearer ${accessToken}` };
+  const meta = await fetch(`${url}?fields=id,mimeType,parents,ownedByMe`, { headers });
+  if (meta.status === 404) return { deleted: false, notFound: true };
+  if (!meta.ok) throw new Error(`No se pudo verificar el archivo (${meta.status}).`);
+  const file = await meta.json();
+  if (file.id !== driveFileId || file.ownedByMe !== true ||
+      file.mimeType === "application/vnd.google-apps.folder" ||
+      !Array.isArray(file.parents) || !file.parents.includes(expectedParentId)) {
+    throw new Error("El archivo no coincide con la carpeta privada registrada; revisión requerida.");
   }
-  if (!res.ok) {
-    const t = await res.text();
-    throw new Error(`Drive delete failed (${res.status}): ${t.slice(0, 180)}`);
-  }
+  const res = await fetch(url, { method: "DELETE", headers });
+  if (res.status === 404) return { deleted: false, notFound: true };
+  if (!res.ok) throw new Error(`Drive no confirmó la eliminación (${res.status}).`);
   return { deleted: true, notFound: false };
 }
 

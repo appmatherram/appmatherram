@@ -26,6 +26,47 @@ function decodeBase64(b64: string): Uint8Array {
   return bytes;
 }
 
+// Client-supplied IDs only select existing, server-authorized queue jobs.
+// Never pass an arbitrary client-supplied physical Drive ID to Google.
+async function processDeleteQueue(adminClient: any, staff: { userId: string; organizationId: string; role: string }, requestedIds: string[]) {
+  let driveFilesDeleted = 0;
+  const driveErrors: string[] = [];
+  let pending = true;
+  if (!isDriveOAuthConfigured()) {
+    return { driveFilesDeleted, driveErrors: ["Google Drive no está autorizado; eliminación pendiente."], pending };
+  }
+  // One bounded batch per invocation. Remaining jobs persist for a later retry.
+  const { data, error } = await adminClient.rpc("fn_claim_drive_deletions", {
+    p_actor_uid: staff.userId, p_requested_ids: requestedIds, p_limit: 10,
+  });
+  if (error) return { driveFilesDeleted, driveErrors: ["No se pudo procesar la cola."], pending };
+  for (const job of data ?? []) {
+    let success = false;
+    let failure: string | null = null;
+    try {
+      const res = await deletePrivateFileFromDrive(job.drive_file_id, job.expected_parent_id);
+      success = res.deleted;
+      if (!success) failure = "Archivo no localizado o sin acceso; requiere comprobación.";
+    } catch (e) {
+      failure = e instanceof Error ? e.message : "Error de eliminación.";
+    }
+    const { data: finished, error: finishError } = await adminClient.rpc("fn_finish_drive_deletion", {
+      p_drive_file_id: job.drive_file_id, p_claim_token: job.claim_token,
+      p_success: success, p_error: failure,
+    });
+    if (finishError || finished !== true) driveErrors.push("No se pudo confirmar el estado de la operación.");
+    else if (success) driveFilesDeleted++;
+    else driveErrors.push(failure ?? "Eliminación pendiente.");
+  }
+  let query = adminClient.from("drive_delete_queue").select("state")
+    .eq("organization_id", staff.organizationId).neq("state", "deleted").limit(1);
+  if (staff.role !== "ADMIN") query = query.eq("requested_by", staff.userId);
+  if (requestedIds.length) query = query.in("drive_file_id", requestedIds);
+  const { data: remaining, error: remainingError } = await query;
+  pending = !!remainingError || (remaining?.length ?? 0) > 0;
+  return { driveFilesDeleted, driveErrors, pending };
+}
+
 Deno.serve(async (req: Request) => {
   try {
     const authResult = await requireStaffUser(req);
@@ -85,15 +126,20 @@ Deno.serve(async (req: Request) => {
         } else {
           const { data: ev } = await adminClient
             .from("evidence_photos")
-            .select("drive_file_id")
+            .select("drive_file_id, invoice_id")
             .eq("storage_path", storagePath)
             .maybeSingle();
+          if (ev) {
+            const { data: inv } = await adminClient.from("invoices").select("id").eq("id", ev.invoice_id).eq("organization_id", staff.organizationId).maybeSingle();
+            if (!inv) return jsonResponse({ error: "Archivo no localizado." }, 404);
+          }
           const candidateId = ev?.drive_file_id ?? "";
           if (candidateId) {
             const { data: df } = await adminClient
               .from("drive_files")
               .select("drive_file_id, mime_type, file_name")
               .eq("id", candidateId)
+              .eq("organization_id", staff.organizationId)
               .maybeSingle();
             if (df) {
               driveFileId = df.drive_file_id;
@@ -175,6 +221,9 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: "El archivo excede el límite operativo de 25 MB." }, 413);
       }
 
+      if (!/^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(mimeType) || mimeType.startsWith("application/vnd.google-apps.")) {
+        return jsonResponse({ error: "Tipo de archivo inválido." }, 400);
+      }
       const allowedCategories = ["FACTURA_PDF", "FACTURA_XML", "EVIDENCIA_FOTO", "REPORTE", "RESPALDO"];
       if (!allowedCategories.includes(category)) {
         return jsonResponse({ error: "Categoría de archivo inválida." }, 400);
@@ -184,6 +233,12 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: "Solo el Administrador puede subir respaldos." }, 403);
       }
 
+      if (invoiceId) {
+        const { data: deletedInvoice, error: deletedError } = await adminClient
+          .from("deleted_invoice_ids").select("invoice_id").eq("invoice_id", invoiceId).maybeSingle();
+        if (deletedError) return jsonResponse({ error: "No se pudo comprobar el estado de la factura." }, 503);
+        if (deletedInvoice) return jsonResponse({ error: "Factura eliminada; no se puede adjuntar más información." }, 409);
+      }
       const digestHex = await sha256Hex(fileBytes);
       const { data: existingDup } = await adminClient
         .from("drive_files")
@@ -272,6 +327,8 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: "Se requiere invoiceId." }, 400);
       }
 
+      if (reason.length < 4) return jsonResponse({ error: "Indica el motivo de eliminación." }, 400);
+
       const { data: rpcRes, error: rpcErr } = await adminClient.rpc("fn_delete_reception_complete", {
         p_invoice_id: invoiceId,
         p_reason: reason,
@@ -288,60 +345,35 @@ Deno.serve(async (req: Request) => {
         ? (rpcRes.storage_paths_deleted as string[])
         : [];
 
-      let driveFilesDeleted = 0;
-      const driveErrors: string[] = [];
-      if (driveFileIds.length > 0 && isDriveOAuthConfigured()) {
-        for (const dfId of driveFileIds) {
-          if (!dfId) continue;
-          try {
-            const res = await deletePrivateFileFromDrive(dfId);
-            if (res.deleted || res.notFound) {
-              driveFilesDeleted++;
-            }
-          } catch (delErr) {
-            driveErrors.push(delErr instanceof Error ? delErr.message : String(delErr));
-          }
-        }
-      }
+      const outcome = driveFileIds.length
+        ? await processDeleteQueue(adminClient, staff, driveFileIds)
+        : { driveFilesDeleted: 0, driveErrors: [], pending: false };
 
       return jsonResponse({
         deleted: true,
         invoiceId,
         folio: String(rpcRes?.folio ?? ""),
         driveRowsDeleted: Number(rpcRes?.drive_rows_deleted ?? 0),
-        driveFilesDeleted,
-        driveErrors,
+        ...outcome,
         storagePathsDeleted,
       }, 200);
     }
 
-    if (action === "delete_files") {
-      if (req.method !== "POST") {
-        return jsonResponse({ error: "Método no permitido." }, 405);
-      }
+    if (action === "delete_files" || action === "retry_drive_deletions") {
+      if (req.method !== "POST") return jsonResponse({ error: "Método no permitido." }, 405);
       if (staff.role !== "ADMIN" && staff.role !== "SUPERVISOR") {
-        return jsonResponse({ error: "Solo Administrador o Supervisor pueden eliminar archivos." }, 403);
+        return jsonResponse({ error: "Permiso insuficiente." }, 403);
       }
       const payload = await req.json().catch(() => ({}));
-      const driveFileIds = Array.isArray(payload.driveFileIds)
-        ? (payload.driveFileIds as unknown[]).map((x) => String(x ?? "").trim()).filter(Boolean)
+      const ids: string[] = Array.isArray(payload.driveFileIds)
+        ? [...new Set<string>(payload.driveFileIds.map((x: unknown) => String(x ?? "").trim())
+          .filter((id: string) => /^[A-Za-z0-9_-]{1,256}$/.test(id)))]
         : [];
-
-      let driveFilesDeleted = 0;
-      const driveErrors: string[] = [];
-      if (driveFileIds.length > 0 && isDriveOAuthConfigured()) {
-        for (const dfId of driveFileIds) {
-          try {
-            const res = await deletePrivateFileFromDrive(dfId);
-            if (res.deleted || res.notFound) {
-              driveFilesDeleted++;
-            }
-          } catch (delErr) {
-            driveErrors.push(delErr instanceof Error ? delErr.message : String(delErr));
-          }
-        }
+      if (ids.length > 100) return jsonResponse({ error: "Demasiados archivos en una solicitud." }, 400);
+      if (action === "delete_files" && !ids.length) {
+        return jsonResponse({ error: "Se requieren IDs pendientes." }, 400);
       }
-      return jsonResponse({ driveFilesDeleted, driveErrors }, 200);
+      return jsonResponse(await processDeleteQueue(adminClient, staff, ids), 200);
     }
 
     return jsonResponse({ error: "Acción no soportada." }, 400);
