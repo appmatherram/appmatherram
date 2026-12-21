@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -813,14 +815,17 @@ fun AccountTeamScreen(
                                 )
                                 val orphanRes = lastOrphanRecoveryResult
                                 if (orphanRes != null) {
+                                    val manualSuffix = if (orphanRes.manualReviewCount > 0) {
+                                        " · Revisión manual: ${orphanRes.manualReviewCount}"
+                                    } else ""
                                     Text(
                                         text = if (orphanRes.dryRun) {
-                                            "Drive auditado: 0 huérfanos · ${orphanRes.protectedCount} archivos activos protegidos."
+                                            "Drive auditado: 0 huérfanos · ${orphanRes.protectedCount} protegidos$manualSuffix."
                                         } else {
-                                            "Huérfanos Drive: ${orphanRes.driveFilesDeleted} eliminados · ${orphanRes.pendingQueueCount} pendientes · ${orphanRes.protectedCount} protegidos."
+                                            "Huérfanos Drive: ${orphanRes.driveFilesDeleted} eliminados · ${orphanRes.pendingQueueCount} pendientes · ${orphanRes.protectedCount} protegidos$manualSuffix."
                                         },
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (orphanRes.pendingQueueCount > 0 || orphanRes.driveErrors.isNotEmpty()) ext.statusReview else ext.statusCorrect,
+                                        color = if (orphanRes.pendingQueueCount > 0 || orphanRes.manualReviewCount > 0 || orphanRes.driveErrors.isNotEmpty()) ext.statusReview else ext.statusCorrect,
                                         modifier = Modifier.testTag("admin_orphan_recovery_status"),
                                     )
                                 }
@@ -1592,11 +1597,12 @@ fun AccountTeamScreen(
 
     val orphanPreview = orphanScanPreview
     if (orphanPreview != null) {
+        var confirmOrphanDelete by remember(orphanPreview) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { if (!isRecoveringOrphans) viewModel.dismissOrphanScanPreview() },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.large,
-            title = { Text("Recuperación segura de huérfanos", style = MaterialTheme.typography.titleLarge) },
+            title = { Text("Vista previa · Huérfanos en Drive", style = MaterialTheme.typography.titleLarge) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
                     Text(
@@ -1605,12 +1611,12 @@ fun AccountTeamScreen(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = "Archivos de recepciones activas protegidos: ${orphanPreview.protectedCount}",
+                        text = "Protegidos (activos u otra organización): ${orphanPreview.protectedCount}",
                         style = MaterialTheme.typography.bodySmall,
                         color = ext.statusCorrect,
                     )
                     Text(
-                        text = "Huérfanos detectados: ${orphanPreview.orphansFound} (${orphanPreview.dbOrphansFound} en BD · ${orphanPreview.driveOrphansFound} en Drive)",
+                        text = "Huérfanos verificados de MATHERRAM: ${orphanPreview.orphansFound} (${orphanPreview.dbOrphansFound} en BD · ${orphanPreview.driveOrphansFound} en Drive)",
                         style = MaterialTheme.typography.titleSmall,
                         color = ext.statusIncident,
                     )
@@ -1621,17 +1627,58 @@ fun AccountTeamScreen(
                             color = ext.textSecondary,
                         )
                     }
-                    Text(
-                        text = "Solo se eliminarán archivos verificados sin ninguna referencia en facturas, recepciones ni evidencias activas.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ext.textSecondary,
-                    )
+                    if (orphanPreview.manualReviewCount > 0) {
+                        HorizontalDivider(color = ext.divider)
+                        Text(
+                            text = "Pendientes de revisión manual (sin propiedad verificable o compartidos): ${orphanPreview.manualReviewCount}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ext.statusReview,
+                        )
+                        if (orphanPreview.manualReviewNames.isNotEmpty()) {
+                            Text(
+                                text = orphanPreview.manualReviewNames.take(6).joinToString("\n") { "• $it" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.textSecondary,
+                            )
+                        }
+                    }
+                    if (orphanPreview.orphansFound > 0) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .clickable(enabled = !isRecoveringOrphans) {
+                                    confirmOrphanDelete = !confirmOrphanDelete
+                                }
+                                .padding(vertical = MatherramSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = confirmOrphanDelete,
+                                onCheckedChange = if (!isRecoveringOrphans) {
+                                    { confirmOrphanDelete = it }
+                                } else null,
+                                modifier = Modifier.testTag("orphan_delete_confirm_checkbox"),
+                            )
+                            Text(
+                                text = "Confirmo eliminar permanentemente ${orphanPreview.orphansFound} huérfano(s) verificado(s) y reverificar referencias antes de borrar.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "No se eliminarán archivos automáticamente. Los pendientes requieren revisión manual.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.textSecondary,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
-                    enabled = isOnline && !isRecoveringOrphans && orphanPreview.orphansFound > 0,
-                    onClick = { viewModel.executeOrphanRecovery() },
+                    enabled = isOnline && !isRecoveringOrphans && orphanPreview.orphansFound > 0 && confirmOrphanDelete,
+                    onClick = { viewModel.executeOrphanRecovery(confirmedByAdmin = confirmOrphanDelete) },
                     modifier = Modifier.testTag("confirm_recover_orphans_button"),
                 ) {
                     Text(
@@ -1644,7 +1691,7 @@ fun AccountTeamScreen(
                 TextButton(
                     enabled = !isRecoveringOrphans,
                     onClick = { viewModel.dismissOrphanScanPreview() },
-                ) { Text("Cancelar") }
+                ) { Text("Cerrar") }
             },
         )
     }

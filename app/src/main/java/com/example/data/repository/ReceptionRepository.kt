@@ -990,32 +990,42 @@ class ReceptionRepository(
                 error("Falta el archivo PDF para vincular la factura en Google Drive.")
             }
 
-            if (!draft.localXmlPath.isNullOrBlank()) {
-                val xmlFile = File(draft.localXmlPath)
-                if (xmlFile.exists() && xmlFile.length() > 0L) {
-                    val rawXml = withContext(Dispatchers.IO) { xmlFile.readBytes() }
-                    val upRes = EvidencePhotoManager.uploadInvoiceDocumentDetailed(
-                        invoiceId = invoiceId,
-                        fileName = draft.xmlFileName?.ifBlank { "factura_$invoiceId.xml" } ?: "factura_$invoiceId.xml",
-                        rawBytes = rawXml,
-                        contentType = "application/xml",
-                        uploaderUid = uid,
-                        context = appContext,
-                        supplierName = draft.supplierName.trim(),
-                        invoiceLabel = invoiceLabel,
-                    )
-                    if (useSupabase) {
-                        val doc = upRes.getOrThrow()
-                        check(!doc.googleDriveFileId.isNullOrBlank() && !doc.driveRowId.isNullOrBlank()) {
-                            "El XML no quedó vinculado con su ID real de Google Drive."
+            try {
+                if (!draft.localXmlPath.isNullOrBlank()) {
+                    val xmlFile = File(draft.localXmlPath)
+                    if (xmlFile.exists() && xmlFile.length() > 0L) {
+                        val rawXml = withContext(Dispatchers.IO) { xmlFile.readBytes() }
+                        val upRes = EvidencePhotoManager.uploadInvoiceDocumentDetailed(
+                            invoiceId = invoiceId,
+                            fileName = draft.xmlFileName?.ifBlank { "factura_$invoiceId.xml" } ?: "factura_$invoiceId.xml",
+                            rawBytes = rawXml,
+                            contentType = "application/xml",
+                            uploaderUid = uid,
+                            context = appContext,
+                            supplierName = draft.supplierName.trim(),
+                            invoiceLabel = invoiceLabel,
+                        )
+                        if (useSupabase) {
+                            val doc = upRes.getOrThrow()
+                            check(!doc.googleDriveFileId.isNullOrBlank() && !doc.driveRowId.isNullOrBlank()) {
+                                "El XML no quedó vinculado con su ID real de Google Drive."
+                            }
+                            uploadedXml = doc
+                        } else {
+                            upRes.onSuccess { uploadedXml = it }
                         }
-                        uploadedXml = doc
-                    } else {
-                        upRes.onSuccess { uploadedXml = it }
+                    } else if (useSupabase && draft.sourceType == InvoiceSourceType.XML_CFDI) {
+                        error("No se encontró el archivo XML local para subirlo y vincularlo en Google Drive.")
                     }
-                } else if (useSupabase && draft.sourceType == InvoiceSourceType.XML_CFDI) {
-                    error("No se encontró el archivo XML local para subirlo y vincularlo en Google Drive.")
                 }
+            } catch (xmlErr: Exception) {
+                if (useSupabase) {
+                    val newlyUploadedPdfId = uploadedPdf?.takeIf { !it.deduplicated }?.googleDriveFileId
+                    if (!newlyUploadedPdfId.isNullOrBlank()) {
+                        runCatching { GoogleDriveEdgeClient(supabaseHttp()).deleteDriveFiles(listOf(newlyUploadedPdfId)) }
+                    }
+                }
+                throw xmlErr
             }
 
             val storagePdfPath = uploadedPdf?.storagePath
@@ -1144,9 +1154,12 @@ class ReceptionRepository(
                     }
                 } catch (itemsErr: Exception) {
                     runCatching { http.restDelete("invoices", mapOf("id" to "eq.$invoiceId")) }
-                    val uploadedDriveIds = listOfNotNull(uploadedPdf?.googleDriveFileId, uploadedXml?.googleDriveFileId).distinct()
-                    if (uploadedDriveIds.isNotEmpty()) {
-                        runCatching { GoogleDriveEdgeClient(http).deleteDriveFiles(uploadedDriveIds) }
+                    val newlyUploadedDriveIds = listOfNotNull(
+                        uploadedPdf?.takeIf { !it.deduplicated }?.googleDriveFileId,
+                        uploadedXml?.takeIf { !it.deduplicated }?.googleDriveFileId,
+                    ).distinct()
+                    if (newlyUploadedDriveIds.isNotEmpty()) {
+                        runCatching { GoogleDriveEdgeClient(http).deleteDriveFiles(newlyUploadedDriveIds) }
                     }
                     throw itemsErr
                 }
@@ -1333,25 +1346,33 @@ class ReceptionRepository(
                     put("page_count", pageCount.coerceIn(1, 200).toLong())
                 }
                 val http = supabaseHttp()
-                http.restPatch("invoices", mapOf("id" to "eq.$invoiceId"), patch.toString())
-                if (uploadedPdf != null) {
-                    http.restUpsert(
-                        "invoice_documents",
-                        JSONArray().put(
-                            JSONObject().apply {
-                                put("id", "doc_${invoiceId}_pdf")
-                                put("invoice_id", invoiceId)
-                                put("doc_kind", "PDF")
-                                put("drive_file_id", uploadedPdf.driveRowId)
-                                put("storage_path", uploadedPdf.storagePath)
-                                put("sha256_hash", uploadedPdf.sha256Hex)
-                                put("file_name", uploadedPdf.fileName.ifBlank { pdfFileName.take(200) })
-                                put("byte_size", uploadedPdf.byteSize)
-                                put("organization_id", MATHERRAM_ORG_ID)
-                            },
-                        ).toString(),
-                        onConflict = "id",
-                    )
+                try {
+                    http.restPatch("invoices", mapOf("id" to "eq.$invoiceId"), patch.toString())
+                    if (uploadedPdf != null) {
+                        http.restUpsert(
+                            "invoice_documents",
+                            JSONArray().put(
+                                JSONObject().apply {
+                                    put("id", "doc_${invoiceId}_pdf")
+                                    put("invoice_id", invoiceId)
+                                    put("doc_kind", "PDF")
+                                    put("drive_file_id", uploadedPdf.driveRowId)
+                                    put("storage_path", uploadedPdf.storagePath)
+                                    put("sha256_hash", uploadedPdf.sha256Hex)
+                                    put("file_name", uploadedPdf.fileName.ifBlank { pdfFileName.take(200) })
+                                    put("byte_size", uploadedPdf.byteSize)
+                                    put("organization_id", MATHERRAM_ORG_ID)
+                                },
+                            ).toString(),
+                            onConflict = "id",
+                        )
+                    }
+                } catch (attachErr: Exception) {
+                    val newlyUploadedId = uploadedPdf?.takeIf { !it.deduplicated }?.googleDriveFileId
+                    if (!newlyUploadedId.isNullOrBlank()) {
+                        runCatching { GoogleDriveEdgeClient(http).deleteDriveFiles(listOf(newlyUploadedId)) }
+                    }
+                    throw attachErr
                 }
                 writeAuditLog(
                     actor,

@@ -447,11 +447,13 @@ test("Migration 202612200002, drive-proxy, and Android enforce real Drive ID lin
   // Previous migrations & products catalog remain untouched
   assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0007));
 
-  // invoice_documents RLS + server-only fn_classify_and_recover_orphans
+  // invoice_documents RLS + server-only fn_classify_and_recover_orphans & fn_reverify_drive_file_before_delete
   assert.ok(mig0007.includes("CREATE POLICY p_inv_docs_write ON public.invoice_documents"));
   assert.ok(mig0007.includes("CREATE POLICY p_inv_docs_update ON public.invoice_documents"));
-  assert.ok(mig0007.includes("REVOKE ALL ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, TEXT) FROM PUBLIC, anon, authenticated;"));
-  assert.ok(mig0007.includes("GRANT EXECUTE ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, TEXT) TO service_role;"));
+  assert.ok(mig0007.includes("REVOKE ALL ON FUNCTION public.fn_reverify_drive_file_before_delete(TEXT, TEXT, TEXT, UUID) FROM PUBLIC, anon, authenticated;"));
+  assert.ok(mig0007.includes("GRANT EXECUTE ON FUNCTION public.fn_reverify_drive_file_before_delete(TEXT, TEXT, TEXT, UUID) TO service_role;"));
+  assert.ok(mig0007.includes("REVOKE ALL ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, BOOLEAN, TEXT) FROM PUBLIC, anon, authenticated;"));
+  assert.ok(mig0007.includes("GRANT EXECUTE ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, BOOLEAN, TEXT) TO service_role;"));
 
   // Deletion functions verify links before delete & mark physical_deletion_verified = FALSE on broken links
   for (const fnName of ["fn_delete_reception_complete", "fn_delete_unstarted_invoice"]) {
@@ -463,19 +465,29 @@ test("Migration 202612200002, drive-proxy, and Android enforce real Drive ID lin
     assert.ok(body.includes("drive_pdf_file_id"));
   }
 
-  // Edge Function supports upload verification, orphan listing & recover_orphans
+  // Edge Function supports upload verification, appProperties tagging, pre-delete reverification & recover_orphans guards
   assert.ok(driveTs.includes("export async function verifyPrivateFileExistsInDrive"));
   assert.ok(driveTs.includes("export async function listManagedDocumentFilesForOrphanScan"));
+  assert.ok(driveTs.includes("appProperties"));
   assert.ok(proxyTs.includes('action === "recover_orphans"'));
   assert.ok(proxyTs.includes("fn_classify_and_recover_orphans"));
+  assert.ok(proxyTs.includes("fn_reverify_drive_file_before_delete"));
+  assert.ok(proxyTs.includes("const dryRun = payload.dryRun !== false;"));
+  assert.ok(proxyTs.includes("const confirmDelete = payload.confirmDelete === true;"));
+  assert.ok(proxyTs.includes("manualReviewCount"));
   assert.ok(proxyTs.includes("physicalDeletionComplete"));
   assert.ok(proxyTs.includes("unlinkedDocuments"));
 
-  // Android persists real Drive IDs, invoice_documents links, and organization_id on offline photo uploads
+  // Android persists real Drive IDs, preserves deduplicated files on rollback, and enforces preview/confirmation
+  const edgeKt = fs.readFileSync("app/src/main/java/com/example/data/remote/GoogleDriveEdgeClient.kt", "utf8");
+  const teamKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/AccountTeamScreen.kt", "utf8");
   assert.ok(repoKt.includes('put("drive_pdf_file_id"'));
   assert.ok(repoKt.includes('put("drive_xml_file_id"'));
   assert.ok(repoKt.includes('http.restUpsert("invoice_documents"'));
   assert.ok(repoKt.includes('put("sha256_hash", photo.sha256Hash)'));
+  assert.ok(repoKt.includes("takeIf { !it.deduplicated }?.googleDriveFileId"));
+  assert.ok(edgeKt.includes("require(dryRun || confirmDelete)"));
+  assert.ok(teamKt.includes("orphan_delete_confirm_checkbox"));
   assert.ok(workerKt.includes('put("organization_id"'));
 });
 
@@ -701,6 +713,225 @@ test("Fictitious-file end-to-end simulation validates upload linking, safe delet
   assert.equal(protectedCount, 1);
   assert.equal(driveStorage.has(sharedPdfB.driveObj.id), true, "Active reception PDF must stay protected during orphan recovery");
   assert.equal(driveStorage.has("gdrv_orphan_999"), false, "Verified orphan must be deleted");
+});
+
+test("recover_orphans security: enforces verifiable ownership, manual review for unowned/shared files, cross-org isolation, preview default, pre-delete reverification, and SHA-256 deduplication rollback safety", () => {
+  const driveFiles = [
+    // 1. File belonging to another organization -> protected, never queued or deleted
+    {
+      drive_file_id: "gdrv_other_org_01",
+      name: "factura_otra_org.pdf",
+      shared: false,
+      owned_by_me: true,
+      matherram_folder_verified: true,
+      parent_names: ["MATHERRAM", "Facturas"],
+      app_properties: { app: "MATHERRAM", organization_id: "org_sucursal_norte", category: "FACTURA_PDF" },
+    },
+    // 2. File without verifiable MATHERRAM / organization ownership -> manual review, never deleted
+    {
+      drive_file_id: "gdrv_unproven_01",
+      name: "archivo_sin_propietario.pdf",
+      shared: false,
+      owned_by_me: true,
+      matherram_folder_verified: true,
+      parent_names: ["MATHERRAM", "Facturas"],
+      app_properties: {},
+    },
+    // 3. Shared Drive file -> manual review, never deleted
+    {
+      drive_file_id: "gdrv_shared_01",
+      name: "compartido_externo.pdf",
+      shared: true,
+      owned_by_me: false,
+      matherram_folder_verified: true,
+      parent_names: ["MATHERRAM", "Facturas"],
+      app_properties: { app: "MATHERRAM", organization_id: "matherram", category: "FACTURA_PDF" },
+    },
+    // 4. Shared file referenced in DB by active invoice of matherram -> protected
+    {
+      drive_file_id: "gdrv_active_01",
+      name: "factura_activa.pdf",
+      shared: false,
+      owned_by_me: true,
+      matherram_folder_verified: true,
+      parent_names: ["MATHERRAM", "Facturas"],
+      app_properties: { app: "MATHERRAM", organization_id: "matherram", category: "FACTURA_PDF" },
+    },
+    // 5. Verified MATHERRAM orphan belonging strictly to admin's organization
+    {
+      drive_file_id: "gdrv_verified_orphan_01",
+      name: "huerfano_matherram_verificado.pdf",
+      shared: false,
+      owned_by_me: true,
+      matherram_folder_verified: true,
+      parent_names: ["MATHERRAM", "Facturas"],
+      app_properties: { app: "MATHERRAM", organization_id: "matherram", category: "FACTURA_PDF" },
+    },
+    // 6. Verified MATHERRAM orphan whose DB reference reappears right before physical Drive DELETE
+    {
+      drive_file_id: "gdrv_race_reused_01",
+      name: "reusado_concurrente.pdf",
+      shared: false,
+      owned_by_me: true,
+      matherram_folder_verified: true,
+      parent_names: ["MATHERRAM", "Facturas"],
+      app_properties: { app: "MATHERRAM", organization_id: "matherram", category: "FACTURA_PDF" },
+    },
+  ];
+
+  const dbInvoices = [{ id: "inv_active", organization_id: "matherram", drive_pdf_file_id: "gdrv_active_01" }];
+  const dbDriveFiles = [
+    { id: "df_active_1", organization_id: "matherram", drive_file_id: "gdrv_active_01", sha256_hash: "sha_active", category: "FACTURA_PDF" },
+    { id: "df_other_org_1", organization_id: "org_sucursal_norte", drive_file_id: "gdrv_other_org_01", sha256_hash: "sha_other", category: "FACTURA_PDF" },
+  ];
+  const deletionQueue = [];
+  const deletedInDrive = new Set();
+
+  function isReferenced(driveId) {
+    return (
+      dbInvoices.some((i) => i.drive_pdf_file_id === driveId || i.drive_xml_file_id === driveId) ||
+      dbDriveFiles.some((df) => df.drive_file_id === driveId)
+    );
+  }
+
+  function simulateRecoverOrphans(payload = {}, simulateConcurrentReuseBeforeDelete = false) {
+    const actorOrg = "matherram";
+    const dryRun = payload.dryRun !== false;
+    const confirmDelete = payload.confirmDelete === true;
+    if (!dryRun && !confirmDelete) {
+      throw new Error("CONFIRMATION_REQUIRED: dryRun=true es predeterminado");
+    }
+
+    let protectedCount = 0;
+    let manualReviewCount = 0;
+    const manualReviewNames = [];
+    const orphanIds = [];
+    const orphanNames = [];
+
+    for (const c of driveFiles) {
+      if (deletedInDrive.has(c.drive_file_id)) continue;
+      const appTag = c.app_properties?.app ?? null;
+      const appOrg = c.app_properties?.organization_id ?? null;
+      const foreignDb = dbDriveFiles.some((df) => df.drive_file_id === c.drive_file_id && df.organization_id !== actorOrg);
+      if (isReferenced(c.drive_file_id) || (appOrg && appOrg !== actorOrg) || foreignDb) {
+        protectedCount++;
+        continue;
+      }
+
+      const isShared = Boolean(c.shared) || !Boolean(c.owned_by_me);
+      const hasOrgHistory = deletionQueue.some((q) => q.drive_file_id === c.drive_file_id && q.organization_id === actorOrg);
+      const otherOrgHistory = deletionQueue.some((q) => q.drive_file_id === c.drive_file_id && q.organization_id !== actorOrg);
+      const verifiableOwnership =
+        !isShared &&
+        !otherOrgHistory &&
+        (appTag === null || appTag === "MATHERRAM") &&
+        ((appTag === "MATHERRAM" && appOrg === actorOrg) || (Boolean(c.matherram_folder_verified) && hasOrgHistory));
+
+      if (!verifiableOwnership) {
+        manualReviewCount++;
+        manualReviewNames.push(c.name);
+        continue;
+      }
+
+      orphanIds.push(c.drive_file_id);
+      orphanNames.push(c.name);
+      if (!dryRun && confirmDelete) {
+        deletionQueue.push({
+          id: `ddq_${c.drive_file_id}`,
+          organization_id: actorOrg,
+          drive_file_id: c.drive_file_id,
+          status: "PENDING",
+        });
+      }
+    }
+
+    let driveFilesDeleted = 0;
+    let skippedOnReverify = 0;
+    if (!dryRun && confirmDelete) {
+      if (simulateConcurrentReuseBeforeDelete) {
+        // Concurrent upload links gdrv_race_reused_01 right before physical HTTP DELETE
+        dbInvoices.push({ id: "inv_concurrent_new", organization_id: actorOrg, drive_pdf_file_id: "gdrv_race_reused_01" });
+      }
+      for (const q of deletionQueue) {
+        if (q.status !== "PENDING") continue;
+        // fn_reverify_drive_file_before_delete right before Drive DELETE
+        const crossOrg = dbDriveFiles.some((df) => df.drive_file_id === q.drive_file_id && df.organization_id !== actorOrg);
+        if (isReferenced(q.drive_file_id) || crossOrg) {
+          q.status = "COMPLETED";
+          skippedOnReverify++;
+          continue;
+        }
+        deletedInDrive.add(q.drive_file_id);
+        q.status = "COMPLETED";
+        driveFilesDeleted++;
+      }
+    }
+
+    return {
+      dryRun,
+      confirmDelete: !dryRun && confirmDelete,
+      protectedCount,
+      manualReviewCount,
+      manualReviewNames,
+      orphanIds,
+      orphanNames,
+      driveFilesDeleted,
+      skippedOnReverify,
+    };
+  }
+
+  // A. Default call without parameters MUST run preview mode only
+  const previewRes = simulateRecoverOrphans();
+  assert.equal(previewRes.dryRun, true);
+  assert.equal(previewRes.confirmDelete, false);
+  assert.equal(previewRes.driveFilesDeleted, 0);
+  assert.equal(deletionQueue.length, 0);
+  assert.equal(previewRes.protectedCount, 2); // gdrv_other_org_01 + gdrv_active_01
+  assert.equal(previewRes.manualReviewCount, 2); // gdrv_unproven_01 + gdrv_shared_01
+  assert.deepEqual(previewRes.manualReviewNames, ["archivo_sin_propietario.pdf", "compartido_externo.pdf"]);
+  assert.deepEqual(previewRes.orphanIds, ["gdrv_verified_orphan_01", "gdrv_race_reused_01"]);
+
+  // B. Refuses deletion without explicit confirmDelete=true
+  assert.throws(() => simulateRecoverOrphans({ dryRun: false }), /CONFIRMATION_REQUIRED/);
+  assert.equal(deletedInDrive.size, 0);
+
+  // C. Confirmed execution deletes ONLY verified orphan, re-verifies before delete so concurrently reused file is spared,
+  //    and leaves other-org, unproven, shared, and active files completely untouched.
+  const execRes = simulateRecoverOrphans({ dryRun: false, confirmDelete: true }, true);
+  assert.equal(execRes.dryRun, false);
+  assert.equal(execRes.confirmDelete, true);
+  assert.equal(execRes.driveFilesDeleted, 1);
+  assert.equal(execRes.skippedOnReverify, 1);
+  assert.equal(deletedInDrive.has("gdrv_verified_orphan_01"), true);
+  assert.equal(deletedInDrive.has("gdrv_race_reused_01"), false, "Pre-delete reverification must abort physical DELETE when newly referenced");
+  assert.equal(deletedInDrive.has("gdrv_other_org_01"), false, "Other org file must never be deleted");
+  assert.equal(deletedInDrive.has("gdrv_unproven_01"), false, "File without verifiable owner must go to manual review only");
+  assert.equal(deletedInDrive.has("gdrv_shared_01"), false, "Shared file must go to manual review only");
+  assert.equal(deletedInDrive.has("gdrv_active_01"), false, "Referenced file must never be deleted");
+
+  // D. SHA-256 deduplication rollback safety: if PDF reuses existing Drive file and XML fails, reused file MUST NOT be deleted
+  const rollbackDeletions = [];
+  function simulateRegisterValidatedInvoice({ pdfDeduplicated, xmlFails }) {
+    const uploadedPdf = { googleDriveFileId: "gdrv_active_01", deduplicated: pdfDeduplicated };
+    let uploadedXml = null;
+    try {
+      if (xmlFails) {
+        throw new Error("Falló la subida del XML posterior");
+      }
+      uploadedXml = { googleDriveFileId: "gdrv_xml_new_99", deduplicated: false };
+    } catch (_err) {
+      const rollbackIds = [uploadedPdf, uploadedXml]
+        .filter((u) => u && !u.deduplicated)
+        .map((u) => u.googleDriveFileId);
+      rollbackDeletions.push(...rollbackIds);
+    }
+  }
+
+  simulateRegisterValidatedInvoice({ pdfDeduplicated: true, xmlFails: true });
+  assert.deepEqual(rollbackDeletions, [], "Deduplicated reused Drive file must NEVER be rolled back when subsequent upload fails");
+
+  simulateRegisterValidatedInvoice({ pdfDeduplicated: false, xmlFails: true });
+  assert.deepEqual(rollbackDeletions, ["gdrv_active_01"], "Only newly created non-deduplicated Drive uploads may be rolled back on failure");
 });
 
 

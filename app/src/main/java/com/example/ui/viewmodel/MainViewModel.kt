@@ -753,13 +753,14 @@ class MainViewModel(
                 operationsRepository.recoverOrphanDriveFiles(
                     actor = actor,
                     dryRun = true,
+                    confirmDelete = false,
                     reason = "Auditoría previa de archivos huérfanos en Drive",
                 ).fold(
                     onSuccess = { preview ->
                         _orphanScanPreview.value = preview
                         if (!preview.driveConfigured) {
                             showMessage("Google Drive no está configurado en el servidor.")
-                        } else if (preview.orphansFound == 0) {
+                        } else if (preview.orphansFound == 0 && preview.manualReviewCount == 0) {
                             _lastOrphanRecoveryResult.value = preview
                             _orphanScanPreview.value = null
                             showMessage("Sin archivos huérfanos (${preview.protectedCount} archivos activos protegidos).")
@@ -775,11 +776,19 @@ class MainViewModel(
         }
     }
 
-    fun executeOrphanRecovery(reason: String = "Limpieza segura de archivos huérfanos verificados") {
+    fun executeOrphanRecovery(
+        confirmedByAdmin: Boolean = true,
+        reason: String = "Limpieza segura de archivos huérfanos verificados",
+    ) {
         if (isPreviewMode || _isRecoveringOrphans.value) return
         val actor = currentAccount.value ?: return
         if (!actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
             showMessage("Solo el Administrador puede eliminar archivos huérfanos en Google Drive.")
+            return
+        }
+        val preview = _orphanScanPreview.value
+        if (!confirmedByAdmin || preview == null || preview.orphansFound <= 0) {
+            showMessage("Primero revisa la vista previa y confirma explícitamente los huérfanos a eliminar.")
             return
         }
         if (!isOnline.value) {
@@ -792,15 +801,19 @@ class MainViewModel(
                 operationsRepository.recoverOrphanDriveFiles(
                     actor = actor,
                     dryRun = false,
+                    confirmDelete = true,
                     reason = reason.trim().ifBlank { "Limpieza segura de archivos huérfanos verificados" },
                 ).fold(
                     onSuccess = { res ->
                         _orphanScanPreview.value = null
                         _lastOrphanRecoveryResult.value = res
+                        val manualPart = if (res.manualReviewCount > 0) {
+                            " · Revisión manual: ${res.manualReviewCount}"
+                        } else ""
                         val msg = if (res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
-                            "Huérfanos procesados · Eliminados de Drive: ${res.driveFilesDeleted} · Pendientes: ${res.pendingQueueCount}."
+                            "Huérfanos procesados · Eliminados de Drive: ${res.driveFilesDeleted} · Pendientes: ${res.pendingQueueCount}$manualPart."
                         } else {
-                            "Limpieza completada · Eliminados de Drive: ${res.driveFilesDeleted} · Protegidos: ${res.protectedCount} · Pendientes: 0."
+                            "Limpieza completada · Eliminados de Drive: ${res.driveFilesDeleted} · Protegidos: ${res.protectedCount} · Pendientes: 0$manualPart."
                         }
                         showMessage(msg)
                         refreshPendingServerDriveDeletions()

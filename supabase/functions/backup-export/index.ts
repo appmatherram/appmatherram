@@ -102,6 +102,11 @@ Deno.serve(async (req: Request) => {
       fileName,
       mimeType: "application/json",
       bytes,
+      appProperties: {
+        app: "MATHERRAM",
+        organization_id: "matherram",
+        category: "RESPALDO",
+      },
     });
 
     const driveRowId = `drv_${crypto.randomUUID().replace(/-/g, "")}`;

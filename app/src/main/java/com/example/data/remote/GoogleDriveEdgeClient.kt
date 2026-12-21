@@ -54,12 +54,15 @@ data class DeleteReceptionResult(
 
 data class OrphanRecoveryResult(
     val dryRun: Boolean = true,
+    val confirmDelete: Boolean = false,
     val driveConfigured: Boolean = true,
     val scannedDriveFiles: Int = 0,
     val dbOrphansFound: Int = 0,
     val driveOrphansFound: Int = 0,
     val orphansFound: Int = 0,
     val protectedCount: Int = 0,
+    val manualReviewCount: Int = 0,
+    val manualReviewNames: List<String> = emptyList(),
     val queuedForDeletion: Int = 0,
     val driveFilesDeleted: Int = 0,
     val pendingDriveDeletions: Int = 0,
@@ -332,11 +335,16 @@ class GoogleDriveEdgeClient(
 
     suspend fun recoverOrphanDriveFiles(
         dryRun: Boolean = true,
+        confirmDelete: Boolean = false,
         reason: String = "Recuperación segura de archivos huérfanos en Google Drive",
         minAgeMinutes: Int = 15,
     ): Result<OrphanRecoveryResult> = runCatching {
+        require(dryRun || confirmDelete) {
+            "La vista previa es el modo predeterminado. Se requiere confirmación explícita para eliminar huérfanos."
+        }
         val payload = JSONObject().apply {
             put("dryRun", dryRun)
+            put("confirmDelete", !dryRun && confirmDelete)
             put("reason", reason)
             put("minAgeMinutes", minAgeMinutes.coerceAtLeast(5))
         }.toString()
@@ -355,14 +363,21 @@ class GoogleDriveEdgeClient(
         val names = if (namesArr != null) {
             List(namesArr.length()) { idx -> namesArr.optString(idx, "") }.filter { it.isNotBlank() }
         } else emptyList()
+        val manualNamesArr = json.optJSONArray("manualReviewNames")
+        val manualNames = if (manualNamesArr != null) {
+            List(manualNamesArr.length()) { idx -> manualNamesArr.optString(idx, "") }.filter { it.isNotBlank() }
+        } else emptyList()
         OrphanRecoveryResult(
             dryRun = json.optBoolean("dryRun", dryRun),
+            confirmDelete = json.optBoolean("confirmDelete", !dryRun && confirmDelete),
             driveConfigured = json.optBoolean("driveConfigured", true),
             scannedDriveFiles = json.optInt("scannedDriveFiles", 0),
             dbOrphansFound = json.optInt("dbOrphansFound", 0),
             driveOrphansFound = json.optInt("driveOrphansFound", 0),
             orphansFound = json.optInt("orphansFound", 0),
             protectedCount = json.optInt("protectedCount", 0),
+            manualReviewCount = json.optInt("manualReviewCount", 0),
+            manualReviewNames = manualNames,
             queuedForDeletion = json.optInt("queuedForDeletion", 0),
             driveFilesDeleted = json.optInt("driveFilesDeleted", 0),
             pendingDriveDeletions = json.optInt("pendingDriveDeletions", 0),

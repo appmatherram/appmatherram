@@ -296,6 +296,12 @@ Deno.serve(async (req: Request) => {
         fileName,
         mimeType,
         bytes: fileBytes,
+        appProperties: {
+          app: "MATHERRAM",
+          organization_id: staff.organizationId,
+          category,
+          ...(cleanInvoiceId ? { invoice_id: cleanInvoiceId } : {}),
+        },
       });
       if (!uploaded.driveFileId || !uploaded.driveFileId.trim()) {
         throw new Error("Google Drive no devolvió un ID de archivo válido.");
@@ -318,21 +324,23 @@ Deno.serve(async (req: Request) => {
         organization_id: staff.organizationId,
       });
       if (insertErr) {
-        // Compensate immediately so failed metadata registration never leaves an orphan in Google Drive
-        await deletePrivateFileFromDrive(uploaded.driveFileId).catch(async () => {
-          await adminClient.from("drive_deletion_queue").insert({
-            id: `ddq_${crypto.randomUUID().replace(/-/g, "")}`,
-            drive_file_id: uploaded.driveFileId,
-            drive_row_id: null,
-            organization_id: staff.organizationId,
-            source_invoice_id: cleanInvoiceId || null,
-            source_folio: receptionLabel || invoiceLabel || "COMPENSACION",
-            reason: `Compensación por fallo al registrar drive_files: ${insertErr.message}`.slice(0, 240),
-            requested_by_uid: staff.userId,
-            requested_by_name: staff.displayName,
-            status: "PENDING",
-          }).catch(() => {});
-        });
+        // Compensate ONLY the newly created Google Drive object (never a deduplicated/reused file)
+        if (uploaded.driveFileId !== existingDup?.drive_file_id) {
+          await deletePrivateFileFromDrive(uploaded.driveFileId).catch(async () => {
+            await adminClient.from("drive_deletion_queue").insert({
+              id: `ddq_${crypto.randomUUID().replace(/-/g, "")}`,
+              drive_file_id: uploaded.driveFileId,
+              drive_row_id: null,
+              organization_id: staff.organizationId,
+              source_invoice_id: cleanInvoiceId || null,
+              source_folio: receptionLabel || invoiceLabel || "COMPENSACION",
+              reason: `Compensación por fallo al registrar drive_files: ${insertErr.message}`.slice(0, 240),
+              requested_by_uid: staff.userId,
+              requested_by_name: staff.displayName,
+              status: "PENDING",
+            }).catch(() => {});
+          });
+        }
         throw new Error(`No se pudo registrar drive_files: ${insertErr.message}`);
       }
 
@@ -400,6 +408,16 @@ Deno.serve(async (req: Request) => {
           continue;
         }
         try {
+          // Re-verify references right before calling physical Google Drive DELETE (TOCTOU guard)
+          const { data: reverifyRes, error: reverifyErr } = await adminClient.rpc("fn_reverify_drive_file_before_delete", {
+            p_org_id: staff.organizationId,
+            p_queue_id: item.id,
+            p_drive_file_id: item.drive_file_id,
+            p_actor_uid: staff.userId,
+          });
+          if (reverifyErr || !reverifyRes?.can_delete) {
+            continue;
+          }
           const res = await deletePrivateFileFromDrive(item.drive_file_id);
           if (res.deleted || res.notFound) {
             await adminClient.rpc("fn_complete_drive_deletion_item", {
@@ -696,6 +714,12 @@ Deno.serve(async (req: Request) => {
       }
       const payload = await req.json().catch(() => ({}));
       const dryRun = payload.dryRun !== false;
+      const confirmDelete = payload.confirmDelete === true;
+      if (!dryRun && !confirmDelete) {
+        return jsonResponse({
+          error: "La vista previa es el modo predeterminado. Se requiere confirmación explícita (confirmDelete: true) para eliminar huérfanos.",
+        }, 400);
+      }
       const minAgeMinutes = Math.max(5, Math.min(1440, Number(payload.minAgeMinutes ?? 15) || 15));
       const reason = String(payload.reason ?? "Recuperación segura de archivos huérfanos en Google Drive").trim();
 
@@ -713,6 +737,7 @@ Deno.serve(async (req: Request) => {
         p_candidates: agedCandidates,
         p_actor_uid: staff.userId,
         p_dry_run: dryRun,
+        p_confirm_delete: !dryRun && confirmDelete,
         p_reason: reason,
       });
       if (classifyErr) {
@@ -724,6 +749,13 @@ Deno.serve(async (req: Request) => {
         : [];
       const orphanNames = Array.isArray(classifyRes?.orphan_names)
         ? (classifyRes.orphan_names as string[])
+        : [];
+      const manualReviewCount = Number(classifyRes?.manual_review_count ?? 0);
+      const manualReviewNames = Array.isArray(classifyRes?.manual_review_names)
+        ? (classifyRes.manual_review_names as string[])
+        : [];
+      const manualReviewItems = Array.isArray(classifyRes?.manual_review_items)
+        ? classifyRes.manual_review_items
         : [];
       const dbOrphansFound = Number(classifyRes?.db_orphans_found ?? 0);
       const driveOrphansFound = Number(classifyRes?.drive_orphans_found ?? 0);
@@ -739,6 +771,7 @@ Deno.serve(async (req: Request) => {
 
         return jsonResponse({
           dryRun: true,
+          confirmDelete: false,
           driveConfigured: oauthReady,
           scannedDriveFiles: rawCandidates.length,
           agedCandidatesChecked: agedCandidates.length,
@@ -746,6 +779,10 @@ Deno.serve(async (req: Request) => {
           driveOrphansFound,
           orphansFound: totalOrphansFound,
           protectedCount,
+          manualReviewCount,
+          manualReviewNames,
+          manualReviewItems,
+          queuedForDeletion: 0,
           driveFilesDeleted: 0,
           pendingDriveDeletions: 0,
           pendingQueueCount: Number(count ?? 0),
@@ -760,6 +797,7 @@ Deno.serve(async (req: Request) => {
 
       return jsonResponse({
         dryRun: false,
+        confirmDelete: true,
         driveConfigured: oauthReady,
         scannedDriveFiles: rawCandidates.length,
         agedCandidatesChecked: agedCandidates.length,
@@ -767,6 +805,10 @@ Deno.serve(async (req: Request) => {
         driveOrphansFound,
         orphansFound: totalOrphansFound,
         protectedCount,
+        manualReviewCount,
+        manualReviewNames,
+        manualReviewItems,
+        queuedForDeletion: orphanDriveIds.length,
         driveFilesDeleted: queueResult.driveFilesDeleted,
         pendingDriveDeletions: queueResult.pendingDriveDeletions,
         pendingQueueCount: queueResult.pendingQueueCount,

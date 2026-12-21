@@ -1991,6 +1991,7 @@ class ReceptionOperationsRepository(
     suspend fun recoverOrphanDriveFiles(
         actor: UserAccount,
         dryRun: Boolean = true,
+        confirmDelete: Boolean = false,
         reason: String = "Recuperación segura de archivos huérfanos en Google Drive",
     ): Result<OrphanRecoveryResult> {
         return try {
@@ -1998,11 +1999,15 @@ class ReceptionOperationsRepository(
             require(actor.isOperational && actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
                 "Solo el Administrador puede analizar o recuperar archivos huérfanos en Google Drive."
             }
+            require(dryRun || confirmDelete) {
+                "La vista previa es el modo predeterminado. Se requiere confirmación explícita para eliminar huérfanos."
+            }
             if (!core.useSupabase) {
                 return Result.failure(IllegalStateException("Disponible únicamente en modo Supabase + Google Drive."))
             }
             GoogleDriveEdgeClient(core.supabaseHttp()).recoverOrphanDriveFiles(
                 dryRun = dryRun,
+                confirmDelete = confirmDelete,
                 reason = reason,
             )
         } catch (e: CancellationException) {

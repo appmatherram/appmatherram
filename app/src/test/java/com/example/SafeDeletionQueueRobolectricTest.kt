@@ -441,11 +441,156 @@ class SafeDeletionQueueRobolectricTest {
         assertEquals(1, delBroken.unlinkedDocuments.size)
         assertEquals(0, delBroken.driveFilesDeleted)
 
-        // 4. Orphan recovery deletes verified orphan while preserving active file count
-        val rec = edgeClient.recoverOrphanDriveFiles(dryRun = false, reason = "Limpieza de prueba").getOrThrow()
+        // 4. Orphan recovery deletes verified orphan only when confirmDelete = true while preserving active file count
+        val rec = edgeClient.recoverOrphanDriveFiles(
+            dryRun = false,
+            confirmDelete = true,
+            reason = "Limpieza de prueba",
+        ).getOrThrow()
         assertEquals(1, rec.driveFilesDeleted)
         assertEquals(1, rec.protectedCount)
         assertEquals(0, rec.pendingQueueCount)
+    }
+
+    @Test
+    fun recoverOrphanDriveFiles_defaultsToPreview_refusesUnconfirmedDelete_andParsesManualReview() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val recordedRequests = mutableListOf<Pair<String, String>>()
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val action = req.url.queryParameter("action").orEmpty()
+            val buffer = okio.Buffer()
+            req.body?.writeTo(buffer)
+            val bodyStr = buffer.readUtf8()
+            recordedRequests += action to bodyStr
+
+            val respJson = JSONObject().apply {
+                put("dryRun", true)
+                put("confirmDelete", false)
+                put("driveConfigured", true)
+                put("scannedDriveFiles", 5)
+                put("dbOrphansFound", 0)
+                put("driveOrphansFound", 1)
+                put("orphansFound", 1)
+                put("protectedCount", 2) // 1 active + 1 other org
+                put("manualReviewCount", 2) // 1 unproven owner + 1 shared file
+                put("manualReviewNames", JSONArray().put("sin_dueno.pdf").put("compartido.pdf"))
+                put("queuedForDeletion", 0)
+                put("driveFilesDeleted", 0)
+                put("pendingDriveDeletions", 0)
+                put("pendingQueueCount", 0)
+                put("driveErrors", JSONArray())
+                put("orphanNames", JSONArray().put("huerfano_verificado.pdf"))
+            }.toString()
+
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(respJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val session = SupabaseAuthSession(
+            userId = "uid_admin_test",
+            email = "admin@matherram.local",
+            accessToken = "mock-jwt",
+            refreshToken = "mock-refresh",
+            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 3600L,
+        )
+        val edgeClient = GoogleDriveEdgeClient(SupabaseHttpClient.createForTesting(ctx, okHttp, session))
+
+        // 1. Default call MUST request dryRun = true and confirmDelete = false
+        val preview = edgeClient.recoverOrphanDriveFiles().getOrThrow()
+        assertTrue(preview.dryRun)
+        assertFalse(preview.confirmDelete)
+        assertEquals(2, preview.protectedCount)
+        assertEquals(2, preview.manualReviewCount)
+        assertEquals(listOf("sin_dueno.pdf", "compartido.pdf"), preview.manualReviewNames)
+        assertEquals(0, preview.driveFilesDeleted)
+        val sentPayload = JSONObject(recordedRequests.single().second)
+        assertTrue(sentPayload.getBoolean("dryRun"))
+        assertFalse(sentPayload.getBoolean("confirmDelete"))
+
+        // 2. Calling with dryRun = false without confirmDelete = true MUST fail locally before hitting the network
+        val rejected = edgeClient.recoverOrphanDriveFiles(dryRun = false, confirmDelete = false)
+        assertTrue(rejected.isFailure)
+        assertEquals(1, recordedRequests.size)
+    }
+
+    @Test
+    fun deduplicatedUploadRollback_neverDeletesReusedDriveFileOnSubsequentFailure() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val deletedDriveIds = mutableListOf<String>()
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val action = req.url.queryParameter("action").orEmpty()
+            val buffer = okio.Buffer()
+            req.body?.writeTo(buffer)
+            val reqJson = runCatching { JSONObject(buffer.readUtf8()) }.getOrNull() ?: JSONObject()
+
+            val respJson = when (action) {
+                "delete_files" -> {
+                    val arr = reqJson.optJSONArray("driveFileIds") ?: JSONArray()
+                    for (i in 0 until arr.length()) {
+                        deletedDriveIds += arr.getString(i)
+                    }
+                    JSONObject().put("driveFilesDeleted", arr.length())
+                }
+                else -> JSONObject()
+            }.toString()
+
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(respJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val session = SupabaseAuthSession(
+            userId = "uid_admin_test",
+            email = "admin@matherram.local",
+            accessToken = "mock-jwt",
+            refreshToken = "mock-refresh",
+            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 3600L,
+        )
+        val edgeClient = GoogleDriveEdgeClient(SupabaseHttpClient.createForTesting(ctx, okHttp, session))
+
+        // Simulate reused PDF via SHA-256 deduplication + newly uploaded XML failing DB write
+        val reusedPdf = com.example.data.media.EvidencePhotoManager.UploadedInvoiceDocument(
+            fileName = "duplicada.pdf",
+            storagePath = "drive://drv_existing_pdf/duplicada.pdf",
+            googleDriveFileId = "gdrv_reused_shared_pdf",
+            driveRowId = "drv_existing_pdf",
+            sha256Hex = "sha256_same",
+            deduplicated = true,
+        )
+        val newXml = com.example.data.media.EvidencePhotoManager.UploadedInvoiceDocument(
+            fileName = "nueva.xml",
+            storagePath = "drive://drv_new_xml/nueva.xml",
+            googleDriveFileId = "gdrv_brand_new_xml",
+            driveRowId = "drv_new_xml",
+            sha256Hex = "sha256_xml_new",
+            deduplicated = false,
+        )
+
+        val idsToRollback = listOfNotNull(
+            reusedPdf.takeIf { !it.deduplicated }?.googleDriveFileId,
+            newXml.takeIf { !it.deduplicated }?.googleDriveFileId,
+        )
+        if (idsToRollback.isNotEmpty()) {
+            edgeClient.deleteDriveFiles(idsToRollback).getOrThrow()
+        }
+
+        assertEquals(listOf("gdrv_brand_new_xml"), deletedDriveIds)
+        assertFalse(deletedDriveIds.contains("gdrv_reused_shared_pdf"))
     }
 
     @Test
@@ -482,3 +627,4 @@ class SafeDeletionQueueRobolectricTest {
         assertTrue(dismissed)
     }
 }
+

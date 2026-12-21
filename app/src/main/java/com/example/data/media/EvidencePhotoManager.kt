@@ -58,6 +58,7 @@ object EvidencePhotoManager {
         val thumbnailStoragePath: String? = null,
         val driveFileId: String? = null,
         val sha256Hex: String? = null,
+        val deduplicated: Boolean = false,
     )
 
     data class UploadedInvoiceDocument(
@@ -67,6 +68,7 @@ object EvidencePhotoManager {
         val sha256Hex: String = "",
         val fileName: String = "",
         val byteSize: Long = 0L,
+        val deduplicated: Boolean = false,
     )
 
     fun computeSha256Hex(bytes: ByteArray): String =
@@ -218,6 +220,7 @@ object EvidencePhotoManager {
                         thumbnailStoragePath = null,
                         driveFileId = uploadRes.fileId,
                         sha256Hex = uploadRes.sha256.ifBlank { sha },
+                        deduplicated = uploadRes.deduplicated,
                     ),
                 )
             }
@@ -323,6 +326,7 @@ object EvidencePhotoManager {
                         sha256Hex = resolvedSha,
                         fileName = safeFileName,
                         byteSize = uploadRes.byteSize.coerceAtLeast(rawBytes.size.toLong()),
+                        deduplicated = uploadRes.deduplicated,
                     ),
                 )
             }

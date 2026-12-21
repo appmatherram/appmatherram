@@ -217,12 +217,27 @@ export async function uploadPrivateFileToDrive(params: {
   fileName: string;
   mimeType: string;
   bytes: Uint8Array;
+  appProperties?: Record<string, string>;
 }): Promise<{ driveFileId: string; byteSize: number }> {
   const boundary = `matherram_${crypto.randomUUID().replace(/-/g, "")}`;
-  const metadataPart = JSON.stringify({
+  const cleanAppProps: Record<string, string> = {};
+  if (params.appProperties) {
+    for (const [k, v] of Object.entries(params.appProperties)) {
+      const key = k.trim().slice(0, 48);
+      const val = String(v ?? "").trim().slice(0, 64);
+      if (key && val) {
+        cleanAppProps[key] = val;
+      }
+    }
+  }
+  const metadataPayload: Record<string, unknown> = {
     name: params.fileName,
     parents: [params.folderId],
-  });
+  };
+  if (Object.keys(cleanAppProps).length > 0) {
+    metadataPayload.appProperties = cleanAppProps;
+  }
+  const metadataPart = JSON.stringify(metadataPayload);
 
   const encoder = new TextEncoder();
   const preamble = encoder.encode(
@@ -324,6 +339,10 @@ export interface DriveListedCandidate {
   parent_names: string[];
   created_time: string;
   mime_type: string;
+  shared: boolean;
+  owned_by_me: boolean;
+  app_properties: Record<string, string>;
+  matherram_folder_verified: boolean;
 }
 
 export async function listManagedDocumentFilesForOrphanScan(
@@ -340,11 +359,11 @@ export async function listManagedDocumentFilesForOrphanScan(
   }
 
   // Only inspect managed reception subfolders (Facturas & Evidencias), never Respaldos/Reportes or external folders
-  const queue: Array<{ id: string; name: string; depth: number }> = [];
+  const queue: Array<{ id: string; name: string; ancestors: string[]; depth: number }> = [];
   for (const topName of ["Facturas", "Evidencias"]) {
     const topId = await findDriveFolder(accessToken, topName, rootFolderId);
     if (topId) {
-      queue.push({ id: topId, name: topName, depth: 0 });
+      queue.push({ id: topId, name: topName, ancestors: ["MATHERRAM", topName], depth: 0 });
     }
   }
 
@@ -363,7 +382,9 @@ export async function listManagedDocumentFilesForOrphanScan(
       const q = `'${current.id}' in parents and trashed = false`;
       const params = new URLSearchParams({
         q,
-        fields: "nextPageToken,files(id,name,mimeType,createdTime)",
+        fields: "nextPageToken,files(id,name,mimeType,createdTime,shared,ownedByMe,appProperties,parents)",
+        includeItemsFromAllDrives: "false",
+        supportsAllDrives: "false",
         pageSize: "100",
       });
       if (pageToken) {
@@ -387,15 +408,33 @@ export async function listManagedDocumentFilesForOrphanScan(
 
         if (fMime === "application/vnd.google-apps.folder") {
           if (!visitedFolders.has(fId) && current.depth < 8) {
-            queue.push({ id: fId, name: fName, depth: current.depth + 1 });
+            queue.push({
+              id: fId,
+              name: fName,
+              ancestors: [...current.ancestors, fName].filter(Boolean),
+              depth: current.depth + 1,
+            });
           }
         } else if (results.length < maxFiles) {
+          const rawProps = f.appProperties && typeof f.appProperties === "object"
+            ? (f.appProperties as Record<string, unknown>)
+            : {};
+          const appProperties: Record<string, string> = {};
+          for (const [pk, pv] of Object.entries(rawProps)) {
+            if (typeof pv === "string" && pv.trim()) {
+              appProperties[pk] = pv.trim();
+            }
+          }
           results.push({
             drive_file_id: fId,
             name: fName,
-            parent_names: current.name ? [current.name] : [],
+            parent_names: current.ancestors,
             created_time: fCreated,
             mime_type: fMime,
+            shared: Boolean(f.shared ?? false),
+            owned_by_me: f.ownedByMe === undefined ? true : Boolean(f.ownedByMe),
+            app_properties: appProperties,
+            matherram_folder_verified: true,
           });
         }
       }

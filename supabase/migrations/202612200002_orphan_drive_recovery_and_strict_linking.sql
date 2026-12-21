@@ -139,6 +139,14 @@ BEGIN
                 RETURN TRUE;
             END IF;
 
+            IF COALESCE(TRIM(v_df.drive_file_id), '') <> '' AND EXISTS (
+                SELECT 1 FROM public.invoices i
+                WHERE i.drive_pdf_file_id = TRIM(v_df.drive_file_id)
+                   OR i.drive_xml_file_id = TRIM(v_df.drive_file_id)
+            ) THEN
+                RETURN TRUE;
+            END IF;
+
             IF COALESCE(TRIM(v_df.sha256_hash), '') <> '' THEN
                 IF v_df.category IN ('FACTURA_PDF', 'FACTURA_XML') AND EXISTS (
                     SELECT 1 FROM public.invoices i
@@ -162,6 +170,45 @@ BEGIN
     IF v_file_id IS NOT NULL THEN
         v_file_prefix := 'drive://' || v_file_id || '/%';
         IF EXISTS (
+            SELECT 1 FROM public.invoices i
+            WHERE i.drive_pdf_file_id = v_file_id
+               OR i.drive_xml_file_id = v_file_id
+               OR i.storage_pdf_path = ('drive://' || v_file_id)
+               OR i.storage_pdf_path LIKE v_file_prefix
+               OR i.storage_xml_path = ('drive://' || v_file_id)
+               OR i.storage_xml_path LIKE v_file_prefix
+        ) THEN
+            RETURN TRUE;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM public.invoice_documents d
+            WHERE d.drive_file_id = v_file_id
+               OR d.storage_path = ('drive://' || v_file_id)
+               OR d.storage_path LIKE v_file_prefix
+        ) THEN
+            RETURN TRUE;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM public.evidence_photos e
+            WHERE e.drive_file_id = v_file_id
+               OR e.storage_path = ('drive://' || v_file_id)
+               OR e.storage_path LIKE v_file_prefix
+               OR e.thumbnail_storage_path = ('drive://' || v_file_id)
+               OR e.thumbnail_storage_path LIKE v_file_prefix
+        ) THEN
+            RETURN TRUE;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM public.backup_manifests b
+            WHERE b.drive_file_id = v_file_id
+        ) THEN
+            RETURN TRUE;
+        END IF;
+
+        IF EXISTS (
             SELECT 1 FROM public.drive_files df
             WHERE df.drive_file_id = v_file_id
               AND (v_row_id IS NULL OR df.id <> v_row_id)
@@ -173,16 +220,22 @@ BEGIN
                   ))
                   OR EXISTS (
                       SELECT 1 FROM public.invoices i
-                      WHERE i.drive_pdf_file_id = df.id OR i.drive_xml_file_id = df.id
+                      WHERE i.drive_pdf_file_id = df.id
+                         OR i.drive_xml_file_id = df.id
+                         OR i.drive_pdf_file_id = df.drive_file_id
+                         OR i.drive_xml_file_id = df.drive_file_id
                   )
                   OR EXISTS (
-                      SELECT 1 FROM public.invoice_documents d WHERE d.drive_file_id = df.id
+                      SELECT 1 FROM public.invoice_documents d
+                      WHERE d.drive_file_id = df.id OR d.drive_file_id = df.drive_file_id
                   )
                   OR EXISTS (
-                      SELECT 1 FROM public.evidence_photos e WHERE e.drive_file_id = df.id
+                      SELECT 1 FROM public.evidence_photos e
+                      WHERE e.drive_file_id = df.id OR e.drive_file_id = df.drive_file_id
                   )
                   OR EXISTS (
-                      SELECT 1 FROM public.backup_manifests b WHERE b.drive_file_id = df.id
+                      SELECT 1 FROM public.backup_manifests b
+                      WHERE b.drive_file_id = df.id OR b.drive_file_id = df.drive_file_id
                   )
               )
         ) THEN
@@ -209,16 +262,6 @@ BEGIN
             WHERE df.drive_file_id = v_file_id
               AND COALESCE(TRIM(df.sha256_hash), '') <> ''
               AND df.category = 'EVIDENCIA_FOTO'
-        ) THEN
-            RETURN TRUE;
-        END IF;
-
-        IF EXISTS (
-            SELECT 1 FROM public.invoices i
-            WHERE i.storage_pdf_path = ('drive://' || v_file_id)
-               OR i.storage_pdf_path LIKE v_file_prefix
-               OR i.storage_xml_path = ('drive://' || v_file_id)
-               OR i.storage_xml_path LIKE v_file_prefix
         ) THEN
             RETURN TRUE;
         END IF;
@@ -1141,16 +1184,111 @@ END;
 $$;
 
 -- ============================================================================
--- 6. SERVER-ONLY SAFE ORPHAN RECOVERY RPC (DB + GOOGLE DRIVE TREE CROSS-CHECK)
+-- 6. SERVER-ONLY PRE-DELETE REFERENCE RE-VERIFICATION (TOCTOU GUARD)
+-- ============================================================================
+
+DROP FUNCTION IF EXISTS public.fn_reverify_drive_file_before_delete(TEXT, TEXT, TEXT, UUID);
+
+CREATE OR REPLACE FUNCTION public.fn_reverify_drive_file_before_delete(
+    p_org_id TEXT,
+    p_queue_id TEXT,
+    p_drive_file_id TEXT,
+    p_actor_uid UUID DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+    v_actor public.users%ROWTYPE;
+    v_item public.drive_deletion_queue%ROWTYPE;
+    v_clean_org_id TEXT := NULLIF(TRIM(COALESCE(p_org_id, '')), '');
+    v_clean_drive_id TEXT := NULLIF(TRIM(COALESCE(p_drive_file_id, '')), '');
+    v_referenced BOOLEAN := FALSE;
+    v_cross_org BOOLEAN := FALSE;
+BEGIN
+    IF COALESCE(auth.role(), '') <> 'service_role' THEN
+        RAISE EXCEPTION 'fn_reverify_drive_file_before_delete solo puede invocarse desde el servidor (service_role).';
+    END IF;
+
+    IF v_clean_org_id IS NULL OR v_clean_drive_id IS NULL THEN
+        RAISE EXCEPTION 'Se requieren p_org_id y p_drive_file_id para reverificar antes de borrar.';
+    END IF;
+
+    IF p_actor_uid IS NOT NULL THEN
+        SELECT * INTO v_actor
+        FROM public.users
+        WHERE id = p_actor_uid
+          AND active = TRUE
+          AND status = 'ACTIVE'
+          AND role IN ('ADMIN', 'SUPERVISOR');
+        IF NOT FOUND OR v_actor.organization_id IS DISTINCT FROM v_clean_org_id THEN
+            RAISE EXCEPTION 'Acceso denegado: usuario no autorizado para reverificar borrado en esta organización.';
+        END IF;
+    END IF;
+
+    SELECT * INTO v_item
+    FROM public.drive_deletion_queue
+    WHERE id = p_queue_id
+      AND organization_id = v_clean_org_id
+      AND drive_file_id = v_clean_drive_id
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN jsonb_build_object(
+            'can_delete', FALSE,
+            'reason', 'Elemento de cola no encontrado en la organización autorizada'
+        );
+    END IF;
+
+    v_referenced := public.fn_is_drive_file_referenced(NULL, v_clean_drive_id);
+
+    SELECT EXISTS (
+        SELECT 1 FROM public.drive_files df
+        WHERE df.drive_file_id = v_clean_drive_id
+          AND df.organization_id IS DISTINCT FROM v_clean_org_id
+    ) OR EXISTS (
+        SELECT 1 FROM public.drive_deletion_queue q
+        WHERE q.drive_file_id = v_clean_drive_id
+          AND q.organization_id IS DISTINCT FROM v_clean_org_id
+          AND q.status IN ('PENDING', 'IN_PROGRESS', 'FAILED')
+    ) INTO v_cross_org;
+
+    IF v_referenced OR v_cross_org THEN
+        UPDATE public.drive_deletion_queue
+        SET status = 'COMPLETED',
+            last_error = 'Omitido en reverificación previa al borrado: archivo aún utilizado',
+            completed_at = NOW(),
+            updated_at = NOW()
+        WHERE id = v_item.id
+          AND organization_id = v_clean_org_id;
+
+        RETURN jsonb_build_object(
+            'can_delete', FALSE,
+            'reason', CASE
+                WHEN v_cross_org THEN 'Archivo asociado a otra organización; borrado cancelado'
+                ELSE 'Archivo aún utilizado por un registro activo; borrado cancelado'
+            END
+        );
+    END IF;
+
+    RETURN jsonb_build_object('can_delete', TRUE);
+END;
+$$;
+
+-- ============================================================================
+-- 7. SERVER-ONLY SAFE ORPHAN RECOVERY RPC (STRICT OWNERSHIP + MANUAL REVIEW)
 -- ============================================================================
 
 DROP FUNCTION IF EXISTS public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, TEXT);
+DROP FUNCTION IF EXISTS public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, BOOLEAN, TEXT);
 
 CREATE OR REPLACE FUNCTION public.fn_classify_and_recover_orphans(
     p_org_id TEXT,
     p_candidates JSONB DEFAULT '[]'::jsonb,
     p_actor_uid UUID DEFAULT NULL,
     p_dry_run BOOLEAN DEFAULT TRUE,
+    p_confirm_delete BOOLEAN DEFAULT FALSE,
     p_reason TEXT DEFAULT 'Recuperación segura de archivos huérfanos en Google Drive'
 )
 RETURNS JSONB
@@ -1168,11 +1306,23 @@ DECLARE
     v_file_name TEXT;
     v_photo_stem TEXT;
     v_is_protected BOOLEAN;
+    v_is_shared BOOLEAN;
+    v_app_tag TEXT;
+    v_app_org_id TEXT;
+    v_folder_verified BOOLEAN;
+    v_has_server_org_history BOOLEAN;
+    v_has_other_org_history BOOLEAN;
+    v_has_verifiable_ownership BOOLEAN;
+    v_manual_reason TEXT;
     v_in_own_queue BOOLEAN;
     v_in_other_queue BOOLEAN;
+    v_matched_cand JSONB;
     v_orphan_drive_ids TEXT[] := ARRAY[]::TEXT[];
     v_orphan_names TEXT[] := ARRAY[]::TEXT[];
+    v_manual_review_names TEXT[] := ARRAY[]::TEXT[];
+    v_manual_review_items JSONB := '[]'::jsonb;
     v_protected_count INT := 0;
+    v_manual_review_count INT := 0;
     v_db_orphans_found INT := 0;
     v_drive_orphans_found INT := 0;
     v_scanned_candidates INT := 0;
@@ -1184,6 +1334,10 @@ BEGIN
 
     IF COALESCE(auth.role(), '') <> 'service_role' THEN
         RAISE EXCEPTION 'fn_classify_and_recover_orphans solo puede invocarse desde el servidor (service_role).';
+    END IF;
+
+    IF NOT COALESCE(p_dry_run, TRUE) AND NOT COALESCE(p_confirm_delete, FALSE) THEN
+        RAISE EXCEPTION 'La vista previa es el modo predeterminado; se requiere confirmación explícita (p_confirm_delete = TRUE) para encolar o eliminar huérfanos.';
     END IF;
 
     IF p_actor_uid IS NULL THEN
@@ -1204,7 +1358,7 @@ BEGIN
         RAISE EXCEPTION 'Acceso denegado: no puedes recuperar archivos de otra organización.';
     END IF;
 
-    -- Phase A: Find DB drive_files orphans scoped to actor's organization (non-backup, >15m old)
+    -- Phase A: DB drive_files orphans scoped strictly to actor's organization (non-backup, >15m old)
     FOR v_db_row IN
         SELECT df.id, df.drive_file_id, df.file_name, df.invoice_id, df.reception_label
         FROM public.drive_files df
@@ -1214,6 +1368,53 @@ BEGIN
           AND NOT public.fn_is_drive_file_referenced(df.id, df.drive_file_id)
         FOR UPDATE SKIP LOCKED
     LOOP
+        IF COALESCE(TRIM(v_db_row.drive_file_id), '') <> '' THEN
+            SELECT EXISTS (
+                SELECT 1 FROM public.drive_files df_other
+                WHERE df_other.drive_file_id = v_db_row.drive_file_id
+                  AND df_other.organization_id IS DISTINCT FROM v_actor.organization_id
+            ) OR EXISTS (
+                SELECT 1 FROM public.drive_deletion_queue q_other
+                WHERE q_other.drive_file_id = v_db_row.drive_file_id
+                  AND q_other.organization_id IS DISTINCT FROM v_actor.organization_id
+                  AND q_other.status IN ('PENDING', 'IN_PROGRESS', 'FAILED')
+            ) INTO v_in_other_queue;
+
+            IF v_in_other_queue THEN
+                v_protected_count := v_protected_count + 1;
+                CONTINUE;
+            END IF;
+
+            SELECT c INTO v_matched_cand
+            FROM jsonb_array_elements(COALESCE(p_candidates, '[]'::jsonb)) AS c
+            WHERE NULLIF(TRIM(COALESCE(c->>'drive_file_id', '')), '') = v_db_row.drive_file_id
+            LIMIT 1;
+
+            IF v_matched_cand IS NOT NULL THEN
+                v_is_shared := COALESCE((v_matched_cand->>'shared')::boolean, FALSE)
+                    OR NOT COALESCE((v_matched_cand->>'owned_by_me')::boolean, TRUE);
+                v_app_org_id := NULLIF(TRIM(COALESCE(v_matched_cand->'app_properties'->>'organization_id', '')), '');
+                IF v_app_org_id IS NOT NULL AND v_app_org_id IS DISTINCT FROM v_actor.organization_id THEN
+                    v_protected_count := v_protected_count + 1;
+                    CONTINUE;
+                END IF;
+                IF v_is_shared THEN
+                    v_manual_review_count := v_manual_review_count + 1;
+                    IF COALESCE(TRIM(v_db_row.file_name), '') <> '' AND COALESCE(array_length(v_manual_review_names, 1), 0) < 50 THEN
+                        v_manual_review_names := array_append(v_manual_review_names, v_db_row.file_name);
+                    END IF;
+                    v_manual_review_items := v_manual_review_items || jsonb_build_array(
+                        jsonb_build_object(
+                            'drive_file_id', v_db_row.drive_file_id,
+                            'name', COALESCE(v_db_row.file_name, v_db_row.drive_file_id),
+                            'reason', 'Archivo compartido o sin propiedad exclusiva en Drive; requiere revisión manual'
+                        )
+                    );
+                    CONTINUE;
+                END IF;
+            END IF;
+        END IF;
+
         v_db_orphans_found := v_db_orphans_found + 1;
         IF COALESCE(TRIM(v_db_row.file_name), '') <> '' AND COALESCE(array_length(v_orphan_names, 1), 0) < 50 THEN
             v_orphan_names := array_append(v_orphan_names, v_db_row.file_name);
@@ -1225,7 +1426,7 @@ BEGIN
             END IF;
         END IF;
 
-        IF NOT p_dry_run THEN
+        IF NOT p_dry_run AND p_confirm_delete THEN
             DELETE FROM public.drive_files
             WHERE id = v_db_row.id
               AND organization_id = v_actor.organization_id;
@@ -1256,7 +1457,7 @@ BEGIN
         END IF;
     END LOOP;
 
-    -- Phase B: Classify Google Drive candidates against ALL receptions/tables across organizations
+    -- Phase B: Classify Google Drive candidates requiring BOTH global reference safety AND verifiable MATHERRAM + admin org ownership
     FOR v_cand IN SELECT * FROM jsonb_array_elements(COALESCE(p_candidates, '[]'::jsonb))
     LOOP
         v_drive_id := NULLIF(TRIM(COALESCE(v_cand->>'drive_file_id', '')), '');
@@ -1266,11 +1467,20 @@ BEGIN
         v_scanned_candidates := v_scanned_candidates + 1;
         v_file_name := COALESCE(TRIM(v_cand->>'name'), '');
         v_photo_stem := split_part(v_file_name, '.', 1);
+        v_app_tag := NULLIF(TRIM(COALESCE(v_cand->'app_properties'->>'app', '')), '');
+        v_app_org_id := NULLIF(TRIM(COALESCE(v_cand->'app_properties'->>'organization_id', '')), '');
+        v_is_shared := COALESCE((v_cand->>'shared')::boolean, FALSE)
+            OR NOT COALESCE((v_cand->>'owned_by_me')::boolean, TRUE);
+        v_folder_verified := COALESCE((v_cand->>'matherram_folder_verified')::boolean, FALSE);
 
-        -- Cross-check global references & other org queues/files so active receptions are NEVER harmed
+        -- Cross-check global references, foreign org metadata, and active reception folders
         v_is_protected := FALSE;
 
         IF public.fn_is_drive_file_referenced(NULL, v_drive_id) THEN
+            v_is_protected := TRUE;
+        END IF;
+
+        IF NOT v_is_protected AND v_app_org_id IS NOT NULL AND v_app_org_id IS DISTINCT FROM v_actor.organization_id THEN
             v_is_protected := TRUE;
         END IF;
 
@@ -1294,7 +1504,6 @@ BEGIN
             END IF;
         END IF;
 
-        -- Protect files residing in folders named with an active invoice_id (e.g. "F-123_inv_abcd...")
         IF NOT v_is_protected AND EXISTS (
             SELECT 1
             FROM jsonb_array_elements_text(COALESCE(v_cand->'parent_names', '[]'::jsonb)) AS p(folder_name),
@@ -1305,7 +1514,6 @@ BEGIN
             v_is_protected := TRUE;
         END IF;
 
-        -- Protect evidence images matching an active evidence_photos.photo_id (even if drive_file_id column was blank)
         IF NOT v_is_protected AND v_photo_stem LIKE 'ev_%' AND EXISTS (
             SELECT 1 FROM public.evidence_photos e
             WHERE e.photo_id = v_photo_stem
@@ -1318,8 +1526,59 @@ BEGIN
             CONTINUE;
         END IF;
 
-        -- Skip double-counting if already counted from Phase A DB orphans
+        -- Skip if already handled in Phase A DB orphans or classified into manual review
         IF v_drive_id = ANY(v_orphan_drive_ids) THEN
+            CONTINUE;
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM jsonb_array_elements(v_manual_review_items) AS m
+            WHERE m->>'drive_file_id' = v_drive_id
+        ) THEN
+            CONTINUE;
+        END IF;
+
+        -- Require verifiable MATHERRAM + organization ownership AND no sharing ambiguity
+        SELECT EXISTS (
+            SELECT 1 FROM public.drive_deletion_queue q
+            WHERE q.drive_file_id = v_drive_id
+              AND q.organization_id = v_actor.organization_id
+        ) INTO v_has_server_org_history;
+
+        SELECT EXISTS (
+            SELECT 1 FROM public.drive_deletion_queue q
+            WHERE q.drive_file_id = v_drive_id
+              AND q.organization_id IS DISTINCT FROM v_actor.organization_id
+        ) INTO v_has_other_org_history;
+
+        v_has_verifiable_ownership :=
+            NOT v_is_shared
+            AND NOT v_has_other_org_history
+            AND (v_app_tag IS NULL OR v_app_tag = 'MATHERRAM')
+            AND (
+                (v_app_tag = 'MATHERRAM' AND v_app_org_id = v_actor.organization_id)
+                OR (v_folder_verified AND v_has_server_org_history)
+            );
+
+        IF NOT v_has_verifiable_ownership THEN
+            v_manual_review_count := v_manual_review_count + 1;
+            IF v_file_name <> '' AND COALESCE(array_length(v_manual_review_names, 1), 0) < 50 THEN
+                v_manual_review_names := array_append(v_manual_review_names, v_file_name);
+            END IF;
+            v_manual_reason := CASE
+                WHEN v_is_shared THEN 'Archivo compartido o sin propiedad exclusiva en Drive; requiere revisión manual'
+                WHEN v_app_tag IS DISTINCT FROM 'MATHERRAM' AND NOT v_has_server_org_history
+                    THEN 'Sin etiqueta verificable de pertenencia a MATHERRAM; requiere revisión manual'
+                WHEN v_app_org_id IS DISTINCT FROM v_actor.organization_id AND NOT v_has_server_org_history
+                    THEN 'Organización propietaria no verificada en Drive/BD; requiere revisión manual'
+                ELSE 'Pertenencia organizacional ambigua; requiere revisión manual'
+            END;
+            v_manual_review_items := v_manual_review_items || jsonb_build_array(
+                jsonb_build_object(
+                    'drive_file_id', v_drive_id,
+                    'name', COALESCE(NULLIF(v_file_name, ''), v_drive_id),
+                    'reason', v_manual_reason
+                )
+            );
             CONTINUE;
         END IF;
 
@@ -1329,7 +1588,7 @@ BEGIN
         END IF;
         v_orphan_drive_ids := array_append(v_orphan_drive_ids, v_drive_id);
 
-        IF NOT p_dry_run THEN
+        IF NOT p_dry_run AND p_confirm_delete THEN
             SELECT EXISTS (
                 SELECT 1 FROM public.drive_deletion_queue q
                 WHERE q.organization_id = v_actor.organization_id
@@ -1362,7 +1621,7 @@ BEGIN
         END IF;
     END LOOP;
 
-    IF NOT p_dry_run AND (v_db_orphans_found > 0 OR v_drive_orphans_found > 0) THEN
+    IF NOT p_dry_run AND p_confirm_delete AND (v_db_orphans_found > 0 OR v_drive_orphans_found > 0 OR v_manual_review_count > 0) THEN
         INSERT INTO public.audit_logs (
             id, action, actor_uid, actor_name, actor_role, target_collection, target_id,
             reason, metadata, summary, organization_id, created_at
@@ -1380,12 +1639,14 @@ BEGIN
                 'db_orphans_found', v_db_orphans_found,
                 'drive_orphans_found', v_drive_orphans_found,
                 'protected_count', v_protected_count,
+                'manual_review_count', v_manual_review_count,
                 'queued_drive_ids_count', COALESCE(array_length(v_orphan_drive_ids, 1), 0)
             ),
             'Usuario ' || v_actor.display_name || ' ejecutó recuperación de huérfanos: ' ||
-                COALESCE(array_length(v_orphan_drive_ids, 1), 0) || ' huérfano(s) encolados (' ||
+                COALESCE(array_length(v_orphan_drive_ids, 1), 0) || ' huérfano(s) verificados (' ||
                 v_db_orphans_found || ' en BD, ' || v_drive_orphans_found || ' en Drive), ' ||
-                v_protected_count || ' archivo(s) protegidos.',
+                v_protected_count || ' protegido(s), ' ||
+                v_manual_review_count || ' a revisión manual.',
             v_actor.organization_id,
             NOW()
         );
@@ -1393,11 +1654,15 @@ BEGIN
 
     RETURN jsonb_build_object(
         'dry_run', p_dry_run,
+        'confirm_delete', p_confirm_delete,
         'scanned_candidates', v_scanned_candidates,
         'db_orphans_found', v_db_orphans_found,
         'drive_orphans_found', v_drive_orphans_found,
         'total_orphans_found', COALESCE(array_length(v_orphan_drive_ids, 1), 0),
         'protected_count', v_protected_count,
+        'manual_review_count', v_manual_review_count,
+        'manual_review_names', to_jsonb(COALESCE(v_manual_review_names, ARRAY[]::TEXT[])),
+        'manual_review_items', v_manual_review_items,
         'orphan_drive_ids', to_jsonb(COALESCE(v_orphan_drive_ids, ARRAY[]::TEXT[])),
         'orphan_names', to_jsonb(COALESCE(v_orphan_names, ARRAY[]::TEXT[]))
     );
@@ -1408,7 +1673,10 @@ $$;
 REVOKE ALL ON FUNCTION public.fn_is_drive_file_referenced(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.fn_is_drive_file_referenced(TEXT, TEXT) TO service_role;
 
-REVOKE ALL ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, TEXT) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, TEXT) TO service_role;
+REVOKE ALL ON FUNCTION public.fn_reverify_drive_file_before_delete(TEXT, TEXT, TEXT, UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.fn_reverify_drive_file_before_delete(TEXT, TEXT, TEXT, UUID) TO service_role;
+
+REVOKE ALL ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, BOOLEAN, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, BOOLEAN, TEXT) TO service_role;
 
 NOTIFY pgrst, 'reload schema';
