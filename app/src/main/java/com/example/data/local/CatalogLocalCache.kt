@@ -1,0 +1,1372 @@
+package com.example.data.local
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.database.sqlite.SQLiteStatement
+import com.example.domain.catalog.CatalogChunkEngine
+import com.example.domain.catalog.CodeInterpreter
+import com.example.domain.catalog.ProductMatcher
+import com.example.domain.model.BarcodeMapping
+import com.example.domain.model.MasterProduct
+import com.example.domain.model.SupplierParsingRule
+import com.example.domain.model.SupplierProductMapping
+import com.example.data.sync.CachedDriveFile
+import com.example.data.sync.LocalStorageStats
+import com.example.data.sync.PendingSyncOp
+import com.example.data.sync.SyncOpStatus
+import com.example.data.sync.SyncOpType
+import com.google.firebase.Timestamp
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import java.io.File
+import java.util.Date
+import java.util.Locale
+
+private const val CACHE_DB_NAME = "matherram_catalog_cache.db"
+const val CATALOG_CACHE_DB_VERSION = 3
+
+data class LocalManifestState(
+    val manifestVersion: Long = 0L,
+    val manifestHash: String = "",
+    val lastCheckMs: Long = 0L,
+    val lastSyncMs: Long = 0L,
+    val totalProducts: Int = 0,
+    val supplierDataVersion: Long = 0L,
+    val barcodeMappingsVersion: Long = 0L,
+)
+
+/**
+ * Caché relacional SQLite local para optimizar lecturas de Firestore:
+ * - Almacena productos maestros, índice invertido de códigos (`product_code_index`),
+ *   búsqueda de texto completo (`products_fts` FTS4), metadatos de `catalogChunks`,
+ *   equivalencias proveedor-producto, reglas por RFC y códigos de barras.
+ * - Realiza migración de esquema NO destructiva en `onUpgrade` (conserva productos en caché).
+ * - Resuelve búsquedas y escaneos en milisegundos con 0 lecturas de Firestore.
+ */
+class CatalogLocalCache(
+    context: Context,
+    dbName: String = CACHE_DB_NAME,
+) : SQLiteOpenHelper(context.applicationContext, dbName, null, CATALOG_CACHE_DB_VERSION) {
+
+    init {
+        // Debe configurarse en el helper ANTES de abrir la BD para evitar que SQLite ejecute
+        // PRAGMA journal_mode=TRUNCATE al inicializar y choque con lectores/escritores activos.
+        setWriteAheadLoggingEnabled(true)
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        runCatching {
+            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
+        }
+    }
+
+    private val appContext: Context = context.applicationContext
+
+    private val _totalPendingSyncOps = MutableStateFlow(0)
+    val totalPendingSyncOps: StateFlow<Int> = _totalPendingSyncOps.asStateFlow()
+
+    override fun onCreate(db: SQLiteDatabase) {
+        createCoreTables(db)
+        createV2IndexesAndTables(db)
+        createV3SyncAndDriveTables(db)
+    }
+
+    private fun createCoreTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS products (
+                internal_product_id TEXT PRIMARY KEY,
+                product_name TEXT NOT NULL,
+                original_code1 TEXT NOT NULL,
+                original_code2 TEXT NOT NULL,
+                normalized_code1 TEXT NOT NULL,
+                normalized_code2 TEXT NOT NULL,
+                identified_provider_code TEXT,
+                identified_barcode TEXT,
+                identified_barcode_format TEXT,
+                code_classification_note TEXT,
+                additional_equivalences_json TEXT NOT NULL,
+                normalized_all_codes_json TEXT NOT NULL,
+                search_tokens_json TEXT NOT NULL,
+                unit_of_measure TEXT NOT NULL,
+                presentation TEXT,
+                supplier_name TEXT,
+                active INTEGER NOT NULL,
+                has_corrupted_code INTEGER NOT NULL,
+                corruption_note TEXT,
+                import_batch_id TEXT,
+                modification_count INTEGER NOT NULL,
+                organization_id TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                chunk_id TEXT NOT NULL DEFAULT '',
+                bucket_key TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_products_active ON products(active, product_name)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_products_codes ON products(normalized_code1, normalized_code2)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS supplier_mappings (
+                id TEXT PRIMARY KEY,
+                supplier_key TEXT NOT NULL,
+                supplier_rfc TEXT,
+                supplier_name TEXT NOT NULL,
+                provider_code TEXT NOT NULL,
+                normalized_provider_code TEXT NOT NULL,
+                internal_product_id TEXT NOT NULL,
+                master_product_name TEXT NOT NULL,
+                confirmed_by_uid TEXT NOT NULL,
+                confirmed_by_name TEXT NOT NULL,
+                active INTEGER NOT NULL,
+                organization_id TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_smap_lookup ON supplier_mappings(normalized_provider_code, active)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS supplier_parsing_rules (
+                id TEXT PRIMARY KEY,
+                supplier_rfc TEXT NOT NULL,
+                supplier_name TEXT NOT NULL,
+                template_id TEXT NOT NULL,
+                format_version INTEGER NOT NULL,
+                code_placement TEXT NOT NULL,
+                separator TEXT,
+                code_regex TEXT,
+                code_col_idx INTEGER,
+                qty_col_idx INTEGER,
+                unit_col_idx INTEGER,
+                desc_col_idx INTEGER,
+                header_markers_json TEXT NOT NULL,
+                date_format_hint TEXT,
+                folio_marker TEXT,
+                ignored_keywords_json TEXT NOT NULL,
+                layout_signature TEXT,
+                active INTEGER NOT NULL,
+                prefers_xml INTEGER NOT NULL,
+                updated_by_uid TEXT NOT NULL,
+                updated_by_name TEXT NOT NULL,
+                organization_id TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_srule_rfc ON supplier_parsing_rules(supplier_rfc, active)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS barcode_mappings (
+                id TEXT PRIMARY KEY,
+                barcode TEXT NOT NULL,
+                barcode_format TEXT,
+                internal_code TEXT NOT NULL,
+                internal_product_id TEXT,
+                product_description TEXT NOT NULL,
+                supplier_name TEXT,
+                supplier_rfc TEXT,
+                unit_of_measure TEXT,
+                presentation TEXT,
+                verified_by_uid TEXT NOT NULL,
+                verified_by_name TEXT NOT NULL,
+                organization_id TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_bmap_code ON barcode_mappings(barcode)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                collection_name TEXT PRIMARY KEY,
+                last_updated_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+    }
+
+    private fun createV2IndexesAndTables(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_products_chunk ON products(chunk_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_products_bucket ON products(bucket_key)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS product_code_index (
+                normalized_code TEXT NOT NULL,
+                internal_product_id TEXT NOT NULL,
+                PRIMARY KEY (normalized_code, internal_product_id)
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_pci_code ON product_code_index(normalized_code)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_pci_product ON product_code_index(internal_product_id)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS catalog_chunks_meta (
+                chunk_id TEXT PRIMARY KEY,
+                bucket_key TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                item_count INTEGER NOT NULL,
+                byte_size INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS catalog_sync_state (
+                state_key TEXT PRIMARY KEY,
+                value_text TEXT NOT NULL DEFAULT '',
+                value_long INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
+
+        db.execSQL(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS products_fts USING fts4(
+                internal_product_id,
+                product_name,
+                codes_text,
+                tokens_text,
+                notindexed=internal_product_id
+            )
+            """.trimIndent(),
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Migración NO destructiva: preserva 100% de los datos locales existentes.
+        if (oldVersion < 2) {
+            val existingCols = mutableSetOf<String>()
+            db.rawQuery("PRAGMA table_info(products)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0) existingCols.add(c.getString(nameIdx))
+                }
+            }
+            if ("chunk_id" !in existingCols) {
+                db.execSQL("ALTER TABLE products ADD COLUMN chunk_id TEXT NOT NULL DEFAULT ''")
+            }
+            if ("bucket_key" !in existingCols) {
+                db.execSQL("ALTER TABLE products ADD COLUMN bucket_key TEXT NOT NULL DEFAULT ''")
+            }
+            if ("content_hash" !in existingCols) {
+                db.execSQL("ALTER TABLE products ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
+            }
+            createCoreTables(db)
+            createV2IndexesAndTables(db)
+            backfillV2IndexesFromExistingProducts(db)
+        }
+        if (oldVersion < 3) {
+            createV3SyncAndDriveTables(db)
+        }
+    }
+
+    private fun createV3SyncAndDriveTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS pending_sync_ops (
+                operation_id TEXT PRIMARY KEY,
+                invoice_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                op_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
+                created_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_pending_sync_inv ON pending_sync_ops(invoice_id, status)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_pending_sync_retry ON pending_sync_ops(status, next_retry_at_ms)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS drive_file_cache (
+                file_key TEXT PRIMARY KEY,
+                drive_file_id TEXT NOT NULL DEFAULT '',
+                sha256 TEXT NOT NULL DEFAULT '',
+                local_path TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                last_accessed_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_drive_cache_sha ON drive_file_cache(sha256)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_drive_cache_lru ON drive_file_cache(last_accessed_ms)")
+    }
+
+    private fun backfillV2IndexesFromExistingProducts(db: SQLiteDatabase) {
+        val existing = mutableListOf<MasterProduct>()
+        db.rawQuery("SELECT * FROM products", null).use { c ->
+            while (c.moveToNext()) {
+                existing.add(c.toMasterProduct())
+            }
+        }
+        if (existing.isEmpty()) return
+        val insertCodeStmt = db.compileStatement(
+            "INSERT OR IGNORE INTO product_code_index(normalized_code, internal_product_id) VALUES (?, ?)",
+        )
+        val insertFtsStmt = db.compileStatement(
+            "INSERT INTO products_fts(internal_product_id, product_name, codes_text, tokens_text) VALUES (?, ?, ?, ?)",
+        )
+        val updateHashStmt = db.compileStatement(
+            "UPDATE products SET bucket_key = ?, content_hash = ? WHERE internal_product_id = ?",
+        )
+        existing.forEach { prod ->
+            val id = prod.internalProductId
+            val bucket = CatalogChunkEngine.bucketForProductId(id)
+            val hash = CatalogChunkEngine.computeProductContentHash(prod)
+            updateHashStmt.clearBindings()
+            updateHashStmt.bindString(1, bucket)
+            updateHashStmt.bindString(2, hash)
+            updateHashStmt.bindString(3, id)
+            updateHashStmt.executeUpdateDelete()
+
+            collectAllNormalizedCodesForProduct(prod).forEach { code ->
+                insertCodeStmt.clearBindings()
+                insertCodeStmt.bindString(1, code)
+                insertCodeStmt.bindString(2, id)
+                insertCodeStmt.executeInsert()
+            }
+
+            insertFtsStmt.clearBindings()
+            insertFtsStmt.bindString(1, id)
+            insertFtsStmt.bindString(2, prod.productName)
+            insertFtsStmt.bindString(3, buildFtsCodesText(prod))
+            insertFtsStmt.bindString(4, prod.searchTokens.joinToString(" "))
+            insertFtsStmt.executeInsert()
+        }
+    }
+
+    fun getLastSyncMs(collectionName: String): Long {
+        readableDatabase.rawQuery(
+            "SELECT last_updated_ms FROM sync_meta WHERE collection_name = ?",
+            arrayOf(collectionName),
+        ).use { c ->
+            return if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+    }
+
+    fun setLastSyncMs(collectionName: String, epochMs: Long) {
+        val cv = ContentValues().apply {
+            put("collection_name", collectionName)
+            put("last_updated_ms", epochMs)
+        }
+        writableDatabase.insertWithOnConflict("sync_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getManifestSyncState(): LocalManifestState {
+        val map = mutableMapOf<String, Pair<String, Long>>()
+        readableDatabase.rawQuery("SELECT state_key, value_text, value_long FROM catalog_sync_state", null).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0)] = c.getString(1) to c.getLong(2)
+            }
+        }
+        return LocalManifestState(
+            manifestVersion = map[STATE_MANIFEST_VERSION]?.second ?: 0L,
+            manifestHash = map[STATE_MANIFEST_HASH]?.first.orEmpty(),
+            lastCheckMs = map[STATE_LAST_MANIFEST_CHECK_MS]?.second ?: 0L,
+            lastSyncMs = map[STATE_LAST_MANIFEST_SYNC_MS]?.second ?: 0L,
+            totalProducts = (map[STATE_MANIFEST_TOTAL_PRODUCTS]?.second ?: 0L).toInt(),
+            supplierDataVersion = map[STATE_SUPPLIER_DATA_VERSION]?.second ?: 0L,
+            barcodeMappingsVersion = map[STATE_BARCODE_MAPPINGS_VERSION]?.second ?: 0L,
+        )
+    }
+
+    fun setLastManifestCheckMs(epochMs: Long) {
+        putSyncState(writableDatabase, STATE_LAST_MANIFEST_CHECK_MS, "", epochMs)
+    }
+
+    fun saveSyncCheckpoint(key: String, payloadJson: String) {
+        putSyncState(writableDatabase, "ckpt_$key", payloadJson, System.currentTimeMillis())
+    }
+
+    fun loadSyncCheckpoint(key: String): String? {
+        readableDatabase.rawQuery(
+            "SELECT value_text FROM catalog_sync_state WHERE state_key = ?",
+            arrayOf("ckpt_$key"),
+        ).use { c ->
+            return if (c.moveToFirst()) c.getString(0).takeIf { it.isNotBlank() } else null
+        }
+    }
+
+    fun clearSyncCheckpoint(key: String) {
+        writableDatabase.delete("catalog_sync_state", "state_key = ?", arrayOf("ckpt_$key"))
+    }
+
+    fun getInstalledChunkHashes(): Map<String, String> {
+        val map = linkedMapOf<String, String>()
+        readableDatabase.rawQuery("SELECT chunk_id, content_hash FROM catalog_chunks_meta", null).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0)] = c.getString(1)
+            }
+        }
+        return map
+    }
+
+    fun getInstalledChunksCount(): Int {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM catalog_chunks_meta", null).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun getProductCount(onlyActive: Boolean = false): Int {
+        val sql = if (onlyActive) "SELECT COUNT(*) FROM products WHERE active = 1" else "SELECT COUNT(*) FROM products"
+        readableDatabase.rawQuery(sql, null).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun getProductsInBuckets(baseBucketKeys: Set<String>): List<MasterProduct> {
+        if (baseBucketKeys.isEmpty()) return emptyList()
+        val list = mutableListOf<MasterProduct>()
+        baseBucketKeys.chunked(200).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            val sql = "SELECT * FROM products WHERE bucket_key IN ($placeholders)"
+            readableDatabase.rawQuery(sql, chunk.toTypedArray()).use { c ->
+                while (c.moveToNext()) {
+                    list.add(c.toMasterProduct())
+                }
+            }
+        }
+        return list
+    }
+
+    fun getAllProductsForCatalogRebuild(): List<MasterProduct> {
+        val list = mutableListOf<MasterProduct>()
+        readableDatabase.rawQuery("SELECT * FROM products ORDER BY internal_product_id ASC", null).use { c ->
+            while (c.moveToNext()) {
+                list.add(c.toMasterProduct())
+            }
+        }
+        return list
+    }
+
+    fun getStoredProductHashes(): Map<String, String> {
+        val map = HashMap<String, String>()
+        readableDatabase.rawQuery("SELECT internal_product_id, content_hash FROM products", null).use { c ->
+            while (c.moveToNext()) {
+                map[c.getString(0)] = c.getString(1)
+            }
+        }
+        return map
+    }
+
+    /**
+     * Aplica un chunk descargado y verificado de manera atómica dentro de una sola transacción SQLite.
+     * No actualiza `manifest_version` todavía (se hace en [finalizeChunkedManifestSync]) para garantizar
+     * reanudación limpia sin reprocesar chunks ya descargados si la red cae a la mitad.
+     */
+    fun upsertVerifiedChunk(
+        entry: CatalogChunkEngine.ManifestChunkEntry,
+        productsWithHashes: List<Pair<MasterProduct, String>>,
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val baseBucket = CatalogChunkEngine.baseBucketKey(entry.bucketKey)
+            val statements = prepareProductWriteStatements(db)
+            productsWithHashes.forEach { (prod, hash) ->
+                val bucket = CatalogChunkEngine.bucketForProductId(prod.internalProductId.ifBlank { prod.id })
+                writeProductWithStatements(
+                    db = db,
+                    stmt = statements,
+                    product = prod,
+                    chunkId = entry.chunkId,
+                    bucketKey = bucket.ifBlank { baseBucket },
+                    contentHash = hash,
+                )
+            }
+            val metaCv = ContentValues().apply {
+                put("chunk_id", entry.chunkId)
+                put("bucket_key", entry.bucketKey)
+                put("version", entry.version)
+                put("content_hash", entry.contentHash)
+                put("item_count", entry.itemCount)
+                put("byte_size", entry.byteSize)
+                put("updated_at_ms", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("catalog_chunks_meta", null, metaCv, SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * Finaliza la sincronización del manifiesto en una transacción SQLite:
+     * elimina chunks obsoletos y sus productos huérfanos, y solo entonces avanza
+     * `manifest_version` y `manifest_hash`.
+     */
+    fun finalizeChunkedManifestSync(
+        manifestVersion: Long,
+        manifestHash: String,
+        totalProducts: Int,
+        supplierDataVersion: Long,
+        barcodeMappingsVersion: Long,
+        obsoleteChunkIds: List<String>,
+        activeChunkIds: Set<String>,
+        syncedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            obsoleteChunkIds.filter { it !in activeChunkIds }.forEach { oldChunkId ->
+                db.execSQL(
+                    "DELETE FROM product_code_index WHERE internal_product_id IN (SELECT internal_product_id FROM products WHERE chunk_id = ?)",
+                    arrayOf(oldChunkId),
+                )
+                db.execSQL(
+                    "DELETE FROM products_fts WHERE internal_product_id IN (SELECT internal_product_id FROM products WHERE chunk_id = ?)",
+                    arrayOf(oldChunkId),
+                )
+                db.delete("products", "chunk_id = ?", arrayOf(oldChunkId))
+                db.delete("catalog_chunks_meta", "chunk_id = ?", arrayOf(oldChunkId))
+            }
+            putSyncState(db, STATE_MANIFEST_VERSION, "", manifestVersion)
+            putSyncState(db, STATE_MANIFEST_HASH, manifestHash, manifestVersion)
+            putSyncState(db, STATE_MANIFEST_TOTAL_PRODUCTS, "", totalProducts.toLong())
+            putSyncState(db, STATE_SUPPLIER_DATA_VERSION, "", supplierDataVersion)
+            putSyncState(db, STATE_BARCODE_MAPPINGS_VERSION, "", barcodeMappingsVersion)
+            putSyncState(db, STATE_LAST_MANIFEST_SYNC_MS, "", syncedAtMs)
+            putSyncState(db, STATE_LAST_MANIFEST_CHECK_MS, "", syncedAtMs)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun upsertProducts(
+        products: List<MasterProduct>,
+        chunkId: String = "",
+    ) {
+        if (products.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val statements = prepareProductWriteStatements(db)
+            products.forEach { p ->
+                val prodId = p.internalProductId.ifBlank { p.id }
+                if (prodId.isBlank()) return@forEach
+                val bucket = CatalogChunkEngine.bucketForProductId(prodId)
+                val hash = CatalogChunkEngine.computeProductContentHash(p)
+                writeProductWithStatements(
+                    db = db,
+                    stmt = statements,
+                    product = p,
+                    chunkId = chunkId,
+                    bucketKey = bucket,
+                    contentHash = hash,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private class ProductWriteStatements(
+        val deleteCodeIdx: SQLiteStatement,
+        val insertCodeIdx: SQLiteStatement,
+        val deleteFts: SQLiteStatement,
+        val insertFts: SQLiteStatement,
+    )
+
+    private fun prepareProductWriteStatements(db: SQLiteDatabase): ProductWriteStatements =
+        ProductWriteStatements(
+            deleteCodeIdx = db.compileStatement("DELETE FROM product_code_index WHERE internal_product_id = ?"),
+            insertCodeIdx = db.compileStatement(
+                "INSERT OR IGNORE INTO product_code_index(normalized_code, internal_product_id) VALUES (?, ?)",
+            ),
+            deleteFts = db.compileStatement("DELETE FROM products_fts WHERE internal_product_id = ?"),
+            insertFts = db.compileStatement(
+                "INSERT INTO products_fts(internal_product_id, product_name, codes_text, tokens_text) VALUES (?, ?, ?, ?)",
+            ),
+        )
+
+    private fun writeProductWithStatements(
+        db: SQLiteDatabase,
+        stmt: ProductWriteStatements,
+        product: MasterProduct,
+        chunkId: String,
+        bucketKey: String,
+        contentHash: String,
+    ) {
+        val prodId = product.internalProductId.ifBlank { product.id }
+        if (prodId.isBlank()) return
+        val cv = ContentValues().apply {
+            put("internal_product_id", prodId)
+            put("product_name", product.productName)
+            put("original_code1", product.originalCode1)
+            put("original_code2", product.originalCode2)
+            put("normalized_code1", product.normalizedCode1)
+            put("normalized_code2", product.normalizedCode2)
+            put("identified_provider_code", product.identifiedProviderCode)
+            put("identified_barcode", product.identifiedBarcode)
+            put("identified_barcode_format", product.identifiedBarcodeFormat)
+            put("code_classification_note", product.codeClassificationNote)
+            put("additional_equivalences_json", JSONArray(product.additionalEquivalences).toString())
+            put("normalized_all_codes_json", JSONArray(product.normalizedAllCodes).toString())
+            put("search_tokens_json", JSONArray(product.searchTokens).toString())
+            put("unit_of_measure", product.unitOfMeasure)
+            put("presentation", product.presentation)
+            put("supplier_name", product.supplierName)
+            put("active", if (product.active) 1 else 0)
+            put("has_corrupted_code", if (product.hasCorruptedCode) 1 else 0)
+            put("corruption_note", product.corruptionNote)
+            put("import_batch_id", product.importBatchId)
+            put("modification_count", product.modificationCount)
+            put("organization_id", product.organizationId)
+            put("updated_at_ms", product.updatedAt?.toDate()?.time ?: System.currentTimeMillis())
+            put("chunk_id", chunkId)
+            put("bucket_key", bucketKey)
+            put("content_hash", contentHash)
+        }
+        db.insertWithOnConflict("products", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+
+        stmt.deleteCodeIdx.clearBindings()
+        stmt.deleteCodeIdx.bindString(1, prodId)
+        stmt.deleteCodeIdx.executeUpdateDelete()
+
+        collectAllNormalizedCodesForProduct(product).forEach { code ->
+            stmt.insertCodeIdx.clearBindings()
+            stmt.insertCodeIdx.bindString(1, code)
+            stmt.insertCodeIdx.bindString(2, prodId)
+            stmt.insertCodeIdx.executeInsert()
+        }
+
+        stmt.deleteFts.clearBindings()
+        stmt.deleteFts.bindString(1, prodId)
+        stmt.deleteFts.executeUpdateDelete()
+
+        stmt.insertFts.clearBindings()
+        stmt.insertFts.bindString(1, prodId)
+        stmt.insertFts.bindString(2, CodeInterpreter.stripAccents(product.productName))
+        stmt.insertFts.bindString(3, buildFtsCodesText(product))
+        stmt.insertFts.bindString(4, product.searchTokens.joinToString(" "))
+        stmt.insertFts.executeInsert()
+    }
+
+    private fun collectAllNormalizedCodesForProduct(p: MasterProduct): Set<String> {
+        val codes = linkedSetOf<String>()
+        p.normalizedAllCodes.forEach { c ->
+            CodeInterpreter.buildSearchVariants(c).forEach { codes.add(it) }
+        }
+        CodeInterpreter.buildSearchVariants(p.originalCode1).forEach { codes.add(it) }
+        CodeInterpreter.buildSearchVariants(p.originalCode2).forEach { codes.add(it) }
+        p.identifiedBarcode?.let { b -> CodeInterpreter.buildSearchVariants(b).forEach { codes.add(it) } }
+        p.additionalEquivalences.forEach { eq -> CodeInterpreter.buildSearchVariants(eq).forEach { codes.add(it) } }
+        return codes.filterTo(linkedSetOf()) { it.isNotBlank() }
+    }
+
+    private fun buildFtsCodesText(p: MasterProduct): String = buildSet {
+        add(p.originalCode1)
+        add(p.originalCode2)
+        add(p.normalizedCode1)
+        add(p.normalizedCode2)
+        p.identifiedBarcode?.let { add(it) }
+        addAll(p.additionalEquivalences)
+        addAll(p.normalizedAllCodes)
+    }.filter { it.isNotBlank() }.joinToString(" ")
+
+    private fun android.database.Cursor.toMasterProduct(): MasterProduct {
+        val updatedMs = getLong(getColumnIndexOrThrow("updated_at_ms"))
+        val id = getString(getColumnIndexOrThrow("internal_product_id"))
+        return MasterProduct(
+            id = id,
+            internalProductId = id,
+            productName = getString(getColumnIndexOrThrow("product_name")),
+            originalCode1 = getString(getColumnIndexOrThrow("original_code1")),
+            originalCode2 = getString(getColumnIndexOrThrow("original_code2")),
+            normalizedCode1 = getString(getColumnIndexOrThrow("normalized_code1")),
+            normalizedCode2 = getString(getColumnIndexOrThrow("normalized_code2")),
+            identifiedProviderCode = getStringOrNull("identified_provider_code"),
+            identifiedBarcode = getStringOrNull("identified_barcode"),
+            identifiedBarcodeFormat = getStringOrNull("identified_barcode_format"),
+            codeClassificationNote = getStringOrNull("code_classification_note"),
+            additionalEquivalences = parseJsonArray(getString(getColumnIndexOrThrow("additional_equivalences_json"))),
+            normalizedAllCodes = parseJsonArray(getString(getColumnIndexOrThrow("normalized_all_codes_json"))),
+            searchTokens = parseJsonArray(getString(getColumnIndexOrThrow("search_tokens_json"))),
+            unitOfMeasure = getString(getColumnIndexOrThrow("unit_of_measure")),
+            presentation = getStringOrNull("presentation"),
+            supplierName = getStringOrNull("supplier_name"),
+            active = getInt(getColumnIndexOrThrow("active")) == 1,
+            hasCorruptedCode = getInt(getColumnIndexOrThrow("has_corrupted_code")) == 1,
+            corruptionNote = getStringOrNull("corruption_note"),
+            importBatchId = getStringOrNull("import_batch_id"),
+            modificationCount = getLong(getColumnIndexOrThrow("modification_count")),
+            organizationId = getString(getColumnIndexOrThrow("organization_id")),
+            updatedAt = if (updatedMs > 0L) Timestamp(Date(updatedMs)) else null,
+        )
+    }
+
+    fun getAllProducts(limit: Int = 500): List<MasterProduct> =
+        getProductsPage(limit = limit, offset = 0)
+
+    fun getProductsPage(limit: Int = 100, offset: Int = 0): List<MasterProduct> {
+        val list = mutableListOf<MasterProduct>()
+        val sql = "SELECT * FROM products ORDER BY product_name COLLATE NOCASE ASC LIMIT ? OFFSET ?"
+        readableDatabase.rawQuery(sql, arrayOf(limit.toString(), offset.coerceAtLeast(0).toString())).use { c ->
+            while (c.moveToNext()) {
+                list.add(c.toMasterProduct())
+            }
+        }
+        return list
+    }
+
+    fun getProductsByIds(ids: List<String>): Map<String, MasterProduct> {
+        val cleanIds = ids.filter { it.isNotBlank() }.distinct()
+        if (cleanIds.isEmpty()) return emptyMap()
+        val result = linkedMapOf<String, MasterProduct>()
+        cleanIds.chunked(400).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            val sql = "SELECT * FROM products WHERE internal_product_id IN ($placeholders)"
+            readableDatabase.rawQuery(sql, chunk.toTypedArray()).use { c ->
+                while (c.moveToNext()) {
+                    val prod = c.toMasterProduct()
+                    result[prod.internalProductId] = prod
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Búsqueda local ultra rápida en 16k–100k+ productos combinando:
+     * 1) Índice exacto `product_code_index` (incluye códigos con ceros iniciales y equivalencias).
+     * 2) Índice FTS4 `products_fts` con coincidencia por prefijo para descripción y sinónimos.
+     * 3) Respaldo `LIKE` acotado para consultas con símbolos especiales (ej. `3/8"`).
+     */
+    fun searchProductsLocal(
+        query: String,
+        limit: Int = 100,
+        offset: Int = 0,
+        customSynonyms: Map<String, String> = emptyMap(),
+    ): List<MasterProduct> {
+        val clean = query.trim()
+        if (clean.isEmpty()) {
+            return getProductsPage(limit = limit, offset = offset)
+        }
+
+        val candidateIds = linkedSetOf<String>()
+        val db = readableDatabase
+        val candidateCap = (limit * 4).coerceIn(150, 450)
+
+        // 1. Índice exacto de códigos (código 1, código 2, barras, equivalencias y variantes con ceros)
+        val codeVariants = CodeInterpreter.buildSearchVariants(clean).distinct()
+        if (codeVariants.isNotEmpty()) {
+            val placeholders = codeVariants.joinToString(",") { "?" }
+            db.rawQuery(
+                "SELECT DISTINCT internal_product_id FROM product_code_index WHERE normalized_code IN ($placeholders) LIMIT $candidateCap",
+                codeVariants.toTypedArray(),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    candidateIds.add(c.getString(0))
+                }
+            }
+        }
+
+        // 2. Búsqueda FTS4 con prefijos
+        if (candidateIds.size < candidateCap) {
+            val ftsQuery = buildFtsMatchExpression(clean, customSynonyms)
+            if (ftsQuery.isNotBlank()) {
+                runCatching {
+                    db.rawQuery(
+                        "SELECT internal_product_id FROM products_fts WHERE products_fts MATCH ? LIMIT ${candidateCap - candidateIds.size}",
+                        arrayOf(ftsQuery),
+                    ).use { c ->
+                        while (c.moveToNext()) {
+                            candidateIds.add(c.getString(0))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Respaldo por LIKE sobre columnas indexadas/prefijos cuando FTS no devolvió suficientes candidatos
+        if (candidateIds.isEmpty()) {
+            val rawTerms = clean.split(Regex("\\s+")).map { it.trim() }.filter { it.length >= 2 }.take(4)
+            if (rawTerms.isNotEmpty()) {
+                val clauses = mutableListOf<String>()
+                val args = mutableListOf<String>()
+                rawTerms.forEach { term ->
+                    val upper = CodeInterpreter.stripAccents(term).uppercase(Locale.ROOT)
+                    clauses.add("normalized_code1 LIKE ?")
+                    args.add("$upper%")
+                    clauses.add("normalized_code2 LIKE ?")
+                    args.add("$upper%")
+                    clauses.add("LOWER(product_name) LIKE ?")
+                    args.add("%${term.lowercase(Locale.ROOT)}%")
+                }
+                val sql = "SELECT internal_product_id FROM products WHERE ${clauses.joinToString(" OR ")} LIMIT $candidateCap"
+                db.rawQuery(sql, args.toTypedArray()).use { c ->
+                    while (c.moveToNext()) {
+                        candidateIds.add(c.getString(0))
+                    }
+                }
+            }
+        }
+
+        if (candidateIds.isEmpty()) return emptyList()
+        val candidates = getProductsByIds(candidateIds.toList()).values.toList()
+        if (candidates.isEmpty()) return emptyList()
+        val ranked = ProductMatcher.rankCandidates(clean, candidates, limit = limit + offset, customSynonyms = customSynonyms)
+        return if (offset > 0) ranked.drop(offset).take(limit) else ranked.take(limit)
+    }
+
+    private fun buildFtsMatchExpression(
+        rawQuery: String,
+        customSynonyms: Map<String, String>,
+    ): String {
+        val stripped = CodeInterpreter.stripAccents(rawQuery).uppercase(Locale.ROOT)
+        val rawTokens = stripped.split(Regex("[^A-Z0-9]+")).filter { it.length >= 2 }.take(5)
+        if (rawTokens.isEmpty()) return ""
+
+        val synonymExtras = ProductMatcher.normalizeAndExpandWords(rawQuery, customSynonyms)
+            .map { CodeInterpreter.stripAccents(it).uppercase(Locale.ROOT).replace(Regex("[^A-Z0-9]"), "") }
+            .filter { it.length >= 2 }
+            .distinct()
+
+        return if (rawTokens.size == 1 && synonymExtras.size > 1) {
+            synonymExtras.take(5).joinToString(" OR ") { "$it*" }
+        } else {
+            rawTokens.joinToString(" ") { "$it*" }
+        }
+    }
+
+    /**
+     * Búsqueda por lote de códigos mediante `product_code_index` O(log N) sin escaneo completo de tabla.
+     */
+    fun lookupByNormalizedCodes(rawCodes: List<String>): Map<String, List<MasterProduct>> {
+        val variants = rawCodes.flatMap { CodeInterpreter.buildSearchVariants(it) }.distinct()
+        if (variants.isEmpty()) return emptyMap()
+
+        val db = readableDatabase
+        val matchedIds = linkedSetOf<String>()
+        variants.chunked(400).forEach { chunk ->
+            val placeholders = chunk.joinToString(",") { "?" }
+            db.rawQuery(
+                "SELECT DISTINCT internal_product_id FROM product_code_index WHERE normalized_code IN ($placeholders)",
+                chunk.toTypedArray(),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    matchedIds.add(c.getString(0))
+                }
+            }
+        }
+        if (matchedIds.isEmpty()) return emptyMap()
+
+        val productsById = getProductsByIds(matchedIds.toList())
+        val variantSet = variants.toSet()
+        val result = linkedMapOf<String, MutableList<MasterProduct>>()
+        productsById.values.forEach { prod ->
+            collectAllNormalizedCodesForProduct(prod).forEach { code ->
+                if (code in variantSet) {
+                    result.getOrPut(code) { mutableListOf() }.add(prod)
+                }
+            }
+        }
+        return result.mapValues { it.value.distinctBy { p -> p.internalProductId } }
+    }
+
+    fun upsertSupplierMappings(mappings: List<SupplierProductMapping>) {
+        if (mappings.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            mappings.forEach { m ->
+                val id = m.id.ifBlank { "${m.supplierKey}_${m.normalizedProviderCode}" }
+                val cv = ContentValues().apply {
+                    put("id", id)
+                    put("supplier_key", m.supplierKey)
+                    put("supplier_rfc", m.supplierRfc)
+                    put("supplier_name", m.supplierName)
+                    put("provider_code", m.providerCode)
+                    put("normalized_provider_code", m.normalizedProviderCode)
+                    put("internal_product_id", m.internalProductId)
+                    put("master_product_name", m.masterProductName)
+                    put("confirmed_by_uid", m.confirmedByUid)
+                    put("confirmed_by_name", m.confirmedByName)
+                    put("active", if (m.active) 1 else 0)
+                    put("organization_id", m.organizationId)
+                    put("updated_at_ms", m.updatedAt?.toDate()?.time ?: System.currentTimeMillis())
+                }
+                db.insertWithOnConflict("supplier_mappings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getAllSupplierMappings(): List<SupplierProductMapping> {
+        val list = mutableListOf<SupplierProductMapping>()
+        readableDatabase.rawQuery("SELECT * FROM supplier_mappings WHERE active = 1", null).use { c ->
+            while (c.moveToNext()) {
+                val updatedMs = c.getLong(c.getColumnIndexOrThrow("updated_at_ms"))
+                list.add(
+                    SupplierProductMapping(
+                        id = c.getString(c.getColumnIndexOrThrow("id")),
+                        supplierKey = c.getString(c.getColumnIndexOrThrow("supplier_key")),
+                        supplierRfc = c.getStringOrNull("supplier_rfc"),
+                        supplierName = c.getString(c.getColumnIndexOrThrow("supplier_name")),
+                        providerCode = c.getString(c.getColumnIndexOrThrow("provider_code")),
+                        normalizedProviderCode = c.getString(c.getColumnIndexOrThrow("normalized_provider_code")),
+                        internalProductId = c.getString(c.getColumnIndexOrThrow("internal_product_id")),
+                        masterProductName = c.getString(c.getColumnIndexOrThrow("master_product_name")),
+                        confirmedByUid = c.getString(c.getColumnIndexOrThrow("confirmed_by_uid")),
+                        confirmedByName = c.getString(c.getColumnIndexOrThrow("confirmed_by_name")),
+                        active = c.getInt(c.getColumnIndexOrThrow("active")) == 1,
+                        organizationId = c.getString(c.getColumnIndexOrThrow("organization_id")),
+                        updatedAt = if (updatedMs > 0L) Timestamp(Date(updatedMs)) else null,
+                    ),
+                )
+            }
+        }
+        return list
+    }
+
+    fun findSupplierMapping(
+        supplierRfc: String?,
+        supplierName: String,
+        candidateCodes: List<String>,
+    ): SupplierProductMapping? {
+        val cleanRfc = supplierRfc?.trim()?.uppercase(Locale.ROOT)?.ifBlank { null }
+        val cleanName = supplierName.trim().uppercase(Locale.ROOT)
+        val normCodes = candidateCodes.flatMap { CodeInterpreter.buildSearchVariants(it) }.toSet()
+        if (normCodes.isEmpty()) return null
+
+        return getAllSupplierMappings().firstOrNull { m ->
+            val supplierMatches = when {
+                cleanRfc != null && !m.supplierRfc.isNullOrBlank() ->
+                    m.supplierRfc.equals(cleanRfc, ignoreCase = true)
+                cleanRfc != null && m.supplierKey.equals(cleanRfc, ignoreCase = true) -> true
+                cleanName.isNotBlank() ->
+                    m.supplierName.trim().uppercase(Locale.ROOT) == cleanName
+                else -> false
+            }
+            supplierMatches && (m.normalizedProviderCode in normCodes || CodeInterpreter.normalizeForSearch(m.providerCode) in normCodes)
+        }
+    }
+
+    fun upsertSupplierRules(rules: List<SupplierParsingRule>) {
+        if (rules.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            rules.forEach { r ->
+                val id = r.id.ifBlank { "${r.supplierRfc}_${r.templateId}" }
+                val cv = ContentValues().apply {
+                    put("id", id)
+                    put("supplier_rfc", r.supplierRfc)
+                    put("supplier_name", r.supplierName)
+                    put("template_id", r.templateId)
+                    put("format_version", r.formatVersion)
+                    put("code_placement", r.codePlacement)
+                    put("separator", r.separator)
+                    put("code_regex", r.codeRegex)
+                    if (r.codeColumnIndex != null) put("code_col_idx", r.codeColumnIndex) else putNull("code_col_idx")
+                    if (r.quantityColumnIndex != null) put("qty_col_idx", r.quantityColumnIndex) else putNull("qty_col_idx")
+                    if (r.unitColumnIndex != null) put("unit_col_idx", r.unitColumnIndex) else putNull("unit_col_idx")
+                    if (r.descriptionColumnIndex != null) put("desc_col_idx", r.descriptionColumnIndex) else putNull("desc_col_idx")
+                    put("header_markers_json", JSONArray(r.headerMarkers).toString())
+                    put("date_format_hint", r.dateFormatHint)
+                    put("folio_marker", r.folioMarker)
+                    put("ignored_keywords_json", JSONArray(r.ignoredLineKeywords).toString())
+                    put("layout_signature", r.layoutSignature)
+                    put("active", if (r.active) 1 else 0)
+                    put("prefers_xml", if (r.prefersXmlNoIdentificacion) 1 else 0)
+                    put("updated_by_uid", r.updatedByUid)
+                    put("updated_by_name", r.updatedByName)
+                    put("organization_id", r.organizationId)
+                    put("updated_at_ms", r.updatedAt?.toDate()?.time ?: System.currentTimeMillis())
+                }
+                db.insertWithOnConflict("supplier_parsing_rules", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getAllSupplierRules(): List<SupplierParsingRule> {
+        val list = mutableListOf<SupplierParsingRule>()
+        readableDatabase.rawQuery("SELECT * FROM supplier_parsing_rules ORDER BY format_version DESC", null).use { c ->
+            while (c.moveToNext()) {
+                val updatedMs = c.getLong(c.getColumnIndexOrThrow("updated_at_ms"))
+                list.add(
+                    SupplierParsingRule(
+                        id = c.getString(c.getColumnIndexOrThrow("id")),
+                        supplierRfc = c.getString(c.getColumnIndexOrThrow("supplier_rfc")),
+                        supplierName = c.getString(c.getColumnIndexOrThrow("supplier_name")),
+                        templateId = c.getString(c.getColumnIndexOrThrow("template_id")),
+                        formatVersion = c.getLong(c.getColumnIndexOrThrow("format_version")),
+                        codePlacement = c.getString(c.getColumnIndexOrThrow("code_placement")),
+                        separator = c.getStringOrNull("separator"),
+                        codeRegex = c.getStringOrNull("code_regex"),
+                        codeColumnIndex = c.getLongOrNull("code_col_idx"),
+                        quantityColumnIndex = c.getLongOrNull("qty_col_idx"),
+                        unitColumnIndex = c.getLongOrNull("unit_col_idx"),
+                        descriptionColumnIndex = c.getLongOrNull("desc_col_idx"),
+                        headerMarkers = parseJsonArray(c.getString(c.getColumnIndexOrThrow("header_markers_json"))),
+                        dateFormatHint = c.getStringOrNull("date_format_hint"),
+                        folioMarker = c.getStringOrNull("folio_marker"),
+                        ignoredLineKeywords = parseJsonArray(c.getString(c.getColumnIndexOrThrow("ignored_keywords_json"))),
+                        layoutSignature = c.getStringOrNull("layout_signature"),
+                        active = c.getInt(c.getColumnIndexOrThrow("active")) == 1,
+                        prefersXmlNoIdentificacion = c.getInt(c.getColumnIndexOrThrow("prefers_xml")) == 1,
+                        updatedByUid = c.getString(c.getColumnIndexOrThrow("updated_by_uid")),
+                        updatedByName = c.getString(c.getColumnIndexOrThrow("updated_by_name")),
+                        organizationId = c.getString(c.getColumnIndexOrThrow("organization_id")),
+                        updatedAt = if (updatedMs > 0L) Timestamp(Date(updatedMs)) else null,
+                    ),
+                )
+            }
+        }
+        return list
+    }
+
+    fun upsertBarcodeMappings(mappings: List<BarcodeMapping>) {
+        if (mappings.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            mappings.forEach { b ->
+                val id = b.id.ifBlank { b.barcode }
+                val cv = ContentValues().apply {
+                    put("id", id)
+                    put("barcode", b.barcode)
+                    put("barcode_format", b.barcodeFormat)
+                    put("internal_code", b.internalCode)
+                    put("internal_product_id", b.internalProductId)
+                    put("product_description", b.productDescription)
+                    put("supplier_name", b.supplierName)
+                    put("supplier_rfc", b.supplierRfc)
+                    put("unit_of_measure", b.unitOfMeasure)
+                    put("presentation", b.presentation)
+                    put("verified_by_uid", b.verifiedByUid)
+                    put("verified_by_name", b.verifiedByName)
+                    put("organization_id", b.organizationId)
+                    put("updated_at_ms", b.updatedAt?.toDate()?.time ?: System.currentTimeMillis())
+                }
+                db.insertWithOnConflict("barcode_mappings", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun lookupBarcodeMapping(rawBarcode: String): BarcodeMapping? {
+        val variants = CodeInterpreter.buildSearchVariants(rawBarcode)
+            .plus(rawBarcode.trim())
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (variants.isEmpty()) return null
+        val placeholders = variants.joinToString(",") { "?" }
+        readableDatabase.rawQuery(
+            "SELECT * FROM barcode_mappings WHERE barcode IN ($placeholders) LIMIT 1",
+            variants.toTypedArray(),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                return c.toBarcodeMapping()
+            }
+        }
+        return null
+    }
+
+    fun getAllBarcodeMappings(limit: Int = 300): List<BarcodeMapping> {
+        val list = mutableListOf<BarcodeMapping>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM barcode_mappings ORDER BY updated_at_ms DESC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(c.toBarcodeMapping())
+            }
+        }
+        return list
+    }
+
+    private fun android.database.Cursor.toBarcodeMapping(): BarcodeMapping {
+        val updatedMs = getLong(getColumnIndexOrThrow("updated_at_ms"))
+        return BarcodeMapping(
+            id = getString(getColumnIndexOrThrow("id")),
+            barcode = getString(getColumnIndexOrThrow("barcode")),
+            barcodeFormat = getStringOrNull("barcode_format"),
+            internalCode = getString(getColumnIndexOrThrow("internal_code")),
+            internalProductId = getStringOrNull("internal_product_id"),
+            productDescription = getString(getColumnIndexOrThrow("product_description")),
+            supplierName = getStringOrNull("supplier_name"),
+            supplierRfc = getStringOrNull("supplier_rfc"),
+            unitOfMeasure = getStringOrNull("unit_of_measure"),
+            presentation = getStringOrNull("presentation"),
+            verifiedByUid = getString(getColumnIndexOrThrow("verified_by_uid")),
+            verifiedByName = getString(getColumnIndexOrThrow("verified_by_name")),
+            organizationId = getString(getColumnIndexOrThrow("organization_id")),
+            updatedAt = if (updatedMs > 0L) Timestamp(Date(updatedMs)) else null,
+        )
+    }
+
+    private fun putSyncState(db: SQLiteDatabase, key: String, valueText: String, valueLong: Long) {
+        val cv = ContentValues().apply {
+            put("state_key", key)
+            put("value_text", valueText)
+            put("value_long", valueLong)
+        }
+        db.insertWithOnConflict("catalog_sync_state", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    private fun parseJsonArray(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            List(arr.length()) { idx -> arr.optString(idx, "") }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun android.database.Cursor.getStringOrNull(columnName: String): String? {
+        val idx = getColumnIndexOrThrow(columnName)
+        return if (isNull(idx)) null else getString(idx)
+    }
+
+    private fun android.database.Cursor.getLongOrNull(columnName: String): Long? {
+        val idx = getColumnIndexOrThrow(columnName)
+        return if (isNull(idx)) null else getLong(idx)
+    }
+
+    // --- V3: COLA PERSISTENTE OFFLINE (pending_sync_ops) & CACHÉ DRIVE (drive_file_cache) ---
+
+    fun enqueuePendingSyncOp(op: PendingSyncOp) {
+        val cv = ContentValues().apply {
+            put("operation_id", op.operationId)
+            put("invoice_id", op.invoiceId)
+            put("item_id", op.itemId)
+            put("op_type", op.opType.name)
+            put("payload_json", op.payloadJson)
+            put("status", op.status.name)
+            put("retry_count", op.retryCount)
+            put("last_error", op.lastError)
+            put("next_retry_at_ms", op.nextRetryAtMs)
+            put("created_at_ms", op.createdAtMs)
+        }
+        writableDatabase.insertWithOnConflict("pending_sync_ops", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        _totalPendingSyncOps.value = getTotalPendingSyncCount()
+    }
+
+    fun getPendingSyncOps(limit: Int = 50): List<PendingSyncOp> {
+        val list = mutableListOf<PendingSyncOp>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM pending_sync_ops ORDER BY created_at_ms ASC LIMIT ?",
+            arrayOf(limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    PendingSyncOp(
+                        operationId = c.getString(c.getColumnIndexOrThrow("operation_id")),
+                        invoiceId = c.getString(c.getColumnIndexOrThrow("invoice_id")),
+                        itemId = c.getString(c.getColumnIndexOrThrow("item_id")),
+                        opType = runCatching {
+                            SyncOpType.valueOf(c.getString(c.getColumnIndexOrThrow("op_type")))
+                        }.getOrDefault(SyncOpType.RECORD_MOVEMENT),
+                        payloadJson = c.getString(c.getColumnIndexOrThrow("payload_json")),
+                        status = runCatching {
+                            SyncOpStatus.valueOf(c.getString(c.getColumnIndexOrThrow("status")))
+                        }.getOrDefault(SyncOpStatus.PENDING),
+                        retryCount = c.getInt(c.getColumnIndexOrThrow("retry_count")),
+                        lastError = c.getStringOrNull("last_error"),
+                        nextRetryAtMs = c.getLong(c.getColumnIndexOrThrow("next_retry_at_ms")),
+                        createdAtMs = c.getLong(c.getColumnIndexOrThrow("created_at_ms")),
+                    ),
+                )
+            }
+        }
+        return list
+    }
+
+    fun getPendingSyncCountForInvoice(invoiceId: String): Int {
+        if (invoiceId.isBlank()) return 0
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM pending_sync_ops WHERE invoice_id = ?",
+            arrayOf(invoiceId),
+        ).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun getTotalPendingSyncCount(): Int {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM pending_sync_ops", null).use { c ->
+            val count = if (c.moveToFirst()) c.getInt(0) else 0
+            _totalPendingSyncOps.value = count
+            return count
+        }
+    }
+
+    fun markPendingSyncSuccess(operationId: String) {
+        writableDatabase.delete("pending_sync_ops", "operation_id = ?", arrayOf(operationId))
+        _totalPendingSyncOps.value = getTotalPendingSyncCount()
+    }
+
+    fun markPendingSyncRetry(operationId: String, error: String, nextRetryAtMs: Long) {
+        writableDatabase.execSQL(
+            "UPDATE pending_sync_ops SET status = 'FAILED', retry_count = retry_count + 1, last_error = ?, next_retry_at_ms = ? WHERE operation_id = ?",
+            arrayOf<Any>(error.take(240), nextRetryAtMs, operationId),
+        )
+        _totalPendingSyncOps.value = getTotalPendingSyncCount()
+    }
+
+    fun putDriveFileCache(
+        fileKey: String,
+        driveFileId: String,
+        sha256: String,
+        localPath: String,
+        mimeType: String,
+        byteSize: Long,
+        maxCacheBytes: Long = 120L * 1024L * 1024L,
+    ) {
+        val cv = ContentValues().apply {
+            put("file_key", fileKey)
+            put("drive_file_id", driveFileId)
+            put("sha256", sha256)
+            put("local_path", localPath)
+            put("mime_type", mimeType)
+            put("byte_size", byteSize)
+            put("last_accessed_ms", System.currentTimeMillis())
+        }
+        val db = writableDatabase
+        db.insertWithOnConflict("drive_file_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+
+        // Evicción LRU controlada si supera maxCacheBytes
+        var total = 0L
+        db.rawQuery("SELECT COALESCE(SUM(byte_size), 0) FROM drive_file_cache", null).use { c ->
+            if (c.moveToFirst()) total = c.getLong(0)
+        }
+        if (total > maxCacheBytes) {
+            val victims = mutableListOf<Triple<String, String, Long>>()
+            db.rawQuery("SELECT file_key, local_path, byte_size FROM drive_file_cache ORDER BY last_accessed_ms ASC", null).use { c ->
+                while (c.moveToNext() && total > maxCacheBytes) {
+                    val fk = c.getString(0)
+                    val lp = c.getString(1)
+                    val bs = c.getLong(2)
+                    victims.add(Triple(fk, lp, bs))
+                    total -= bs
+                }
+            }
+            victims.forEach { (fk, lp, _) ->
+                db.delete("drive_file_cache", "file_key = ?", arrayOf(fk))
+                runCatching { File(lp).delete() }
+            }
+        }
+    }
+
+    fun getDriveFileCache(keyOrSha: String): CachedDriveFile? {
+        if (keyOrSha.isBlank()) return null
+        readableDatabase.rawQuery(
+            "SELECT * FROM drive_file_cache WHERE file_key = ? OR drive_file_id = ? OR (sha256 <> '' AND sha256 = ?) LIMIT 1",
+            arrayOf(keyOrSha, keyOrSha, keyOrSha),
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val entry = CachedDriveFile(
+                fileKey = c.getString(c.getColumnIndexOrThrow("file_key")),
+                driveFileId = c.getString(c.getColumnIndexOrThrow("drive_file_id")),
+                sha256 = c.getString(c.getColumnIndexOrThrow("sha256")),
+                localPath = c.getString(c.getColumnIndexOrThrow("local_path")),
+                mimeType = c.getString(c.getColumnIndexOrThrow("mime_type")),
+                byteSize = c.getLong(c.getColumnIndexOrThrow("byte_size")),
+                lastAccessedMs = c.getLong(c.getColumnIndexOrThrow("last_accessed_ms")),
+            )
+            if (!File(entry.localPath).exists()) {
+                writableDatabase.delete("drive_file_cache", "file_key = ?", arrayOf(entry.fileKey))
+                return null
+            }
+            writableDatabase.execSQL(
+                "UPDATE drive_file_cache SET last_accessed_ms = ? WHERE file_key = ?",
+                arrayOf<Any>(System.currentTimeMillis(), entry.fileKey),
+            )
+            return entry
+        }
+    }
+
+    fun clearInvoiceLocalArtifacts(invoiceId: String, storagePaths: List<String> = emptyList()) {
+        val db = writableDatabase
+        if (invoiceId.isNotBlank()) {
+            db.delete("pending_sync_ops", "invoice_id = ?", arrayOf(invoiceId))
+            _totalPendingSyncOps.value = getTotalPendingSyncCount()
+        }
+        storagePaths.filter { it.isNotBlank() }.forEach { path ->
+            val rowsToDelete = mutableListOf<Pair<String, String>>()
+            db.rawQuery(
+                "SELECT file_key, local_path FROM drive_file_cache WHERE file_key = ? OR drive_file_id = ?",
+                arrayOf(path, path.removePrefix("drive://").substringBefore("/")),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    rowsToDelete.add(c.getString(0) to c.getString(1))
+                }
+            }
+            rowsToDelete.forEach { (fk, lp) ->
+                db.delete("drive_file_cache", "file_key = ?", arrayOf(fk))
+                runCatching { File(lp).delete() }
+            }
+        }
+    }
+
+    fun getLocalStorageDiagnostics(): LocalStorageStats {
+        val dbPath = appContext.getDatabasePath(databaseName ?: CACHE_DB_NAME)
+        val dbWal = File("${dbPath.absolutePath}-wal")
+        val sqliteBytes = (if (dbPath.exists()) dbPath.length() else 0L) +
+            (if (dbWal.exists()) dbWal.length() else 0L)
+
+        var driveCacheBytes = 0L
+        readableDatabase.rawQuery("SELECT COALESCE(SUM(byte_size), 0) FROM drive_file_cache", null).use { c ->
+            if (c.moveToFirst()) driveCacheBytes = c.getLong(0)
+        }
+        val manifest = getManifestSyncState()
+        return LocalStorageStats(
+            sqliteDbBytes = sqliteBytes,
+            driveCacheBytes = driveCacheBytes,
+            pendingSyncOpsCount = getTotalPendingSyncCount(),
+            localProductCount = getProductCount(),
+            lastCatalogSyncMs = manifest.lastSyncMs,
+            catalogVersion = manifest.manifestVersion,
+        )
+    }
+
+    companion object {
+        @Volatile
+        private var defaultInstance: CatalogLocalCache? = null
+
+        fun getInstance(context: Context): CatalogLocalCache =
+            defaultInstance ?: synchronized(this) {
+                defaultInstance ?: CatalogLocalCache(context.applicationContext, CACHE_DB_NAME).also {
+                    defaultInstance = it
+                }
+            }
+
+        private const val STATE_MANIFEST_VERSION = "manifest_version"
+        private const val STATE_MANIFEST_HASH = "manifest_hash"
+        private const val STATE_LAST_MANIFEST_CHECK_MS = "last_manifest_check_ms"
+        private const val STATE_LAST_MANIFEST_SYNC_MS = "last_manifest_sync_ms"
+        private const val STATE_MANIFEST_TOTAL_PRODUCTS = "manifest_total_products"
+        private const val STATE_SUPPLIER_DATA_VERSION = "supplier_data_version"
+        private const val STATE_BARCODE_MAPPINGS_VERSION = "barcode_mappings_version"
+    }
+}

@@ -1,0 +1,265 @@
+import { requireStaffUser, jsonResponse } from "../_shared/auth.ts";
+import { getDriveStorageQuota } from "../_shared/driveClient.ts";
+
+const USERNAME_REGEX = /^[a-z0-9._-]{3,32}$/;
+const INTERNAL_AUTH_DOMAIN = "staff.matherram.internal";
+
+function normalizeUsername(raw: string): string {
+  return (raw ?? "").trim().toLowerCase().replace(/\s+/g, "");
+}
+
+function isStrongPassword(pwd: string): boolean {
+  return pwd.length >= 8 && /[a-zA-Z]/.test(pwd) && /[0-9]/.test(pwd);
+}
+
+Deno.serve(async (req: Request) => {
+  try {
+    const authResult = await requireStaffUser(req, ["ADMIN"]);
+    if (authResult instanceof Response) return authResult;
+    const { staff, adminClient } = authResult;
+
+    const body = req.method === "GET" ? {} : await req.json().catch(() => ({}));
+    const url = new URL(req.url);
+    const action = String(body.action ?? url.searchParams.get("action") ?? "");
+
+    if (action === "create_employee") {
+      const username = normalizeUsername(String(body.username ?? ""));
+      const displayName = String(body.displayName ?? "").trim();
+      const role = String(body.role ?? "EMPLOYEE");
+      const tempPassword = String(body.temporaryPassword ?? "");
+
+      if (!USERNAME_REGEX.test(username)) {
+        return jsonResponse({ error: "Formato de usuario inválido (3-32 caracteres a-z, 0-9, ., _, -)." }, 400);
+      }
+      if (displayName.length < 2) {
+        return jsonResponse({ error: "El nombre completo es obligatorio." }, 400);
+      }
+      if (!["ADMIN", "SUPERVISOR", "EMPLOYEE"].includes(role)) {
+        return jsonResponse({ error: "Rol inválido." }, 400);
+      }
+      if (!isStrongPassword(tempPassword)) {
+        return jsonResponse({ error: "La contraseña temporal debe tener mínimo 8 caracteres con letras y números." }, 400);
+      }
+
+      const { data: existingUser } = await adminClient
+        .from("users")
+        .select("id")
+        .eq("username", username)
+        .maybeSingle();
+      if (existingUser) {
+        return jsonResponse({ error: `El usuario @${username} ya existe en MATHERRAM.` }, 409);
+      }
+
+      const authEmail = `${username}@${INTERNAL_AUTH_DOMAIN}`;
+      const { data: createdAuth, error: authErr } = await adminClient.auth.admin.createUser({
+        email: authEmail,
+        password: tempPassword,
+        email_confirm: true,
+        user_metadata: { username, display_name: displayName },
+      });
+      if (authErr || !createdAuth?.user) {
+        const rawAuthErr = authErr?.message ?? "No se pudo crear la cuenta en Auth.";
+        const friendlyAuthErr = rawAuthErr.toLowerCase().includes("already")
+          ? `Ya existe una cuenta de autenticación para @${username}. Verifica Authentication -> Users o usa otro usuario.`
+          : rawAuthErr;
+        return jsonResponse({ error: friendlyAuthErr }, 400);
+      }
+
+      const userId = createdAuth.user.id;
+      const { data: insertedProfile, error: profErr } = await adminClient
+        .from("users")
+        .insert({
+          id: userId,
+          username,
+          display_name: displayName,
+          role,
+          active: true,
+          status: "ACTIVE",
+          must_change_password: true,
+          approved_by_uid: staff.userId,
+          approved_by_name: staff.displayName,
+          approved_at: new Date().toISOString(),
+          organization_id: staff.organizationId,
+        })
+        .select("*")
+        .single();
+
+      if (profErr) {
+        await adminClient.auth.admin.deleteUser(userId);
+        return jsonResponse({ error: `Error al registrar perfil: ${profErr.message}` }, 500);
+      }
+
+      try {
+        await adminClient.from("audit_logs").insert({
+          id: `aud_${crypto.randomUUID().replace(/-/g, "")}`,
+          action: "EMPLOYEE_CREATED",
+          actor_uid: staff.userId,
+          actor_name: staff.displayName,
+          actor_role: staff.role,
+          target_collection: "users",
+          target_id: userId,
+          summary: `Creó empleado @${username} con rol ${role}`,
+          organization_id: staff.organizationId,
+        });
+      } catch (auditErr) {
+        console.warn("[admin-users] audit_logs insert warning:", auditErr);
+      }
+
+      return jsonResponse({ user: insertedProfile }, 201);
+    }
+
+    if (action === "reset_password") {
+      const targetUserId = String(body.targetUserId ?? "").trim();
+      const newTemporaryPassword = String(body.newTemporaryPassword ?? "");
+      if (!targetUserId || !isStrongPassword(newTemporaryPassword)) {
+        return jsonResponse({ error: "Usuario o contraseña temporal inválida (mín. 8 caract. alfanuméricos)." }, 400);
+      }
+
+      const { data: targetProfile } = await adminClient
+        .from("users")
+        .select("id, username")
+        .eq("id", targetUserId)
+        .maybeSingle();
+      if (!targetProfile) {
+        return jsonResponse({ error: "Empleado no encontrado." }, 404);
+      }
+
+      const { error: updAuthErr } = await adminClient.auth.admin.updateUserById(targetUserId, {
+        password: newTemporaryPassword,
+      });
+      if (updAuthErr) {
+        return jsonResponse({ error: updAuthErr.message }, 400);
+      }
+
+      await adminClient
+        .from("users")
+        .update({ must_change_password: true, updated_at: new Date().toISOString() })
+        .eq("id", targetUserId);
+
+      try {
+        await adminClient.from("audit_logs").insert({
+          id: `aud_${crypto.randomUUID().replace(/-/g, "")}`,
+          action: "ADMIN_RESET_PASSWORD",
+          actor_uid: staff.userId,
+          actor_name: staff.displayName,
+          actor_role: staff.role,
+          target_collection: "users",
+          target_id: targetUserId,
+          summary: `Restableció contraseña temporal de @${targetProfile.username}`,
+          organization_id: staff.organizationId,
+        });
+      } catch (auditErr) {
+        console.warn("[admin-users] audit_logs reset_password warning:", auditErr);
+      }
+
+      return jsonResponse({ updated: true, targetUserId }, 200);
+    }
+
+    if (action === "update_employee") {
+      const targetUserId = String(body.targetUserId ?? "").trim();
+      const displayName = String(body.displayName ?? "").trim();
+      const role = String(body.role ?? "EMPLOYEE");
+      const active = Boolean(body.active);
+      const statusReason = body.statusReason ? String(body.statusReason).trim() : null;
+
+      if (!targetUserId || displayName.length < 2 || !["ADMIN", "SUPERVISOR", "EMPLOYEE"].includes(role)) {
+        return jsonResponse({ error: "Datos inválidos para actualizar cuenta." }, 400);
+      }
+
+      const { data: currentTarget } = await adminClient
+        .from("users")
+        .select("*")
+        .eq("id", targetUserId)
+        .maybeSingle();
+      if (!currentTarget) {
+        return jsonResponse({ error: "Usuario no encontrado." }, 404);
+      }
+
+      if (currentTarget.role === "ADMIN" && currentTarget.active && (role !== "ADMIN" || !active)) {
+        const { count: adminCount } = await adminClient
+          .from("users")
+          .select("id", { count: "exact", head: true })
+          .eq("organization_id", staff.organizationId)
+          .eq("role", "ADMIN")
+          .eq("active", true)
+          .eq("status", "ACTIVE");
+        if ((adminCount ?? 0) <= 1) {
+          return jsonResponse({ error: "Debe permanecer al menos un Administrador activo en MATHERRAM." }, 409);
+        }
+      }
+
+      const nextStatus = active ? "ACTIVE" : "SUSPENDED";
+      const { data: updatedUser, error: updErr } = await adminClient
+        .from("users")
+        .update({
+          display_name: displayName,
+          role,
+          active,
+          status: nextStatus,
+          status_reason: statusReason,
+          suspended_by_uid: active ? null : staff.userId,
+          suspended_by_name: active ? null : staff.displayName,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", targetUserId)
+        .select("*")
+        .single();
+
+      if (updErr) {
+        return jsonResponse({ error: updErr.message }, 500);
+      }
+
+      try {
+        await adminClient.from("audit_logs").insert({
+          id: `aud_${crypto.randomUUID().replace(/-/g, "")}`,
+          action: "EMPLOYEE_UPDATED",
+          actor_uid: staff.userId,
+          actor_name: staff.displayName,
+          actor_role: staff.role,
+          target_collection: "users",
+          target_id: targetUserId,
+          summary: `Actualizó a @${updatedUser.username}: rol=${role}, activo=${active}`,
+          organization_id: staff.organizationId,
+        });
+      } catch (auditErr) {
+        console.warn("[admin-users] audit_logs update_employee warning:", auditErr);
+      }
+
+      return jsonResponse({ user: updatedUser }, 200);
+    }
+
+    if (action === "system_metrics") {
+      const { data: dbMetrics, error: rpcErr } = await adminClient.rpc("fn_get_system_health_metrics");
+      if (rpcErr) {
+        return jsonResponse({ error: rpcErr.message }, 500);
+      }
+      const driveQuota = await getDriveStorageQuota().catch((err) => ({
+        configured: false,
+        error: err instanceof Error ? err.message : "No disponible",
+        limitBytes: 0,
+        usageBytes: 0,
+        usageInDriveBytes: 0,
+        availableBytes: 0,
+      }));
+      return jsonResponse({ database: dbMetrics, drive: driveQuota }, 200);
+    }
+
+    if (action === "prune_storage") {
+      const retentionDays = Number(body.retentionDays ?? 14);
+      const { data: pruneData, error: pruneErr } = await adminClient.rpc("fn_prune_ephemeral_tables", {
+        p_retention_days: Number.isFinite(retentionDays) ? retentionDays : 14,
+      });
+      if (pruneErr) {
+        return jsonResponse({ error: pruneErr.message }, 500);
+      }
+      const { data: dbMetrics } = await adminClient.rpc("fn_get_system_health_metrics");
+      return jsonResponse({ pruned: pruneData, database: dbMetrics ?? null }, 200);
+    }
+
+    return jsonResponse({ error: "Acción administrativa no reconocida." }, 400);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Error interno en admin-users.";
+    console.error("[admin-users]", message);
+    return jsonResponse({ error: message }, 500);
+  }
+});

@@ -1,0 +1,861 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. GLOBAL DEFAULT-DENY CATCH-ALL
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. CORE PRIMITIVES & IDENTITY HELPERS
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.:\\-]+$');
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidTimestamp(val) {
+      return val is timestamp && val <= request.time;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasActiveProfile() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        userDoc().active == true &&
+        (!('status' in userDoc()) || userDoc().status == 'ACTIVE');
+    }
+
+    function isActiveStaff() {
+      return hasActiveProfile();
+    }
+
+    function isAdmin() {
+      return hasActiveProfile() && userDoc().role == 'ADMIN';
+    }
+
+    function isSupervisorOrAdmin() {
+      return hasActiveProfile() && userDoc().role in ['ADMIN', 'SUPERVISOR'];
+    }
+
+    function isClosedInvoiceStatus(status) {
+      return status in ['CLOSED_CLEAN', 'CLOSED_WITH_INCIDENTS', 'CANCELLED'];
+    }
+
+    // 3. VALIDATION HELPERS
+    function isValidUserAccount(d) {
+      return d.keys().hasOnly([
+        'userId', 'username', 'displayName', 'role', 'active', 'status', 'statusReason',
+        'mustChangePassword', 'approvedByUid', 'approvedByName', 'approvedAt',
+        'rejectedByUid', 'rejectedByName', 'suspendedByUid', 'suspendedByName',
+        'fcmToken', 'organizationId', 'createdAt', 'updatedAt'
+      ]) &&
+      d.userId is string && d.userId.size() >= 1 && d.userId.size() <= 128 &&
+      d.username is string && d.username.matches('^[a-z0-9._\\-]{3,32}$') &&
+      d.displayName is string && d.displayName.size() >= 2 && d.displayName.size() <= 120 &&
+      d.role in ['ADMIN', 'SUPERVISOR', 'EMPLOYEE'] &&
+      d.active is bool &&
+      (!('status' in d) || d.status in ['PENDING_AUTHORIZATION', 'ACTIVE', 'REJECTED', 'SUSPENDED']) &&
+      d.mustChangePassword is bool &&
+      d.organizationId == 'matherram' &&
+      isValidTimestamp(d.createdAt) &&
+      isValidTimestamp(d.updatedAt);
+    }
+
+    function isValidAccessRequest(d) {
+      return d.keys().hasOnly([
+        'userId', 'username', 'displayName', 'status', 'decisionReason',
+        'reviewedByUid', 'reviewedByName', 'assignedRole', 'organizationId',
+        'createdAt', 'updatedAt'
+      ]) &&
+      d.userId is string && d.userId.size() >= 1 &&
+      d.username is string && d.username.matches('^[a-z0-9._\\-]{3,32}$') &&
+      d.displayName is string && d.displayName.size() >= 2 && d.displayName.size() <= 120 &&
+      d.status in ['PENDING_AUTHORIZATION', 'ACTIVE', 'REJECTED', 'SUSPENDED'] &&
+      d.organizationId == 'matherram' &&
+      isValidTimestamp(d.createdAt) &&
+      isValidTimestamp(d.updatedAt);
+    }
+
+    function isValidBootstrapLock(d) {
+      return d.keys().hasOnly(['adminUid', 'organizationId', 'initializedAt']) &&
+        d.adminUid is string && d.adminUid == request.auth.uid &&
+        d.organizationId == 'matherram' &&
+        isValidTimestamp(d.initializedAt);
+    }
+
+    function isValidMasterProduct(d) {
+      return d.keys().hasOnly([
+        'internalProductId', 'productName', 'originalCode1', 'originalCode2',
+        'normalizedCode1', 'normalizedCode2', 'identifiedProviderCode',
+        'identifiedBarcode', 'identifiedBarcodeFormat', 'codeClassificationNote',
+        'additionalEquivalences', 'normalizedAllCodes', 'searchTokens',
+        'unitOfMeasure', 'presentation', 'supplierName', 'active',
+        'hasCorruptedCode', 'corruptionNote', 'importBatchId', 'modificationCount',
+        'organizationId', 'createdAt', 'updatedAt'
+      ]) &&
+      d.internalProductId is string && d.internalProductId.size() >= 1 &&
+      d.productName is string && d.productName.size() >= 1 && d.productName.size() <= 300 &&
+      d.active is bool &&
+      d.organizationId == 'matherram' &&
+      isValidTimestamp(d.createdAt) &&
+      isValidTimestamp(d.updatedAt);
+    }
+
+    function isValidCatalogManifest(d) {
+      return d.keys().hasOnly([
+        'organizationId', 'schemaVersion', 'publishedVersion', 'totalProducts',
+        'activeProducts', 'totalChunks', 'manifestHash', 'status',
+        'publishingOwnerUid', 'publishingStartedAtMs', 'publishingExpiresAtMs',
+        'supplierDataVersion', 'barcodeMappingsVersion', 'updatedAtMs',
+        'updatedByUid', 'updatedByName', 'chunks', 'updatedAt'
+      ]) &&
+      d.organizationId == 'matherram' &&
+      d.schemaVersion is int && d.schemaVersion >= 1 &&
+      d.publishedVersion is int && d.publishedVersion >= 0 &&
+      d.totalProducts is int && d.totalProducts >= 0 &&
+      d.activeProducts is int && d.activeProducts >= 0 &&
+      d.totalChunks is int && d.totalChunks >= 0 &&
+      d.manifestHash is string && d.manifestHash.size() >= 16 && d.manifestHash.size() <= 128 &&
+      d.status in ['READY', 'PUBLISHING'] &&
+      d.chunks is list && d.chunks.size() <= 1000 &&
+      d.updatedByUid is string && d.updatedByUid.size() >= 1 &&
+      isValidTimestamp(d.updatedAt);
+    }
+
+    function isValidCatalogMigrationState(d) {
+      return d.keys().hasOnly([
+        'organizationId', 'status', 'lastProcessedProductId', 'processedProducts',
+        'totalEstimatedProducts', 'targetVersion', 'chunksWritten',
+        'updatedByUid', 'updatedByName', 'lastError', 'updatedAtMs'
+      ]) &&
+      d.organizationId == 'matherram' &&
+      d.status in ['IDLE', 'IN_PROGRESS', 'PAUSED_QUOTA', 'COMPLETED', 'FAILED'] &&
+      d.processedProducts is int && d.processedProducts >= 0 &&
+      d.targetVersion is int && d.targetVersion >= 0 &&
+      d.chunksWritten is int && d.chunksWritten >= 0 &&
+      d.updatedByUid is string && d.updatedByUid.size() >= 1 &&
+      d.updatedByName is string && d.updatedByName.size() >= 1;
+    }
+
+    function isValidCatalogChunk(d) {
+      return d.keys().hasOnly([
+        'organizationId', 'chunkId', 'bucketKey', 'version', 'schemaVersion',
+        'contentHash', 'itemCount', 'byteSize', 'payloadJson', 'createdAt'
+      ]) &&
+      d.organizationId == 'matherram' &&
+      d.chunkId is string && d.chunkId.size() >= 3 && d.chunkId.size() <= 128 &&
+      d.bucketKey is string && d.bucketKey.size() >= 3 && d.bucketKey.size() <= 32 &&
+      d.version is int && d.version >= 1 &&
+      d.schemaVersion is int && d.schemaVersion >= 1 &&
+      d.contentHash is string && d.contentHash.size() >= 16 && d.contentHash.size() <= 128 &&
+      d.itemCount is int && d.itemCount >= 1 && d.itemCount <= 500 &&
+      d.byteSize is int && d.byteSize >= 2 && d.byteSize <= 800000 &&
+      d.payloadJson is string && d.payloadJson.size() >= 2 && d.payloadJson.size() <= 800000 &&
+      isValidTimestamp(d.createdAt);
+    }
+
+    function isValidBarcodeMapping(d) {
+      return d.keys().hasOnly([
+        'barcode', 'barcodeFormat', 'internalCode', 'internalProductId', 'productDescription',
+        'supplierName', 'supplierRfc', 'unitOfMeasure', 'presentation',
+        'verifiedByUid', 'verifiedByName', 'organizationId', 'createdAt', 'updatedAt'
+      ]) &&
+      d.barcode is string && d.barcode.size() >= 3 && d.barcode.size() <= 80 &&
+      d.internalCode is string && d.internalCode.size() >= 1 && d.internalCode.size() <= 64 &&
+      d.productDescription is string && d.productDescription.size() >= 1 && d.productDescription.size() <= 300 &&
+      d.verifiedByUid is string && d.verifiedByUid.size() >= 1 &&
+      d.verifiedByName is string && d.verifiedByName.size() >= 1 &&
+      d.organizationId == 'matherram' &&
+      isValidTimestamp(d.createdAt) &&
+      isValidTimestamp(d.updatedAt);
+    }
+
+    function isValidInvoice(d) {
+      return d.keys().hasOnly([
+        'organizationId', 'folio', 'serie', 'supplierName', 'supplierRfc', 'invoiceDate',
+        'fiscalUuid', 'sourceType', 'fileSha256', 'xmlSha256', 'pdfFileName', 'xmlFileName',
+        'localPdfPath', 'storagePdfPath', 'storageXmlPath', 'importAuditSummary',
+        'pageCount', 'status', 'totalCodes', 'totalExpectedPieces',
+        'reviewedCodes', 'partialCodes', 'correctCodes', 'shortageCodes', 'overageCodes',
+        'discrepancyCodes', 'pendingCodes', 'totalReceivedPieces', 'totalShortagePieces',
+        'totalOveragePieces', 'totalShelfPieces', 'totalWarehousePieces', 'movementCount',
+        'participantUids', 'participantNames', 'startedAt', 'closedAt', 'closedByUid',
+        'closedByName', 'closureNotes', 'reopenCount', 'createdByUid',
+        'createdByName', 'createdAt', 'updatedAt'
+      ]) &&
+      d.organizationId == 'matherram' &&
+      d.folio is string && d.folio.size() >= 1 && d.folio.size() <= 80 &&
+      d.supplierName is string && d.supplierName.size() >= 1 && d.supplierName.size() <= 160 &&
+      d.invoiceDate is string && d.invoiceDate.size() >= 4 && d.invoiceDate.size() <= 40 &&
+      d.fileSha256 is string && d.fileSha256.size() >= 16 && d.fileSha256.size() <= 128 &&
+      d.status in ['PENDING_VALIDATION', 'PENDING_RECEPTION', 'IN_PROGRESS', 'PENDING_CLOSURE', 'CLOSED_CLEAN', 'CLOSED_WITH_INCIDENTS', 'CANCELLED'] &&
+      d.totalCodes is int && d.totalCodes >= 1 && d.totalCodes <= 5000 &&
+      d.totalExpectedPieces is int && d.totalExpectedPieces >= 0 &&
+      d.reviewedCodes is int && d.reviewedCodes >= 0 && d.reviewedCodes <= d.totalCodes &&
+      d.pendingCodes is int && d.pendingCodes >= 0 &&
+      d.totalReceivedPieces is int && d.totalReceivedPieces >= 0 &&
+      d.totalShelfPieces is int && d.totalShelfPieces >= 0 &&
+      d.totalWarehousePieces is int && d.totalWarehousePieces >= 0 &&
+      d.totalShelfPieces + d.totalWarehousePieces == d.totalReceivedPieces &&
+      d.participantUids is list && d.participantUids.size() <= 50 &&
+      d.participantNames is list && d.participantNames.size() <= 50 &&
+      d.createdByUid is string && d.createdByUid.size() >= 1 &&
+      d.createdByName is string && d.createdByName.size() >= 1 &&
+      isValidTimestamp(d.createdAt) &&
+      isValidTimestamp(d.updatedAt);
+    }
+
+    function isValidInvoiceItem(d) {
+      return d.keys().hasOnly([
+        'invoiceId', 'organizationId', 'lineNumber', 'sourcePage', 'productCode',
+        'alternativeCodes', 'scannedBarcode', 'satClaveProdServ', 'satClaveUnidad',
+        'description', 'unitOfMeasure', 'originalInvoiceQuantity', 'originalInvoiceUnit',
+        'conversionFactor', 'conversionValidatedByUid', 'conversionValidatedByName',
+        'expectedQuantity', 'doubtfulData', 'doubtfulReason', 'consolidatedCount',
+        'internalProductId', 'matchedProductName', 'catalogCode1', 'catalogCode2',
+        'associationStatus', 'associationJustification', 'associationOverrideByUid',
+        'associationOverrideByName', 'associationOverrideReason', 'excludedNonInventory',
+        'exclusionReason', 'status', 'receivedQuantity', 'shelfQuantity',
+        'warehouseQuantity', 'difference', 'movementCount', 'zeroConfirmed',
+        'countedByUid', 'countedByName', 'countedAt', 'observations',
+        'evidencePhotoUri', 'warehouseSummary', 'lockedByUid', 'lockedByName',
+        'lockSessionId', 'lockExpiresAtEpochMs', 'lastOperationId', 'version',
+        'createdAt', 'updatedAt'
+      ]) &&
+      d.organizationId == 'matherram' &&
+      d.productCode is string && d.productCode.size() <= 64 &&
+      d.description is string && d.description.size() >= 1 && d.description.size() <= 300 &&
+      d.expectedQuantity is int && d.expectedQuantity >= 1 && d.expectedQuantity <= 1000000 &&
+      d.status in ['PENDING', 'IN_REVIEW', 'PARTIAL', 'EXACT', 'DISCREPANCY'] &&
+      d.version is int && d.version >= 1 &&
+      isValidTimestamp(d.createdAt) &&
+      isValidTimestamp(d.updatedAt) &&
+      (
+        !(d.status in ['PARTIAL', 'EXACT', 'DISCREPANCY']) ||
+        (
+          d.receivedQuantity is int && d.receivedQuantity >= 0 &&
+          d.shelfQuantity is int && d.shelfQuantity >= 0 &&
+          d.warehouseQuantity is int && d.warehouseQuantity >= 0 &&
+          d.shelfQuantity <= d.receivedQuantity &&
+          d.shelfQuantity + d.warehouseQuantity == d.receivedQuantity &&
+          d.difference == d.receivedQuantity - d.expectedQuantity
+        )
+      );
+    }
+
+    function isValidReceptionMovement(d) {
+      return d.keys().hasOnly([
+        'operationId', 'invoiceId', 'invoiceFolio', 'itemId', 'internalProductId',
+        'providerCode', 'catalogCode1', 'catalogCode2', 'invoiceDescription',
+        'masterProductName', 'expectedInvoiceQuantity', 'receivedQuantity',
+        'shelfQuantity', 'warehouseQuantity', 'allocations', 'warehouseIds',
+        'evidencePhotoIds', 'boxOrLotId', 'employeeUid', 'employeeName',
+        'receivedAtDeviceMs', 'accommodatedAtDeviceMs', 'recordType',
+        'observations', 'authorizedByUid', 'authorizedByName', 'status',
+        'organizationId', 'createdAt', 'updatedAt'
+      ]) &&
+      d.organizationId == 'matherram' &&
+      d.operationId is string && d.operationId.size() >= 6 &&
+      d.invoiceId is string && d.invoiceId.size() >= 1 &&
+      d.itemId is string && d.itemId.size() >= 1 &&
+      d.employeeUid is string && d.employeeUid.size() >= 1 &&
+      d.receivedQuantity is int && d.receivedQuantity >= 0 &&
+      d.shelfQuantity is int && d.shelfQuantity >= 0 &&
+      d.warehouseQuantity is int && d.warehouseQuantity >= 0 &&
+      d.shelfQuantity + d.warehouseQuantity == d.receivedQuantity &&
+      d.allocations is list &&
+      (d.warehouseQuantity == 0 || d.allocations.size() >= 1) &&
+      d.recordType in ['PARTIAL_RECEPTION', 'AUTHORIZED_CORRECTION', 'NO_ARRIVAL_CONFIRMATION'] &&
+      d.status in ['CONFIRMED', 'SUPERSEDED'] &&
+      isValidTimestamp(d.createdAt);
+    }
+
+    function isValidCountLock(d) {
+      return d.keys().hasOnly([
+        'invoiceId', 'itemId', 'organizationId', 'lockedByUid',
+        'lockedByName', 'sessionId', 'active', 'expiresAtEpochMs',
+        'acquiredAt', 'updatedAt'
+      ]) &&
+      d.organizationId == 'matherram' &&
+      d.lockedByUid is string && d.lockedByUid.size() >= 1 &&
+      d.lockedByName is string && d.lockedByName.size() >= 1 &&
+      d.sessionId is string && d.sessionId.size() >= 4 &&
+      d.active is bool &&
+      d.expiresAtEpochMs is int && d.expiresAtEpochMs >= 0 &&
+      isValidTimestamp(d.acquiredAt) &&
+      isValidTimestamp(d.updatedAt);
+    }
+
+    function isValidCountRecord(d) {
+      return d.keys().hasOnly([
+        'operationId', 'invoiceId', 'invoiceFolio', 'itemId', 'productCode',
+        'productDescription', 'employeeUid', 'employeeName', 'expectedQuantity',
+        'receivedQuantity', 'shelfQuantity', 'warehouseQuantity', 'difference',
+        'recordType', 'observations', 'evidencePhotoUri', 'authorizedByUid',
+        'authorizedByName', 'organizationId', 'createdAt'
+      ]) &&
+      d.organizationId == 'matherram' &&
+      d.expectedQuantity is int && d.expectedQuantity >= 1 &&
+      d.receivedQuantity is int && d.receivedQuantity >= 0 &&
+      d.shelfQuantity is int && d.shelfQuantity >= 0 && d.shelfQuantity <= d.receivedQuantity &&
+      d.warehouseQuantity is int && d.warehouseQuantity >= 0 &&
+      d.shelfQuantity + d.warehouseQuantity == d.receivedQuantity &&
+      d.difference == d.receivedQuantity - d.expectedQuantity &&
+      d.recordType in ['INITIAL_COUNT', 'AUTHORIZED_CORRECTION', 'PARTIAL_RECEPTION'] &&
+      isValidTimestamp(d.createdAt);
+    }
+
+    function isValidIncident(d) {
+      return d.keys().hasOnly([
+        'invoiceId', 'invoiceFolio', 'itemId', 'movementId', 'productCode', 'productDescription',
+        'incidentType', 'category', 'status', 'expectedQuantity', 'reportedQuantity',
+        'proposedReceivedQuantity', 'proposedShelfQuantity', 'proposedWarehouseQuantity',
+        'reason', 'evidencePhotoUri', 'reportedByUid', 'reportedByName',
+        'resolvedByUid', 'resolvedByName', 'resolutionNote', 'organizationId',
+        'createdAt', 'updatedAt'
+      ]) &&
+      d.organizationId == 'matherram' &&
+      d.productCode is string && d.productCode.size() >= 1 && d.productCode.size() <= 64 &&
+      d.incidentType in ['SHORTAGE', 'OVERAGE', 'UNBILLED_MERCHANDISE', 'CORRECTION_REQUEST', 'DAMAGED', 'CATALOG_CONFLICT', 'CATALOG_CORRUPTION'] &&
+      d.status in ['OPEN', 'APPROVED', 'REJECTED', 'RESOLVED'] &&
+      d.reason is string && d.reason.size() >= 2 && d.reason.size() <= 1000 &&
+      d.reportedByUid is string && d.reportedByUid.size() >= 1 &&
+      isValidTimestamp(d.createdAt) &&
+      isValidTimestamp(d.updatedAt);
+    }
+
+    function isValidAuditLog(d) {
+      return d.keys().hasOnly([
+        'action', 'actorUid', 'actorName', 'actorRole', 'targetCollection',
+        'targetId', 'summary', 'organizationId', 'createdAt'
+      ]) &&
+      d.action is string && d.action.size() >= 2 && d.action.size() <= 64 &&
+      d.actorUid == request.auth.uid &&
+      d.actorName is string && d.actorName.size() >= 1 &&
+      d.actorRole in ['ADMIN', 'SUPERVISOR', 'EMPLOYEE'] &&
+      d.summary is string && d.summary.size() >= 2 && d.summary.size() <= 600 &&
+      d.organizationId == 'matherram' &&
+      isValidTimestamp(d.createdAt);
+    }
+
+    function isValidOperationIdRecord(d) {
+      return d.keys().hasOnly(['operationId', 'invoiceId', 'itemId', 'actorUid', 'organizationId', 'createdAt']) &&
+        d.actorUid == request.auth.uid &&
+        d.organizationId == 'matherram' &&
+        isValidTimestamp(d.createdAt);
+    }
+
+    function isValidSettings(d) {
+      return d.keys().hasOnly(['lockDurationSeconds', 'requirePhotoOnIncident', 'allowAdminDuplicateOverride', 'organizationId', 'updatedByUid', 'updatedAt']) &&
+        d.lockDurationSeconds is int && d.lockDurationSeconds >= 60 && d.lockDurationSeconds <= 1800 &&
+        d.requirePhotoOnIncident is bool &&
+        d.allowAdminDuplicateOverride is bool &&
+        d.organizationId == 'matherram' &&
+        d.updatedByUid == request.auth.uid &&
+        isValidTimestamp(d.updatedAt);
+    }
+
+    // 4. INITIAL ADMIN BOOTSTRAP LOCK (CLIENT WRITES DISABLED — PROVISIONED OUT-OF-BAND ONLY)
+    match /config/{docId} {
+      allow get: if docId == 'bootstrapLock' && isSignedIn();
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // 5. USERS & PUBLIC ACCESS REQUESTS (APPROVAL-GATED)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && resource.data.organizationId == 'matherram';
+
+      allow create: if isValidId(userId) &&
+        isValidUserAccount(incoming()) &&
+        (
+          (
+            // Alta administrativa directa realizada únicamente por un Administrador activo
+            isAdmin() && incoming().userId == userId
+          ) ||
+          (
+            // Registro público obligatorio en espera de autorización administrativa (nunca ADMIN/ACTIVE)
+            isOwner(userId) &&
+            incoming().userId == request.auth.uid &&
+            incoming().role == 'EMPLOYEE' &&
+            incoming().active == false &&
+            incoming().status == 'PENDING_AUTHORIZATION' &&
+            incoming().mustChangePassword == false
+          )
+        );
+
+      allow update: if isValidId(userId) &&
+        isValidUserAccount(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().username == existing().username &&
+        incoming().organizationId == existing().organizationId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (
+            isAdmin() &&
+            !isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'role', 'active', 'status', 'statusReason',
+              'mustChangePassword', 'approvedByUid', 'approvedByName', 'approvedAt',
+              'rejectedByUid', 'rejectedByName', 'suspendedByUid', 'suspendedByName',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            isOwner(userId) &&
+            isActiveStaff() &&
+            incoming().role == existing().role &&
+            incoming().active == existing().active &&
+            incoming().status == existing().status &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'mustChangePassword', 'fcmToken', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /accessRequests/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidAccessRequest(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'PENDING_AUTHORIZATION';
+      allow update: if isValidId(userId) &&
+        isAdmin() &&
+        isValidAccessRequest(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().username == existing().username &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().reviewedByUid == request.auth.uid;
+      allow delete: if false;
+    }
+
+    // 6. MASTER PRODUCT CATALOG, CODES, SUPPLIER MAPPINGS & IMPORTS
+    match /products/{productId} {
+      allow get: if isValidId(productId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(productId) && isSupervisorOrAdmin() && isValidMasterProduct(incoming());
+      allow update: if isValidId(productId) && isSupervisorOrAdmin() &&
+        isValidMasterProduct(incoming()) &&
+        incoming().internalProductId == existing().internalProductId &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if false;
+
+      match /modifications/{modId} {
+        allow get, list: if isSupervisorOrAdmin();
+        allow create: if isValidId(modId) && isSupervisorOrAdmin() &&
+          incoming().actorUid == request.auth.uid &&
+          incoming().organizationId == 'matherram' &&
+          isValidTimestamp(incoming().createdAt);
+        allow update, delete: if false;
+      }
+    }
+
+    match /productCodes/{codeId} {
+      allow get: if isValidId(codeId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create, update: if isValidId(codeId) && isSupervisorOrAdmin() &&
+        incoming().organizationId == 'matherram' &&
+        isValidTimestamp(incoming().updatedAt);
+      allow delete: if false;
+    }
+
+    match /inventoryImports/{batchId} {
+      allow get, list: if isSupervisorOrAdmin() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(batchId) && isSupervisorOrAdmin() &&
+        incoming().importedByUid == request.auth.uid &&
+        incoming().organizationId == 'matherram' &&
+        isValidTimestamp(incoming().createdAt);
+      allow update, delete: if false;
+    }
+
+    match /supplierMappings/{mappingId} {
+      allow get: if isValidId(mappingId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(mappingId) && isActiveStaff() &&
+        incoming().confirmedByUid == request.auth.uid &&
+        incoming().organizationId == 'matherram' &&
+        isValidTimestamp(incoming().createdAt);
+      allow update: if isValidId(mappingId) && isSupervisorOrAdmin() &&
+        incoming().organizationId == 'matherram' &&
+        isValidTimestamp(incoming().updatedAt);
+      allow delete: if false;
+    }
+
+    match /supplierParsingRules/{ruleId} {
+      allow get: if isValidId(ruleId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create, update: if isValidId(ruleId) && isSupervisorOrAdmin() &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().organizationId == 'matherram' &&
+        isValidTimestamp(incoming().updatedAt);
+      allow delete: if false;
+    }
+
+    // 7. BARCODE EQUIVALENCE CATALOG
+    match /barcodeMappings/{mappingId} {
+      allow get: if isValidId(mappingId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(mappingId) && isSupervisorOrAdmin() &&
+        isValidBarcodeMapping(incoming()) &&
+        incoming().verifiedByUid == request.auth.uid;
+      allow update: if isValidId(mappingId) && isSupervisorOrAdmin() &&
+        isValidBarcodeMapping(incoming()) &&
+        incoming().barcode == existing().barcode &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(mappingId);
+    }
+
+    // 8. INVOICES & SUBCOLLECTIONS (PARTIAL MOVEMENTS, PARTICIPANTS, LOTS)
+    match /invoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+
+      allow create: if isValidId(invoiceId) &&
+        isSupervisorOrAdmin() &&
+        isValidInvoice(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().status in ['PENDING_VALIDATION', 'PENDING_RECEPTION'];
+
+      allow update: if isValidId(invoiceId) &&
+        isActiveStaff() &&
+        isValidInvoice(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (
+            // Actualización transaccional durante recepción abierta (parcial o completa)
+            existing().status in ['PENDING_RECEPTION', 'IN_PROGRESS', 'PENDING_CLOSURE'] &&
+            incoming().status in ['PENDING_RECEPTION', 'IN_PROGRESS', 'PENDING_CLOSURE'] &&
+            incoming().folio == existing().folio &&
+            incoming().fileSha256 == existing().fileSha256 &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'reviewedCodes', 'partialCodes', 'correctCodes', 'shortageCodes',
+              'overageCodes', 'discrepancyCodes', 'pendingCodes', 'totalReceivedPieces',
+              'totalShortagePieces', 'totalOveragePieces', 'totalShelfPieces',
+              'totalWarehousePieces', 'movementCount', 'participantUids', 'participantNames',
+              'startedAt', 'updatedAt'
+            ])
+          ) ||
+          (
+            // Adjuntar PDF complementario a factura XML o validar borrador por Supervisor/Admin
+            isSupervisorOrAdmin() &&
+            !isClosedInvoiceStatus(existing().status) &&
+            incoming().status in ['PENDING_VALIDATION', 'PENDING_RECEPTION', 'IN_PROGRESS', 'PENDING_CLOSURE'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'folio', 'serie', 'supplierName', 'supplierRfc', 'invoiceDate', 'fiscalUuid',
+              'sourceType', 'pdfFileName', 'localPdfPath', 'storagePdfPath', 'pageCount', 'status',
+              'totalCodes', 'totalExpectedPieces', 'pendingCodes', 'updatedAt'
+            ])
+          ) ||
+          (
+            // Cierre / Cancelación / Reapertura auditada
+            isSupervisorOrAdmin() && (
+              (!isClosedInvoiceStatus(existing().status) && incoming().status in ['CLOSED_CLEAN', 'CLOSED_WITH_INCIDENTS'] && incoming().pendingCodes == 0 && incoming().reviewedCodes == incoming().totalCodes && incoming().closedByUid == request.auth.uid) ||
+              (!isClosedInvoiceStatus(existing().status) && incoming().status == 'CANCELLED' && incoming().closedByUid == request.auth.uid) ||
+              (existing().status in ['CLOSED_CLEAN', 'CLOSED_WITH_INCIDENTS'] && incoming().status == 'IN_PROGRESS' && incoming().reopenCount == existing().reopenCount + 1)
+            )
+          )
+        );
+
+      allow delete: if false;
+
+      // 8a. INVOICE ITEMS (soporta múltiples recepciones parciales simultáneas)
+      match /items/{itemId} {
+        allow get: if isValidId(invoiceId) && isValidId(itemId) && isActiveStaff();
+        allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+
+        allow create: if isValidId(invoiceId) &&
+          isValidId(itemId) &&
+          isSupervisorOrAdmin() &&
+          isValidInvoiceItem(incoming()) &&
+          incoming().invoiceId == invoiceId;
+
+        allow update: if isValidId(invoiceId) &&
+          isValidId(itemId) &&
+          isActiveStaff() &&
+          isValidInvoiceItem(incoming()) &&
+          incoming().invoiceId == existing().invoiceId &&
+          incoming().createdAt == existing().createdAt &&
+          !isClosedInvoiceStatus(get(/databases/$(database)/documents/invoices/$(invoiceId)).data.status) &&
+          (
+            (
+              // Reserva temporal de edición/revisión
+              incoming().status == existing().status &&
+              incoming().productCode == existing().productCode &&
+              incoming().expectedQuantity == existing().expectedQuantity &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status', 'lockedByUid', 'lockedByName', 'lockSessionId',
+                'lockExpiresAtEpochMs', 'version', 'updatedAt'
+              ])
+            ) ||
+            (
+              // Conteo parcial o total por empleado activo (nunca modifica expectedQuantity ni productCode,
+              // y nunca disminuye las piezas previamente confirmadas por otro empleado)
+              incoming().productCode == existing().productCode &&
+              incoming().expectedQuantity == existing().expectedQuantity &&
+              incoming().status in ['PARTIAL', 'EXACT', 'DISCREPANCY'] &&
+              incoming().countedByUid == request.auth.uid &&
+              incoming().version == existing().version + 1 &&
+              (!('receivedQuantity' in existing()) || existing().receivedQuantity == null || incoming().receivedQuantity >= existing().receivedQuantity) &&
+              (!('movementCount' in incoming()) || !('movementCount' in existing()) || incoming().movementCount >= existing().movementCount)
+            ) ||
+            (
+              // Relación de catálogo, conversión de unidades, exclusión de no inventariables o corrección por Supervisor/Admin
+              isSupervisorOrAdmin() &&
+              incoming().version == existing().version + 1
+            )
+          );
+
+        allow delete: if false;
+      }
+
+      // 8b. MOVIMIENTOS INDIVIDUALES POR FACTURA (APPEND-ONLY)
+      match /movements/{movementId} {
+        allow get, list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+        allow create: if isValidId(invoiceId) && isValidId(movementId) &&
+          isActiveStaff() &&
+          isValidReceptionMovement(incoming()) &&
+          incoming().invoiceId == invoiceId &&
+          !isClosedInvoiceStatus(get(/databases/$(database)/documents/invoices/$(invoiceId)).data.status) &&
+          (
+            (incoming().recordType in ['PARTIAL_RECEPTION', 'NO_ARRIVAL_CONFIRMATION'] && incoming().employeeUid == request.auth.uid) ||
+            (incoming().recordType == 'AUTHORIZED_CORRECTION' && isSupervisorOrAdmin() && incoming().authorizedByUid == request.auth.uid)
+          );
+        allow update: if isValidId(invoiceId) && isValidId(movementId) &&
+          isSupervisorOrAdmin() &&
+          !isClosedInvoiceStatus(get(/databases/$(database)/documents/invoices/$(invoiceId)).data.status) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+          incoming().status == 'SUPERSEDED';
+        allow delete: if false;
+      }
+
+      // 8c. PARTICIPANTES DE RECEPCIÓN (FINALIZAR / REACTIVAR / RESOLVER)
+      match /participants/{userId} {
+        allow get, list: if isActiveStaff();
+        allow create, update: if isValidId(invoiceId) && isValidId(userId) &&
+          isActiveStaff() &&
+          !isClosedInvoiceStatus(get(/databases/$(database)/documents/invoices/$(invoiceId)).data.status) &&
+          incoming().invoiceId == invoiceId &&
+          incoming().userId == userId &&
+          incoming().organizationId == 'matherram' &&
+          (isOwner(userId) || isSupervisorOrAdmin());
+        allow delete: if false;
+      }
+
+      // 8d. LOTES FÍSICOS / CAJAS (EVITA CONTAR DOS VECES LA MISMA CAJA)
+      match /physicalLots/{lotId} {
+        allow get, list: if isActiveStaff();
+        allow create, update: if isValidId(invoiceId) && isValidId(lotId) &&
+          isActiveStaff() &&
+          !isClosedInvoiceStatus(get(/databases/$(database)/documents/invoices/$(invoiceId)).data.status) &&
+          incoming().invoiceId == invoiceId &&
+          incoming().organizationId == 'matherram' &&
+          (!exists(/databases/$(database)/documents/invoices/$(invoiceId)/physicalLots/$(lotId)) ||
+            existing().status != 'CONFIRMED');
+        allow delete: if false;
+      }
+
+      // 8e. COUNT LOCKS (COMPATIBILIDAD CON BLOQUEOS TEMPORALES)
+      match /locks/{itemId} {
+        allow get: if isValidId(invoiceId) && isValidId(itemId) && isActiveStaff();
+        allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+
+        allow create: if isValidId(invoiceId) && isValidId(itemId) &&
+          isActiveStaff() &&
+          isValidCountLock(incoming()) &&
+          incoming().invoiceId == invoiceId &&
+          incoming().itemId == itemId &&
+          incoming().lockedByUid == request.auth.uid &&
+          !isClosedInvoiceStatus(get(/databases/$(database)/documents/invoices/$(invoiceId)).data.status);
+
+        allow update: if isValidId(invoiceId) && isValidId(itemId) &&
+          isActiveStaff() &&
+          isValidCountLock(incoming()) &&
+          incoming().invoiceId == existing().invoiceId &&
+          incoming().itemId == existing().itemId &&
+          !isClosedInvoiceStatus(get(/databases/$(database)/documents/invoices/$(invoiceId)).data.status) &&
+          (
+            (existing().lockedByUid == request.auth.uid && incoming().lockedByUid == request.auth.uid) ||
+            ((existing().active == false || existing().expiresAtEpochMs < request.time.toMillis()) && incoming().lockedByUid == request.auth.uid) ||
+            (isSupervisorOrAdmin() && incoming().active == false)
+          );
+
+        allow delete: if isValidId(invoiceId) && isValidId(itemId) &&
+          isActiveStaff() &&
+          (existing().lockedByUid == request.auth.uid || isSupervisorOrAdmin());
+      }
+    }
+
+    // 9. TOP-LEVEL INDEXED MOVEMENTS (PARA LOCALIZACIÓN DE MERCANCÍA E HISTORIAL POR EMPLEADO)
+    match /receptionMovements/{movementId} {
+      allow get: if isValidId(movementId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(movementId) &&
+        isActiveStaff() &&
+        isValidReceptionMovement(incoming()) &&
+        (
+          (incoming().recordType in ['PARTIAL_RECEPTION', 'NO_ARRIVAL_CONFIRMATION'] && incoming().employeeUid == request.auth.uid) ||
+          (incoming().recordType == 'AUTHORIZED_CORRECTION' && isSupervisorOrAdmin() && incoming().authorizedByUid == request.auth.uid)
+        );
+      allow update: if isValidId(movementId) &&
+        isSupervisorOrAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+        incoming().status == 'SUPERSEDED';
+      allow delete: if false;
+    }
+
+    // 10. EVIDENCE PHOTO METADATA (NO SE PERMITE ELIMINAR POR EMPLEADOS)
+    match /evidencePhotos/{photoId} {
+      allow get: if isValidId(photoId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(photoId) &&
+        isActiveStaff() &&
+        incoming().photoId == photoId &&
+        incoming().employeeUid == request.auth.uid &&
+        incoming().organizationId == 'matherram' &&
+        isValidTimestamp(incoming().createdAt);
+      allow update, delete: if false;
+    }
+
+    // 11. LEGACY COUNT RECORDS (IMMUTABLE LEDGER)
+    match /countRecords/{recordId} {
+      allow get: if isValidId(recordId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(recordId) &&
+        isActiveStaff() &&
+        isValidCountRecord(incoming()) &&
+        incoming().operationId == recordId &&
+        (
+          (incoming().recordType in ['INITIAL_COUNT', 'PARTIAL_RECEPTION'] && incoming().employeeUid == request.auth.uid) ||
+          (incoming().recordType == 'AUTHORIZED_CORRECTION' && isSupervisorOrAdmin() && incoming().authorizedByUid == request.auth.uid)
+        );
+      allow update, delete: if false;
+    }
+
+    // 12. INCIDENTS & CORRECTION REQUESTS
+    match /incidents/{incidentId} {
+      allow get: if isValidId(incidentId) && isActiveStaff();
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(incidentId) &&
+        isActiveStaff() &&
+        isValidIncident(incoming()) &&
+        incoming().reportedByUid == request.auth.uid &&
+        incoming().status == 'OPEN';
+      allow update: if isValidId(incidentId) &&
+        isSupervisorOrAdmin() &&
+        isValidIncident(incoming()) &&
+        incoming().invoiceId == existing().invoiceId &&
+        incoming().reportedByUid == existing().reportedByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().resolvedByUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'resolvedByUid', 'resolvedByName', 'resolutionNote', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // 13. NOTIFICATIONS (INTERNAL ADMIN / OPERATIONAL ALERTS)
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && (
+        isActiveStaff() ||
+        (isSignedIn() && resource.data.targetUid == request.auth.uid)
+      );
+      allow list: if isActiveStaff() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(notificationId) &&
+        incoming().keys().hasOnly([
+          'targetRole', 'targetUid', 'type', 'title', 'body',
+          'referenceCollection', 'referenceId', 'readByUids', 'createdByUid',
+          'organizationId', 'createdAt'
+        ]) &&
+        incoming().targetRole in ['ADMIN', 'SUPERVISOR', 'ALL', 'USER'] &&
+        incoming().type in ['ACCESS_REQUEST', 'ACCOUNT_APPROVED', 'READY_FOR_CLOSURE', 'PENDING_INCIDENT', 'PRODUCT_CONFLICT', 'PENDING_REVIEW'] &&
+        incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 160 &&
+        incoming().body is string && incoming().body.size() >= 1 && incoming().body.size() <= 500 &&
+        incoming().organizationId == 'matherram' &&
+        isValidTimestamp(incoming().createdAt) &&
+        (
+          isActiveStaff() ||
+          (isSignedIn() && incoming().type == 'ACCESS_REQUEST' && incoming().createdByUid == request.auth.uid)
+        );
+      allow update: if isValidId(notificationId) &&
+        isActiveStaff() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['readByUids']);
+      allow delete: if false;
+    }
+
+    // 14. AUDIT LOGS (IMMUTABLE APPEND-ONLY)
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isSupervisorOrAdmin();
+      allow list: if isSupervisorOrAdmin() && resource.data.organizationId == 'matherram';
+      allow create: if isValidId(logId) && isActiveStaff() && isValidAuditLog(incoming());
+      allow update, delete: if false;
+    }
+
+    // 15. OPERATION IDS (IDEMPOTENCY REGISTRY — CREATE-ONCE)
+    match /operationIds/{operationId} {
+      allow get: if isValidId(operationId) && isActiveStaff();
+      allow list: if false;
+      allow create: if isValidId(operationId) &&
+        isActiveStaff() &&
+        isValidOperationIdRecord(incoming()) &&
+        incoming().operationId == operationId;
+      allow update, delete: if false;
+    }
+
+    // 16. OPERATIONAL SETTINGS (ADMIN WRITE ONLY)
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveStaff();
+      allow list: if false;
+      allow create, update: if isValidId(settingId) && isAdmin() && isValidSettings(incoming());
+      allow delete: if false;
+    }
+
+    // 17. CHUNKED CATALOG SYNC MANIFEST & MIGRATION CHECKPOINT
+    match /catalogSync/{docId} {
+      allow get: if (docId == 'manifest' && isActiveStaff()) ||
+        (docId == 'migrationState' && isAdmin());
+      allow list, delete: if false;
+      allow create: if (
+        (docId == 'manifest' && isSupervisorOrAdmin() && isValidCatalogManifest(incoming()) && incoming().updatedByUid == request.auth.uid) ||
+        (docId == 'migrationState' && isAdmin() && isValidCatalogMigrationState(incoming()) && incoming().updatedByUid == request.auth.uid)
+      );
+      allow update: if (
+        (docId == 'manifest' && isSupervisorOrAdmin() && isValidCatalogManifest(incoming()) &&
+          (incoming().diff(existing()).affectedKeys().hasOnly(['supplierDataVersion', 'barcodeMappingsVersion', 'updatedAt']) ||
+           incoming().updatedByUid == request.auth.uid)) ||
+        (docId == 'migrationState' && isAdmin() && isValidCatalogMigrationState(incoming()) && incoming().updatedByUid == request.auth.uid)
+      );
+    }
+
+    // 18. IMMUTABLE VERSIONED CATALOG CHUNKS (DIRECT GET BY STAFF, NO FULL-COLLECTION LIST)
+    match /catalogChunks/{chunkId} {
+      allow get: if isValidId(chunkId) && isActiveStaff();
+      allow list: if false;
+      allow create, update: if isValidId(chunkId) && isSupervisorOrAdmin() &&
+        isValidCatalogChunk(incoming()) && incoming().chunkId == chunkId;
+      allow delete: if isValidId(chunkId) && isSupervisorOrAdmin() && existing().organizationId == 'matherram';
+    }
+  }
+}

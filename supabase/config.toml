@@ -1,0 +1,39 @@
+project_id = "matherram-backend"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 54322
+major_version = 15
+
+[studio]
+enabled = true
+port = 54323
+
+[auth]
+enabled = true
+site_url = "https://matherram.internal"
+enable_signup = true
+
+[auth.email]
+enable_signup = true
+double_confirm_changes = true
+enable_confirmations = false
+
+[realtime]
+enabled = true
+max_header_length = 4096
+
+[functions.drive-proxy]
+verify_jwt = false
+
+[functions.admin-users]
+verify_jwt = false
+
+[functions.backup-export]
+verify_jwt = false

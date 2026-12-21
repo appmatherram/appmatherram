@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="exported_reports" path="reports/" />
+    <cache-path name="camera_captures" path="camera_captures/" />
+    <cache-path name="compressed_evidence" path="compressed_evidence/" />
+    <cache-path name="scanned_pdfs" path="scanned_pdfs/" />
+    <files-path name="invoice_pdfs" path="invoices/" />
+    <files-path name="pending_evidence" path="pending_evidence/" />
+</paths>

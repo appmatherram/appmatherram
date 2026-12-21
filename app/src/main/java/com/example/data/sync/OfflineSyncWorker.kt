@@ -1,0 +1,175 @@
+package com.example.data.sync
+
+import android.content.Context
+import android.util.Log
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import com.example.data.local.CatalogLocalCache
+import com.example.data.media.EvidencePhotoManager
+import com.example.data.remote.GoogleDriveEdgeClient
+import com.example.data.remote.SupabaseConfig
+import com.example.data.remote.SupabaseException
+import com.example.data.remote.SupabaseHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+
+private const val TAG = "OfflineSyncWorker"
+private const val UNIQUE_WORK_NAME = "matherram_offline_sync"
+
+class OfflineSyncWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        if (!SupabaseConfig.isConfigured) {
+            return Result.success()
+        }
+
+        val cache = CatalogLocalCache.getInstance(applicationContext)
+        val httpClient = SupabaseHttpClient.getInstance(applicationContext)
+        if (httpClient.session.value == null) {
+            return Result.retry()
+        }
+
+        val driveClient = GoogleDriveEdgeClient(httpClient)
+        val nowMs = System.currentTimeMillis()
+        val pendingOps = cache.getPendingSyncOps(limit = 40)
+        if (pendingOps.isEmpty()) {
+            return Result.success()
+        }
+
+        var shouldRetry = false
+
+        for (op in pendingOps) {
+            if (op.nextRetryAtMs > nowMs) {
+                shouldRetry = true
+                continue
+            }
+
+            try {
+                when (op.opType) {
+                    SyncOpType.UPLOAD_EVIDENCE_PHOTO -> {
+                        val payload = JSONObject(op.payloadJson)
+                        val localPath = payload.optString("localFilePath", "")
+                        val file = File(localPath)
+                        if (!file.exists()) {
+                            cache.markPendingSyncSuccess(op.operationId)
+                            continue
+                        }
+                        val bytes = file.readBytes()
+                        val uploadRes = driveClient.uploadPrivateFile(
+                            bytes = bytes,
+                            fileName = payload.optString("fileName", "${op.operationId}.jpg"),
+                            mimeType = payload.optString("mimeType", "image/jpeg"),
+                            category = "EVIDENCIA_FOTO",
+                            invoiceId = op.invoiceId,
+                            receptionLabel = payload.optString("receptionLabel", op.invoiceId),
+                        ).getOrThrow()
+
+                        httpClient.restUpsert(
+                            table = "evidence_photos",
+                            bodyJson = JSONArray().put(
+                                JSONObject().apply {
+                                    put("id", payload.optString("photoId", op.operationId))
+                                    put("photo_id", payload.optString("photoId", op.operationId))
+                                    put("invoice_id", op.invoiceId)
+                                    put("item_id", op.itemId)
+                                    put("movement_id", payload.optString("movementId", ""))
+                                    put("product_code", payload.optString("productCode", ""))
+                                    put("warehouse_id", payload.optString("warehouseId", ""))
+                                    put("stored_quantity", payload.optLong("storedQuantity", 0L))
+                                    put("employee_uid", httpClient.currentUserId ?: "")
+                                    put("employee_name", payload.optString("employeeName", ""))
+                                    put("storage_path", uploadRes.storagePath)
+                                    put("drive_file_id", uploadRes.fileId)
+                                    put("sha256_hash", uploadRes.sha256)
+                                    put("compressed_bytes", uploadRes.byteSize)
+                                    put("status", "CONFIRMED")
+                                },
+                            ).toString(),
+                            onConflict = "id",
+                        )
+                        EvidencePhotoManager.cleanupLocalPath(localPath)
+                        cache.markPendingSyncSuccess(op.operationId)
+                    }
+
+                    SyncOpType.RECORD_MOVEMENT -> {
+                        val payload = JSONObject(op.payloadJson)
+                        val evidencePhotos = payload.optJSONArray("_evidencePhotos")
+                        payload.remove("_evidencePhotos")
+                        if (evidencePhotos != null && evidencePhotos.length() > 0) {
+                            httpClient.restUpsert(
+                                table = "evidence_photos",
+                                bodyJson = evidencePhotos.toString(),
+                                onConflict = "id",
+                            )
+                        }
+                        val lotRes = payload.optJSONObject("_lotReservation")
+                        payload.remove("_lotReservation")
+                        if (lotRes != null) {
+                            val invKey = lotRes.optString("invoice_id", op.invoiceId)
+                            val lotKey = lotRes.optString("lot_key", "")
+                            if (invKey.isNotBlank() && lotKey.isNotBlank()) {
+                                lotRes.put("id", "${invKey}_$lotKey".take(120))
+                            }
+                            httpClient.restUpsert(
+                                table = "physical_lot_reservations",
+                                bodyJson = JSONArray().put(lotRes).toString(),
+                                onConflict = "id",
+                            )
+                        }
+                        httpClient.rpc("fn_record_reception_movement", payload)
+                        cache.markPendingSyncSuccess(op.operationId)
+                    }
+                }
+            } catch (e: SupabaseException) {
+                Log.w(TAG, "Deferred op ${op.operationId}: HTTP ${e.httpStatus} - ${e.message}")
+                val backoffMs = computeBackoffMs(op.retryCount)
+                cache.markPendingSyncRetry(op.operationId, e.message, System.currentTimeMillis() + backoffMs)
+                if (e.isServerPaused || e.isRateLimited || e.httpStatus == 0 || e.httpStatus >= 500) {
+                    shouldRetry = true
+                    if (e.isServerPaused) break
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed op ${op.operationId}: ${e.message}")
+                val backoffMs = computeBackoffMs(op.retryCount)
+                cache.markPendingSyncRetry(op.operationId, e.message ?: "Error de red", System.currentTimeMillis() + backoffMs)
+                shouldRetry = true
+            }
+        }
+
+        return if (shouldRetry) Result.retry() else Result.success()
+    }
+
+    companion object {
+        fun computeBackoffMs(retryCount: Int): Long {
+            val exp = 1L shl min(retryCount, 6)
+            return min(15_000L * exp, 15L * 60_000L)
+        }
+
+        fun schedule(context: Context, immediate: Boolean = false) {
+            runCatching {
+                val constraints = Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+                val req = OneTimeWorkRequestBuilder<OfflineSyncWorker>()
+                    .setConstraints(constraints)
+                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
+                    .build()
+                val policy = if (immediate) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+                WorkManager.getInstance(context.applicationContext)
+                    .enqueueUniqueWork(UNIQUE_WORK_NAME, policy, req)
+            }
+        }
+    }
+}

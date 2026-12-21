@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Matherram</string>
+    <string name="brand_wordmark">MATHERRAM</string>
+    <string name="brand_subtitle">Recepción de mercancía</string>
+
+    <!-- Navegación -->
+    <string name="nav_home">Inicio</string>
+    <string name="nav_receptions">Recepciones</string>
+    <string name="nav_scanner">Escanear</string>
+    <string name="nav_history">Historial</string>
+    <string name="nav_account">Cuenta</string>
+
+    <!-- Autenticación (Usuario + Contraseña exclusivo) -->
+    <string name="auth_title">Iniciar sesión</string>
+    <string name="auth_description">Ingresa con tu usuario y contraseña asignados por administración.</string>
+    <string name="auth_username_label">Usuario</string>
+    <string name="auth_password_label">Contraseña</string>
+    <string name="auth_sign_in">Iniciar sesión</string>
+    <string name="auth_signing_in">Verificando acceso…</string>
+    <string name="auth_recovery_link">Recuperar contraseña con administrador</string>
+    <string name="auth_access_denied_title">Acceso restringido</string>
+    <string name="auth_access_denied_body">Tu cuenta está desactivada o no cuenta con autorización vigente en MATHERRAM. Contacta al administrador.</string>
+    <string name="auth_sign_out">Cerrar sesión</string>
+
+    <!-- Conectividad -->
+    <string name="connectivity_offline">Sin conexión al servidor · Solo consulta en caché</string>
+    <string name="connectivity_offline_action_blocked">Se requiere conexión activa con el servidor para ejecutar esta operación.</string>
+
+    <!-- Acciones generales -->
+    <string name="action_retry">Reintentar</string>
+    <string name="action_cancel">Cancelar</string>
+    <string name="action_confirm">Confirmar</string>
+    <string name="action_save">Guardar</string>
+    <string name="action_close">Cerrar</string>
+    <string name="action_back">Regresar</string>
+    <string name="action_search">Buscar</string>
+    <string name="action_import_pdf">Cargar factura PDF</string>
+    <string name="action_open_scanner">Abrir escáner</string>
+    <string name="action_export_pdf">Exportar PDF</string>
+    <string name="action_export_csv">Exportar CSV</string>
+
+    <!-- Estados de factura -->
+    <string name="status_pending_validation">Pendiente de validación</string>
+    <string name="status_pending_reception">Pendiente de recepción</string>
+    <string name="status_in_progress">En proceso</string>
+    <string name="status_pending_closure">Pendiente de cierre</string>
+    <string name="status_closed_clean">Finalizada sin incidencias</string>
+    <string name="status_closed_incidents">Finalizada con incidencias</string>
+    <string name="status_cancelled">Cancelada</string>
+
+    <!-- Estados de partida -->
+    <string name="item_status_pending">Pendiente</string>
+    <string name="item_status_in_review">En revisión</string>
+    <string name="item_status_exact">Correcto</string>
+    <string name="item_status_discrepancy">Con diferencia</string>
+
+    <!-- Roles -->
+    <string name="role_admin">Administrador</string>
+    <string name="role_supervisor">Supervisor</string>
+    <string name="role_employee">Empleado</string>
+
+    <!-- Escáner y conteo -->
+    <string name="scanner_camera_permission_title">Permiso de cámara requerido</string>
+    <string name="scanner_camera_permission_body">Autoriza el acceso a la cámara para leer códigos EAN, UPC, Code 128, Code 39, ITF y QR.</string>
+    <string name="scanner_grant_camera">Permitir cámara</string>
+    <string name="scanner_no_invoice_selected">Selecciona una factura abierta antes de escanear mercancía.</string>
+    <string name="count_label_received">Piezas contadas físicamente</string>
+    <string name="count_label_shelf">Piezas para anaquel / gancho</string>
+    <string name="count_label_warehouse">Piezas a bodega (cálculo automático)</string>
+</resources>

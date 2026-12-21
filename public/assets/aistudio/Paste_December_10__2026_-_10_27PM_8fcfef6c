@@ -1,0 +1,1654 @@
+# MATHERRAM — ACTUALIZACIÓN INTEGRAL DEL SISTEMA DE RECEPCIÓN DE MERCANCÍA
+
+Después de realizar pruebas reales de la aplicación, identifiqué nuevas necesidades operativas y problemas relacionados con la interpretación de facturas, identificación de productos, recepción simultánea, almacenamiento de mercancía y administración de usuarios.
+
+Implementa todas las siguientes modificaciones sobre el proyecto existente.
+
+No crees una aplicación independiente.
+
+Conserva las funcionalidades correctamente implementadas, la arquitectura Android nativa, las integraciones, la seguridad y la identidad visual de MATHERRAM.
+
+Las instrucciones de este documento tienen prioridad sobre cualquier requisito anterior que resulte incompatible.
+
+## 1. IDENTIDAD VISUAL Y CALIDAD DE DISEÑO
+
+Conserva el color institucional oficial de MATHERRAM:
+
+#C90E11
+
+Utiliza el logotipo oficial y los recursos gráficos previamente proporcionados.
+
+Todas las nuevas pantallas deben integrarse perfectamente al Design System existente.
+
+Recuerda que no quiero diseños genéricos generados por inteligencia artificial.
+
+Quiero una aplicación que parezca diseñada, desarrollada, revisada y refinada por un equipo humano profesional de diseño de producto.
+
+No utilices componentes predeterminados de Material Design sin personalización.
+
+No abuses de tarjetas, bordes redondeados, iconos decorativos, sombras, degradados, contenedores innecesarios ni dashboards genéricos.
+
+Cada pantalla deberá tener una composición pensada específicamente para su función.
+
+Mantén una estética comercial contemporánea, profesional, limpia, funcional y reconocible como propia de MATHERRAM.
+
+Cuida especialmente:
+
+- Jerarquía tipográfica.
+- Alineaciones.
+- Proporciones.
+- Densidad de información.
+- Espaciados.
+- Controles numéricos.
+- Formularios.
+- Navegación.
+- Accesibilidad.
+- Microinteracciones.
+- Estados de error.
+- Rendimiento.
+- Facilidad de operación con una sola mano.
+
+No sacrifiques la calidad visual al incorporar las nuevas funciones.
+
+## 2. IMPORTACIÓN DEL INVENTARIO MAESTRO
+
+Desarrolla un módulo administrativo denominado Productos o Inventario maestro.
+
+Permite importar masivamente productos mediante archivos:
+
+- XLSX.
+- XLS.
+- CSV.
+
+El archivo de inventario contendrá tres columnas principales:
+
+- Nombre o descripción del producto.
+- Código 1.
+- Código 2.
+
+Uno de los códigos corresponderá al código del proveedor y el otro corresponderá al código de barras comercial, EAN, UPC o GTIN.
+
+Los códigos pueden aparecer indistintamente en cualquiera de las dos columnas.
+
+No asumas que la columna 1 contiene siempre el código del proveedor.
+
+No asumas que la columna 2 contiene siempre el código de barras.
+
+El orden puede cambiar individualmente en cada fila.
+
+Ejemplo:
+
+Producto A | 1219 | 7501234567893
+
+Producto B | 7501234567800 | MAR16
+
+Producto C | F4400 | 7501234567817
+
+Interpreta correctamente cada fila de manera independiente.
+
+## 3. IDENTIFICACIÓN DE COLUMNAS
+
+Antes de importar el archivo, muestra una vista previa.
+
+Permite identificar o seleccionar:
+
+- Columna de nombre del producto.
+- Primera columna de códigos.
+- Segunda columna de códigos.
+- Hoja del archivo, cuando existan varias.
+
+La asignación de las dos columnas de códigos no deberá obligar al administrador a indicar cuál corresponde al proveedor y cuál al código de barras.
+
+La aplicación deberá interpretar ambos valores individualmente.
+
+Permite importar archivos cuyos encabezados tengan nombres diferentes.
+
+Ignora filas completamente vacías.
+
+Identifica registros incompletos, inválidos o duplicados antes de confirmar la importación.
+
+Presenta un resumen indicando:
+
+- Filas procesadas.
+- Productos válidos.
+- Productos nuevos.
+- Productos existentes.
+- Registros duplicados.
+- Registros con conflictos.
+- Registros incompletos.
+- Registros que requieren revisión.
+
+No importes datos inválidos silenciosamente.
+
+## 4. INTERPRETACIÓN DE LOS CÓDIGOS
+
+Utiliza reglas deterministas para identificar posibles códigos comerciales y códigos de proveedor.
+
+Considera:
+
+- Longitud.
+- Presencia de letras.
+- Caracteres alfanuméricos.
+- Formatos EAN-8, EAN-13, UPC-A, UPC-E, GTIN-14 y otros códigos comerciales.
+- Validación del dígito de control cuando corresponda.
+- Coincidencias con productos existentes.
+- Equivalencias previamente confirmadas.
+
+Normalmente el código del proveedor será más corto que el código de barras, pero esto no constituye una regla absoluta.
+
+No determines la identidad de un código exclusivamente mediante su longitud.
+
+Cuando ambos códigos sean ambiguos, conserva ambos como identificadores asociados al producto.
+
+La búsqueda deberá funcionar utilizando cualquiera de los dos códigos.
+
+No obligues al usuario a clasificar manualmente miles de registros ambiguos cuando sea posible mantener ambos identificadores sin afectar el funcionamiento.
+
+Conserva todos los códigos como cadenas de texto.
+
+No elimines ceros iniciales.
+
+No conviertas códigos a valores numéricos.
+
+No permitas que la notación científica de Excel produzca códigos incorrectos.
+
+Cuando el archivo original haya perdido información de un código, señala la incidencia en lugar de inventar los caracteres faltantes.
+
+Conserva el valor original y una versión normalizada para las búsquedas.
+
+No elimines indiscriminadamente guiones, espacios internos u otros caracteres que puedan distinguir productos diferentes.
+
+## 5. ADMINISTRACIÓN DEL CATÁLOGO
+
+Cada producto deberá contar con un identificador interno permanente generado por el sistema.
+
+Almacena:
+
+- Identificador interno.
+- Nombre del producto.
+- Código original 1.
+- Código original 2.
+- Códigos normalizados.
+- Código de proveedor identificado, cuando sea posible.
+- Código de barras identificado, cuando sea posible.
+- Equivalencias adicionales autorizadas.
+- Fecha de creación.
+- Fecha de actualización.
+- Estado activo o inactivo.
+- Historial de modificaciones.
+
+Permite:
+
+- Buscar productos.
+- Consultar productos.
+- Crear productos manualmente.
+- Editar descripciones.
+- Corregir códigos.
+- Agregar equivalencias.
+- Desactivar productos.
+- Importar actualizaciones masivas.
+
+No dupliques productos cuando se importe una versión actualizada del inventario.
+
+No sobrescribas registros cuando existan conflictos entre códigos pertenecientes a productos diferentes.
+
+Presenta los conflictos para resolución administrativa.
+
+No elimines productos que formen parte del historial de recepciones.
+
+Las actualizaciones del catálogo no deberán alterar retroactivamente la información original de recepciones finalizadas.
+
+Optimiza la importación para catálogos de miles o decenas de miles de productos.
+
+Procesa archivos grandes mediante lotes y muestra el progreso real.
+
+No descargues todo el catálogo en cada consulta.
+
+## 6. NUEVOS MÉTODOS DE IMPORTACIÓN DE FACTURAS
+
+Modifica la pantalla Nueva recepción para ofrecer:
+
+1. Importar factura PDF.
+2. Importar factura XML.
+3. Escanear factura mediante la cámara.
+
+Los tres métodos deberán conducir al mismo flujo de extracción, revisión, relación de productos y recepción.
+
+Permite adjuntar tanto el PDF como el XML de una misma factura, sin generar recepciones duplicadas.
+
+Cuando estén disponibles ambos formatos, prioriza el XML para obtener los datos estructurados y conserva el PDF como referencia visual.
+
+## 7. IMPORTACIÓN DE FACTURAS XML
+
+Implementa un lector real de CFDI XML.
+
+Extrae, cuando estén disponibles:
+
+- UUID fiscal.
+- Folio.
+- Serie.
+- Fecha.
+- RFC del emisor.
+- Nombre del proveedor.
+- Conceptos.
+- Cantidad.
+- Descripción.
+- NoIdentificacion.
+- ClaveProdServ.
+- Unidad.
+- ClaveUnidad.
+
+Diferencia correctamente los campos fiscales de los identificadores comerciales.
+
+No utilices ClaveProdServ como SKU.
+
+No utilices automáticamente la clave de producto o servicio del SAT como código del proveedor.
+
+El campo NoIdentificacion puede contener el código de proveedor, pero puede estar ausente.
+
+Cuando NoIdentificacion no exista, intenta encontrar un código de producto dentro de la descripción utilizando el catálogo maestro.
+
+No inventes códigos.
+
+Procesa los XML mediante programación convencional.
+
+No utilices Gemini para interpretar un XML cuando sus datos puedan obtenerse directamente.
+
+Utiliza un analizador XML seguro que no permita entidades externas ni accesos no autorizados.
+
+## 8. IMPORTACIÓN DE FACTURAS PDF
+
+Las facturas de diferentes proveedores pueden presentar estructuras completamente distintas.
+
+Algunas tendrán el código de proveedor en una columna independiente.
+
+Otras lo tendrán al inicio de la descripción del producto.
+
+Otras podrán incluirlo dentro de la misma fila junto con información fiscal.
+
+No asumas que todas las facturas presentan las columnas en el mismo orden.
+
+No confundas:
+
+- Código de proveedor.
+- Código de barras.
+- Clave de producto o servicio del SAT.
+- Clave de unidad.
+- Cantidad.
+- Precio unitario.
+- Importe.
+- Descuento.
+- Impuesto.
+
+Analiza cada partida utilizando su contexto y estructura.
+
+Extrae todos los posibles códigos comerciales relevantes y consérvalos como candidatos para la búsqueda en el inventario.
+
+Prioriza:
+
+1. Extracción convencional del texto del PDF.
+2. Reconocimiento OCR local cuando sea necesario.
+3. Interpretación mediante Gemini cuando los métodos anteriores no sean suficientes.
+
+No utilices inteligencia artificial innecesariamente.
+
+Cuando Gemini procese una factura, exige una respuesta estructurada que diferencie expresamente:
+
+- Código de proveedor.
+- Posibles códigos alternativos.
+- Código de barras, si aparece.
+- Clave fiscal SAT.
+- Descripción original.
+- Cantidad.
+- Unidad.
+- Página de origen.
+- Datos dudosos.
+
+No permitas que Gemini confunda automáticamente una clave fiscal con un SKU.
+
+Conserva la descripción original de cada partida.
+
+No sustituyas los datos originales de la factura por interpretaciones inventadas.
+
+## 9. ESCÁNER DOCUMENTAL
+
+Incorpora la posibilidad de escanear facturas físicas directamente desde MATHERRAM.
+
+Utiliza Google ML Kit Document Scanner o una alternativa nativa compatible cuando sea necesario.
+
+Implementa:
+
+- Captura mediante cámara.
+- Detección de bordes.
+- Recorte.
+- Corrección de perspectiva.
+- Ajuste de orientación.
+- Captura de múltiples páginas.
+- Reordenamiento de páginas.
+- Eliminación de páginas incorrectas.
+- Revisión antes de confirmar.
+- Generación de un documento PDF.
+
+Una vez confirmado, procesa el documento mediante el mismo flujo utilizado para archivos PDF.
+
+Evita obligar al usuario a utilizar una aplicación externa para escanear facturas.
+
+## 10. RECONOCIMIENTO DE FORMATO POR PROVEEDOR
+
+Desarrolla un mecanismo de aprendizaje basado en configuraciones y relaciones confirmadas.
+
+Permite conservar reglas de interpretación por proveedor.
+
+Utiliza preferentemente el RFC del proveedor como identificador.
+
+Por ejemplo:
+
+- Código localizado en una columna específica.
+- Código localizado al inicio de la descripción.
+- Código localizado después de determinado separador.
+- Código identificado mediante un patrón alfanumérico.
+- Código obtenido desde NoIdentificacion del XML.
+
+Las configuraciones deberán facilitar futuras importaciones.
+
+No asumas que un proveedor mantendrá siempre el mismo formato de factura.
+
+Valida las reglas contra el contenido de cada documento.
+
+Si el formato cambia, utiliza nuevamente el proceso de interpretación y revisión.
+
+No entrenes modelos de inteligencia artificial innecesariamente. Utiliza configuraciones y equivalencias persistentes.
+
+## 11. RELACIÓN AUTOMÁTICA DE PRODUCTOS
+
+Después de extraer las partidas de una factura, busca cada código de proveedor dentro del inventario maestro.
+
+La búsqueda debe realizarse en:
+
+- Código 1.
+- Código 2.
+- Códigos normalizados.
+- Equivalencias confirmadas.
+- Códigos adicionales autorizados.
+
+La posición original del código dentro del archivo de inventario no debe afectar el resultado.
+
+No utilices la clave fiscal SAT como candidato automático de asociación.
+
+Prioriza coincidencias exactas de identificadores comerciales.
+
+Cuando exista una única coincidencia compatible con la descripción de la factura, permite relacionar automáticamente el producto.
+
+Cuando existan varias coincidencias, no elijas arbitrariamente.
+
+Clasifica cada partida como:
+
+- Relacionada automáticamente.
+- Relacionada manualmente.
+- Pendiente de relacionar.
+- Coincidencia dudosa.
+- Producto incompatible.
+- Concepto no inventariable.
+
+Presenta claramente los resultados al usuario.
+
+## 12. RELACIÓN MANUAL DE PRODUCTOS
+
+Cuando una partida no pueda relacionarse automáticamente, permite que el usuario seleccione el producto correcto desde el inventario maestro.
+
+Incluye un buscador eficiente que permita encontrar productos mediante:
+
+- Código de proveedor.
+- Código de barras.
+- Cualquiera de los códigos importados.
+- Nombre.
+- Descripción.
+- Palabras parciales.
+- Marca, cuando aparezca en el nombre.
+- Modelo.
+- Medidas.
+- Características comerciales.
+
+No obligues al usuario a escribir exactamente la descripción completa.
+
+Permite buscar sin distinguir mayúsculas y minúsculas.
+
+Admite búsquedas con abreviaturas y variaciones ortográficas razonables.
+
+Ordena los resultados por relevancia.
+
+Muestra siempre el nombre del producto y sus códigos para evitar confusiones.
+
+Permite escanear un código de barras como método adicional de búsqueda.
+
+No permitas seleccionar un producto incompatible sin pasar por un procedimiento excepcional de revisión.
+
+## 13. VALIDACIÓN INTELIGENTE DE PRODUCTOS
+
+Esta función es obligatoria.
+
+No basta con encontrar palabras parecidas.
+
+La aplicación deberá verificar que el producto seleccionado en el inventario corresponda realmente al producto descrito en la factura.
+
+Compara las características relevantes:
+
+- Tipo de producto.
+- Marca.
+- Modelo.
+- Medida.
+- Diámetro.
+- Longitud.
+- Ancho.
+- Altura.
+- Capacidad.
+- Voltaje.
+- Potencia.
+- Material.
+- Tipo de conexión.
+- Número de piezas por empaque.
+- Presentación.
+- Unidades métricas e imperiales.
+
+Ejemplo:
+
+Descripción de factura:
+LLAVE COMB MIXTA 19MM
+
+Producto del inventario:
+Llave combinada de 19 mm.
+
+Resultado:
+Compatible.
+
+Producto del inventario:
+Llave combinada de 18 mm.
+
+Resultado:
+Incompatible por diferencia de medida.
+
+Producto del inventario:
+Llave ajustable de 19 mm.
+
+Resultado:
+Incompatible por diferencia de tipo de herramienta.
+
+No exijas coincidencia literal entre todas las palabras.
+
+Acepta:
+
+- Abreviaturas.
+- Sinónimos.
+- Diferencias de redacción.
+- Diferencias de acentuación.
+- Variaciones de mayúsculas.
+- Orden diferente de palabras.
+- Errores ortográficos menores.
+
+Normaliza medidas y unidades.
+
+No consideres automáticamente equivalentes medidas cercanas si corresponden a estándares o presentaciones comerciales diferentes.
+
+Una diferencia crítica en modelo, medida, voltaje, capacidad, cantidad por empaque u otra característica esencial deberá impedir la asociación automática.
+
+Si la información disponible no permite determinar compatibilidad, clasifica el producto como pendiente de verificación.
+
+No interpretes información ausente como confirmación de coincidencia.
+
+Utiliza programación convencional para las comparaciones claras.
+
+Utiliza Gemini únicamente para analizar coincidencias ambiguas que no puedan resolverse mediante reglas deterministas.
+
+La inteligencia artificial deberá devolver:
+
+- Resultado de compatibilidad.
+- Características coincidentes.
+- Características diferentes.
+- Información insuficiente.
+- Justificación breve.
+- Recomendación de revisión.
+
+No permitas que Gemini modifique directamente las asociaciones definitivas.
+
+## 14. PROTECCIÓN CONTRA ASOCIACIONES INCORRECTAS
+
+Cuando el usuario seleccione un producto, presenta una comparación entre:
+
+- Descripción original de la factura.
+- Código de la factura.
+- Nombre del producto del inventario.
+- Códigos del inventario.
+- Características coincidentes.
+- Posibles diferencias.
+
+Si existe una incompatibilidad clara, bloquea la selección.
+
+Si existe incertidumbre, solicita verificación adicional.
+
+Cuando una excepción sea legítima, únicamente un supervisor o administrador podrá autorizarla.
+
+Registra el motivo y la identidad del responsable.
+
+No permitas que una asociación incorrecta quede guardada únicamente porque el empleado presionó un botón de confirmación.
+
+## 15. APRENDIZAJE DE EQUIVALENCIAS
+
+Después de confirmar correctamente una asociación, guarda la equivalencia para futuras facturas.
+
+Relaciona:
+
+- Proveedor.
+- RFC del proveedor, cuando esté disponible.
+- Código utilizado por el proveedor.
+- Identificador interno del producto.
+- Usuario que confirmó.
+- Fecha y hora.
+- Estado de la equivalencia.
+
+Un mismo producto puede tener diferentes códigos dependiendo del proveedor.
+
+Un mismo código podría identificar productos diferentes cuando pertenece a proveedores distintos.
+
+Evita asociaciones globales ambiguas.
+
+Las equivalencias deben poder corregirse mediante autorización y auditoría.
+
+No modifiques retroactivamente recepciones finalizadas.
+
+## 16. REVISIÓN PREVIA A LA RECEPCIÓN
+
+Después de importar la factura, muestra una pantalla de validación.
+
+Incluye:
+
+- Folio.
+- Proveedor.
+- Fecha.
+- Total de partidas.
+- Productos relacionados.
+- Productos pendientes.
+- Productos incompatibles.
+- Cantidades.
+- Unidades.
+- Conceptos no inventariables.
+
+Permite comparar la información con el documento original.
+
+Permite corregir errores de interpretación.
+
+Permite excluir conceptos como fletes y servicios que no correspondan a mercancía física, dejando registro de la exclusión.
+
+No habilites la recepción mientras existan partidas de mercancía sin identificar o conflictos sin resolver.
+
+Permite guardar la factura como borrador y continuar posteriormente.
+
+## 17. UNIDADES DE MEDIDA Y PRESENTACIONES
+
+Considera que una factura puede indicar:
+
+- Piezas.
+- Cajas.
+- Paquetes.
+- Juegos.
+- Rollos.
+- Metros.
+- Otras unidades.
+
+Cuando exista una diferencia entre la unidad facturada y la unidad utilizada en MATHERRAM, permite registrar una conversión autorizada.
+
+Ejemplo:
+
+2 cajas de 12 piezas = 24 piezas esperadas.
+
+No inventes factores de conversión.
+
+No asumas que todas las cajas contienen la misma cantidad.
+
+Conserva:
+
+- Cantidad original.
+- Unidad original.
+- Factor de conversión.
+- Cantidad esperada para recepción.
+- Responsable de la validación.
+
+## 18. DETECCIÓN DE FACTURAS DUPLICADAS
+
+Evita registrar dos veces una factura, incluso cuando se importe mediante formatos diferentes.
+
+Utiliza:
+
+- UUID fiscal.
+- RFC del proveedor.
+- Folio.
+- Serie.
+- Fecha.
+- Huella digital del documento.
+- Información adicional disponible.
+
+Si se carga un PDF correspondiente a una factura XML existente, permite adjuntarlo a la recepción original.
+
+No crees otra recepción independiente automáticamente.
+
+Solicita revisión cuando existan coincidencias dudosas.
+
+## 19. ESCANEO DE CÓDIGOS DE BARRAS OPCIONAL
+
+El escáner de códigos de barras existe únicamente para facilitar el trabajo del empleado.
+
+No debe convertirse en un requisito obligatorio para recibir mercancía.
+
+Permite identificar productos mediante:
+
+- Escáner de códigos de barras.
+- Captura manual de código.
+- Búsqueda por nombre.
+- Búsqueda por descripción.
+- Selección directa desde las partidas de la factura.
+
+Todos estos métodos deben conducir al mismo formulario de recepción.
+
+Conserva CameraX y Google ML Kit Barcode Scanning cuando estén correctamente implementados.
+
+El escaneo deberá identificar el producto y comprobar que pertenece a la factura seleccionada.
+
+No incrementes automáticamente el conteo con cada lectura del código de barras.
+
+El usuario registrará expresamente la cantidad física recibida.
+
+## 20. RECEPCIÓN SIMULTÁNEA POR VARIOS EMPLEADOS
+
+Modifica la arquitectura anterior que impedía que varios empleados contaran el mismo producto.
+
+Ahora varios empleados podrán recibir simultáneamente:
+
+- Diferentes productos de una factura.
+- Diferentes cantidades parciales del mismo producto.
+
+Ejemplo:
+
+Cantidad facturada: 100 piezas.
+
+Carlos recibe 40 piezas.
+
+Miguel recibe 30 piezas.
+
+Luis recibe 30 piezas.
+
+Total recibido: 100 piezas.
+
+Cada registro deberá conservarse individualmente.
+
+No sobrescribas los movimientos de otros empleados.
+
+No utilices un único campo editable de cantidad recibida como fuente exclusiva de información.
+
+Implementa un registro independiente de movimientos de recepción.
+
+El total recibido deberá obtenerse de los movimientos confirmados.
+
+Utiliza transacciones atómicas y operaciones idempotentes para garantizar consistencia.
+
+Actualiza la información de la factura en tiempo real en todos los dispositivos.
+
+## 21. PREVENCIÓN DE CONTEOS DUPLICADOS
+
+Permitir conteos parciales simultáneos no significa permitir contar dos veces la misma mercancía física.
+
+Implementa identificadores internos para cajas, paquetes o lotes de recepción cuando sea necesario.
+
+Permite identificar qué mercancía física está siendo procesada por cada empleado.
+
+Un mismo lote físico no podrá ser confirmado dos veces.
+
+El sistema deberá impedir duplicados provocados por:
+
+- Doble pulsación.
+- Reintentos.
+- Fallos de conexión.
+- Solicitudes repetidas.
+- Procesamiento simultáneo del mismo lote.
+- Recuperación de operaciones pendientes.
+
+No bloquees completamente un SKU cuando existan varios empleados trabajando con diferentes cantidades físicas del mismo producto.
+
+Utiliza reservas sobre los lotes u operaciones individuales en lugar de bloquear globalmente el producto.
+
+No afirmes que un código de barras identifica una unidad física única cuando todas las piezas comparten el mismo código comercial.
+
+## 22. FORMULARIO DE RECEPCIÓN POR EMPLEADO
+
+Cada vez que un empleado registre mercancía, solicita:
+
+- Producto.
+- Cantidad física recibida por ese empleado.
+- Cantidad exhibida en anaquel o gancho.
+- Cantidad almacenada en bodega.
+- Ubicación o ubicaciones de bodega.
+- Fotografías de evidencia correspondientes.
+- Observaciones, cuando sean necesarias.
+
+Muestra como referencia:
+
+- Cantidad total facturada.
+- Cantidad acumulada recibida.
+- Cantidad pendiente o excedente.
+- Movimientos confirmados previamente.
+
+El empleado deberá registrar únicamente la mercancía que personalmente recibió y acomodó.
+
+No deberá capturar nuevamente las cantidades de otros empleados.
+
+Registra cada operación de manera independiente.
+
+## 23. UBICACIONES DE BODEGA
+
+Crea un catálogo inicial de exactamente 1,000 ubicaciones:
+
+Bodega M1
+Bodega M2
+Bodega M3
+
+Continúa secuencialmente hasta:
+
+Bodega M1000
+
+Genera estas ubicaciones programáticamente.
+
+No es necesario escribir manualmente las mil opciones.
+
+Implementa un selector desplegable con búsqueda integrada.
+
+El usuario podrá escribir, por ejemplo:
+
+M125
+
+Y seleccionar inmediatamente:
+
+Bodega M125.
+
+No obligues al empleado a desplazarse por una lista de mil ubicaciones.
+
+Ordena las bodegas numéricamente.
+
+No utilices orden alfabético que coloque M100 antes de M2.
+
+Permite consultar las ubicaciones utilizadas recientemente.
+
+No permitas confirmar una ubicación que no exista.
+
+## 24. DISTRIBUCIÓN EN MÚLTIPLES BODEGAS
+
+Permite que un empleado distribuya un mismo producto entre diferentes ubicaciones.
+
+Ejemplo:
+
+Piezas recibidas: 100.
+
+Piezas exhibidas: 20.
+
+Bodega M125: 50 piezas.
+
+Bodega M340: 30 piezas.
+
+Total distribuido: 100 piezas.
+
+Incluye una acción denominada Agregar otra bodega.
+
+Cada ubicación deberá contar con:
+
+- Bodega seleccionada.
+- Cantidad almacenada.
+- Evidencia fotográfica.
+- Identificador de caja o lote, cuando corresponda.
+
+Permite agregar, modificar o eliminar distribuciones antes de confirmar.
+
+Una vez confirmado el movimiento, cualquier modificación deberá quedar auditada.
+
+## 25. VALIDACIÓN DE DISTRIBUCIÓN
+
+Aplica obligatoriamente la siguiente regla:
+
+Piezas recibidas = piezas exhibidas + suma de piezas almacenadas en todas las bodegas.
+
+No permitas:
+
+- Cantidades negativas.
+- Cantidades decimales cuando la unidad sea pieza.
+- Cantidades exhibidas superiores a las recibidas.
+- Cantidades almacenadas superiores a las recibidas.
+- Distribuciones incompletas.
+- Distribuciones excedentes.
+- Bodegas sin seleccionar cuando existan piezas almacenadas.
+- Movimientos con fotografías obligatorias pendientes.
+
+Actualiza los cálculos instantáneamente.
+
+Muestra cuántas piezas faltan por distribuir.
+
+No obligues al usuario a realizar cálculos manuales.
+
+Si toda la mercancía se exhibió y no se almacenaron piezas en bodega, no solicites fotografías de cajas de bodega.
+
+## 26. EVIDENCIA FOTOGRÁFICA OBLIGATORIA
+
+Cuando un empleado almacene mercancía en una bodega, deberá adjuntar una fotografía de la caja donde guardó las piezas.
+
+La fotografía tiene como finalidad documentar la operación.
+
+Permite tomarla directamente desde la aplicación.
+
+Muestra una vista previa para verificar que la caja sea identificable.
+
+Permite repetir la fotografía si está desenfocada o resulta insuficiente.
+
+Asocia la evidencia con:
+
+- Factura.
+- Producto.
+- Identificador del movimiento.
+- Empleado.
+- Bodega.
+- Caja o lote.
+- Cantidad almacenada.
+- Fecha.
+- Hora.
+
+Si una misma caja contiene varios productos, permite reutilizar la misma evidencia para los movimientos correspondientes a esa caja.
+
+No dupliques físicamente el archivo en Firebase Storage.
+
+Utiliza referencias independientes al mismo archivo de evidencia.
+
+No permitas reutilizar fotografías de cajas diferentes como si correspondieran a la misma operación.
+
+## 27. COMPRESIÓN Y OPTIMIZACIÓN DE FOTOGRAFÍAS
+
+Las fotografías son únicamente evidencias documentales.
+
+No necesito fotografías en calidad profesional ni archivos de varios megabytes.
+
+Comprime las imágenes directamente en el dispositivo antes de subirlas.
+
+Configuración inicial:
+
+- Formato JPEG.
+- Lado más largo de aproximadamente 1024 píxeles.
+- Calidad inicial del 70%.
+- Peso objetivo entre 100 y 200 KB.
+- Peso máximo ordinario de 300 KB.
+
+Utiliza compresión adaptativa.
+
+Si una imagen supera el peso objetivo, reduce progresivamente la calidad o resolución.
+
+No reduzcas la imagen hasta el punto de hacer irreconocible la caja.
+
+Si resulta indispensable superar el peso máximo ordinario para conservar una evidencia útil, permite una excepción controlada.
+
+Corrige la orientación antes de guardar.
+
+Elimina metadatos EXIF innecesarios, incluyendo coordenadas GPS.
+
+No agregues marcas de agua innecesarias.
+
+No almacenes la fotografía original de alta resolución en la nube.
+
+Conserva únicamente la versión optimizada.
+
+Elimina archivos temporales cuando la operación haya sido confirmada correctamente.
+
+Genera miniaturas eficientes para las consultas históricas.
+
+Carga las imágenes completas únicamente cuando el usuario las solicite.
+
+No descargues automáticamente todas las evidencias de una factura.
+
+## 28. ALMACENAMIENTO SEGURO DE EVIDENCIAS
+
+Utiliza Firebase Storage con reglas de seguridad reales.
+
+Organiza los archivos mediante identificadores únicos.
+
+No almacenes imágenes codificadas en Base64 dentro de Firestore.
+
+No utilices enlaces públicos permanentes para consultar fotografías.
+
+Valida permisos, formatos y tamaños de archivos.
+
+No permitas que un empleado elimine evidencias pertenecientes a movimientos confirmados.
+
+Gestiona cargas incompletas y archivos huérfanos.
+
+Si una fotografía no ha terminado de subirse, conserva la operación como pendiente.
+
+No marques la recepción como completamente registrada mientras falten evidencias obligatorias.
+
+## 29. TRAZABILIDAD INDIVIDUAL
+
+Cada movimiento deberá conservar:
+
+- Identificador único de movimiento.
+- Identificador de factura.
+- Identificador de partida.
+- Identificador interno del producto.
+- Código original del proveedor.
+- Códigos del inventario.
+- Descripción original de factura.
+- Nombre del producto del inventario.
+- Cantidad recibida.
+- Cantidad exhibida.
+- Cantidad almacenada.
+- Distribución individual por bodega.
+- Fotografías de evidencia.
+- Identificador de caja o lote.
+- Identificador del empleado.
+- Nombre del empleado al momento de la operación.
+- Fecha y hora de recepción.
+- Fecha y hora de registro del acomodo.
+- Fecha y hora de confirmación en el servidor.
+- Observaciones.
+- Estado de la operación.
+
+Utiliza marcas de tiempo del servidor para los registros definitivos.
+
+Cuando recepción y acomodo se registren en momentos distintos, conserva ambos momentos de manera independiente.
+
+No confíes exclusivamente en la hora configurada en el teléfono.
+
+Los movimientos no deberán modificarse o eliminarse libremente.
+
+## 30. HISTORIAL POR PRODUCTO
+
+Desde cualquier factura, permite seleccionar un producto y consultar su historial detallado.
+
+Ejemplo:
+
+Producto: Llave combinada de 19 mm.
+
+Cantidad facturada: 100 piezas.
+
+Carlos:
+
+Recibió 40 piezas.
+
+Exhibió 10 piezas.
+
+Guardó 30 piezas en Bodega M15.
+
+Fecha y hora: 10/12/2026, 09:15:32.
+
+Fotografía de evidencia disponible.
+
+Miguel:
+
+Recibió 30 piezas.
+
+Exhibió 5 piezas.
+
+Guardó 25 piezas en Bodega M28.
+
+Fecha y hora: 10/12/2026, 09:18:46.
+
+Fotografía de evidencia disponible.
+
+Luis:
+
+Recibió 30 piezas.
+
+Exhibió 5 piezas.
+
+Guardó 25 piezas en Bodega M42.
+
+Fecha y hora: 10/12/2026, 09:42:15.
+
+Fotografía de evidencia disponible.
+
+Totales:
+
+Recibidas: 100.
+
+Exhibidas: 20.
+
+Almacenadas: 80.
+
+Presenta el historial cronológicamente mediante una interfaz profesional, legible y compacta.
+
+## 31. HISTORIAL POR EMPLEADO
+
+Permite que administradores y supervisores consulten:
+
+- Facturas en las que participó el empleado.
+- Productos recibidos.
+- Cantidades recibidas.
+- Cantidades exhibidas.
+- Cantidades almacenadas.
+- Bodegas utilizadas.
+- Evidencias fotográficas.
+- Fechas y horas.
+- Inicio y finalización de participación.
+- Correcciones e incidencias.
+
+No atribuyas automáticamente al empleado los faltantes de un proveedor.
+
+Diferencia claramente las incidencias de mercancía de los errores de captura u operación.
+
+## 32. LOCALIZACIÓN DE MERCANCÍA
+
+Desarrolla un módulo denominado Localizar mercancía.
+
+Permite buscar mediante:
+
+- Código de proveedor.
+- Código de barras.
+- Nombre.
+- Descripción.
+- Escaneo.
+
+Muestra las ubicaciones registradas durante las recepciones.
+
+Incluye:
+
+- Bodega.
+- Cantidad originalmente almacenada.
+- Factura de origen.
+- Fecha.
+- Empleado responsable.
+- Fotografía de evidencia.
+
+Permite abrir el detalle del movimiento correspondiente.
+
+Aclara que las cantidades representan mercancía almacenada según los registros de recepción.
+
+No las presentes como existencias actuales disponibles, porque todavía no se controlan todas las ventas, salidas, consumos y traslados de mercancía.
+
+Prepara la arquitectura para futuras ampliaciones de gestión de inventario.
+
+## 33. FINALIZACIÓN INDIVIDUAL DE PARTICIPACIÓN
+
+Cada empleado que comience a trabajar en una factura deberá quedar registrado como participante activo.
+
+Incluye una acción denominada:
+
+Finalizar mi participación.
+
+Antes de permitir finalizar, verifica que el empleado no tenga:
+
+- Movimientos pendientes.
+- Distribuciones incompletas.
+- Fotografías pendientes.
+- Operaciones sin confirmar.
+- Lotes activos sin resolver.
+
+Registra:
+
+- Inicio de participación.
+- Finalización de participación.
+- Total de movimientos.
+- Total de productos distintos.
+- Total de piezas recibidas.
+- Total de piezas exhibidas.
+- Total de piezas almacenadas.
+
+Permite al supervisor consultar quién está trabajando y quién terminó.
+
+Si un empleado necesita reincorporarse antes del cierre, permite reactivar su participación dejando registro.
+
+Si abandona la aplicación sin finalizar, un supervisor podrá resolver su participación mediante un procedimiento excepcional auditado.
+
+No elimines automáticamente registros por inactividad.
+
+## 34. CIERRE GENERAL DE RECEPCIÓN
+
+El administrador o supervisor podrá cerrar una recepción cuando todos los empleados participantes hayan terminado.
+
+Antes del cierre, verifica:
+
+- Todos los participantes finalizaron.
+- No existen movimientos pendientes.
+- No existen cargas fotográficas pendientes.
+- No existen lotes activos sin resolver.
+- Todas las distribuciones son consistentes.
+- Todos los productos han sido revisados.
+- Los faltantes y sobrantes han sido revisados.
+- Las incidencias han sido documentadas.
+- Los totales coinciden con los movimientos individuales.
+
+No confundas una cantidad parcialmente recibida con un faltante definitivo mientras la recepción siga abierta.
+
+Permite registrar expresamente productos que no llegaron.
+
+Permite cerrar una recepción con faltantes o sobrantes cuando el responsable haya validado y aceptado las diferencias.
+
+No exijas que las cantidades recibidas sean exactamente iguales a las facturadas para permitir el cierre.
+
+Impide nuevas operaciones durante el procedimiento de cierre mediante una transición de estado segura.
+
+Una vez finalizada, la recepción quedará protegida contra modificaciones no autorizadas.
+
+## 35. INDICADORES DE RECEPCIÓN
+
+Distingue claramente:
+
+- Productos facturados.
+- Productos revisados.
+- Productos pendientes de revisión.
+- Productos con recepción parcial.
+- Productos completos.
+- Productos con faltantes definitivos.
+- Productos con sobrantes.
+- Piezas facturadas.
+- Piezas recibidas.
+- Piezas exhibidas.
+- Piezas almacenadas.
+- Participantes activos.
+- Participantes que finalizaron.
+
+No confundas avance de revisión con exactitud de recepción.
+
+No confundas mercancía pendiente de recibir con mercancía confirmada como faltante.
+
+No permitas que un sobrante de un producto compense el faltante de otro en los indicadores de exactitud.
+
+Calcula todos los valores mediante programación convencional.
+
+## 36. REPORTE FINAL
+
+Actualiza los reportes de recepción para incluir todas las nuevas funcionalidades.
+
+El reporte deberá presentar:
+
+- Identidad MATHERRAM.
+- Proveedor.
+- Folio.
+- UUID, cuando exista.
+- Fecha de factura.
+- Fecha y hora de inicio.
+- Fecha y hora de cierre.
+- Duración.
+- Responsable del cierre.
+- Empleados participantes.
+- Productos facturados.
+- Productos recibidos.
+- Diferencias.
+- Cantidades exhibidas.
+- Cantidades almacenadas.
+- Distribución por bodegas.
+- Movimientos individuales.
+- Empleados responsables de cada movimiento.
+- Fechas y horas.
+- Evidencias fotográficas disponibles.
+- Incidencias.
+- Correcciones.
+
+Permite exportar en PDF y CSV.
+
+No incrustes indiscriminadamente todas las fotografías dentro del reporte PDF, ya que podría generar archivos excesivamente pesados.
+
+Permite elegir un reporte resumido o un reporte con evidencias fotográficas optimizadas.
+
+Mantén la identidad visual profesional de MATHERRAM.
+
+## 37. REGISTRO DE NUEVOS USUARIOS
+
+Modifica la pantalla de inicio de sesión.
+
+Conserva:
+
+- Usuario.
+- Contraseña.
+- Iniciar sesión.
+
+Agrega una opción visible denominada:
+
+Crear usuario.
+
+El formulario de registro deberá solicitar:
+
+- Nombre completo.
+- Nombre de usuario.
+- Contraseña.
+- Confirmación de contraseña.
+
+No exijas una cuenta corporativa.
+
+No exijas una cuenta de Google.
+
+No utilices Google Sign-In como método obligatorio.
+
+El nombre de usuario deberá ser único.
+
+Utiliza autenticación segura mediante Firebase Authentication y la arquitectura de nombres de usuario establecida.
+
+No almacenes contraseñas en Firestore.
+
+## 38. AUTORIZACIÓN OBLIGATORIA DE NUEVOS USUARIOS
+
+Esta función es crítica.
+
+La creación de una cuenta no deberá otorgar acceso automático a la aplicación.
+
+Todos los usuarios nuevos deberán crearse inicialmente con estado:
+
+PENDIENTE DE AUTORIZACIÓN.
+
+Una cuenta pendiente no podrá:
+
+- Consultar facturas.
+- Consultar productos.
+- Consultar inventario.
+- Registrar mercancía.
+- Consultar evidencias.
+- Consultar usuarios.
+- Consultar información comercial.
+- Acceder a reportes.
+- Ejecutar operaciones protegidas.
+
+Después del registro, muestra:
+
+“Tu cuenta fue creada correctamente. Un administrador de MATHERRAM deberá autorizar tu acceso antes de que puedas utilizar la aplicación”.
+
+Permite consultar únicamente el estado de la propia solicitud y cerrar sesión.
+
+Aplica las restricciones en el backend y en las reglas de seguridad.
+
+No confíes exclusivamente en ocultar las pantallas.
+
+Protege el registro contra solicitudes automatizadas y abuso.
+
+## 39. ADMINISTRACIÓN DE USUARIOS
+
+Agrega o actualiza un módulo administrativo denominado Usuarios.
+
+Permite consultar:
+
+- Solicitudes pendientes.
+- Usuarios activos.
+- Usuarios rechazados.
+- Usuarios suspendidos.
+
+El administrador podrá:
+
+- Autorizar solicitudes.
+- Rechazar solicitudes.
+- Asignar roles.
+- Cambiar roles.
+- Suspender usuarios.
+- Retirar accesos.
+- Reactivar usuarios.
+- Consultar el historial de actividad.
+- Restablecer contraseñas mediante mecanismos seguros.
+
+Los roles disponibles serán:
+
+- Administrador.
+- Supervisor.
+- Empleado.
+
+Los usuarios nuevos no podrán seleccionar su propio rol.
+
+Asigna por defecto el menor nivel de privilegios una vez autorizados.
+
+No permitas que un empleado modifique su propio estado de autorización.
+
+No permitas que un empleado se otorgue permisos administrativos.
+
+Registra quién autorizó, rechazó, suspendió o reactivó cada cuenta y cuándo lo hizo.
+
+## 40. REVOCACIÓN DE ACCESO
+
+Cuando el administrador retire el acceso a un usuario, el cambio deberá aplicarse a las operaciones protegidas aunque el empleado conserve una sesión iniciada.
+
+Implementa comprobaciones de autorización en cada operación crítica.
+
+Utiliza mecanismos de revocación de sesiones y desactivación de cuentas cuando corresponda.
+
+No dependas exclusivamente de información de permisos almacenada en caché.
+
+Si un usuario pierde autorización mientras trabaja, bloquea nuevas operaciones y presenta un mensaje claro.
+
+Protege sus movimientos previamente confirmados.
+
+No elimines su historial.
+
+No permitas eliminar permanentemente empleados que tengan registros históricos.
+
+Protege también contra la desactivación accidental del último administrador autorizado.
+
+## 41. NOTIFICACIONES ADMINISTRATIVAS
+
+Implementa notificaciones internas para:
+
+- Nuevas solicitudes de usuario.
+- Autorización de cuenta.
+- Recepciones listas para cierre.
+- Incidencias pendientes.
+- Conflictos de productos.
+- Movimientos pendientes de revisión.
+
+Cuando sea apropiado y esté disponible, utiliza Firebase Cloud Messaging para notificaciones push.
+
+No generes notificaciones innecesarias por cada movimiento de mercancía.
+
+Prioriza eventos que requieran una acción.
+
+No expongas información comercial sensible en notificaciones de la pantalla bloqueada.
+
+## 42. BASE DE DATOS Y ARQUITECTURA
+
+Refactoriza la estructura existente para soportar movimientos parciales y ubicaciones.
+
+Considera colecciones y subcolecciones para:
+
+- users
+- accessRequests
+- products
+- productCodes
+- suppliers
+- supplierMappings
+- supplierParsingRules
+- inventoryImports
+- invoices
+- invoiceItems
+- productAssociations
+- receptionMovements
+- receptionParticipants
+- warehouses
+- physicalLots
+- storageAllocations
+- evidencePhotos
+- incidents
+- auditLogs
+- operationIds
+- notifications
+
+Define la estructura definitiva según consistencia, seguridad y eficiencia.
+
+Mantén referencias mediante identificadores únicos.
+
+Utiliza índices adecuados.
+
+Evita documentos excesivamente grandes.
+
+No almacenes fotografías directamente en documentos de Firestore.
+
+No utilices cantidades acumuladas sin movimientos individuales que permitan reconstruirlas.
+
+Conserva los registros originales como fuente de auditoría.
+
+## 43. MIGRACIÓN DEL SISTEMA EXISTENTE
+
+Antes de modificar la estructura de datos, inspecciona el proyecto actual.
+
+Identifica funcionalidades y documentos que necesitan adaptarse.
+
+Conserva:
+
+- Usuarios.
+- Facturas existentes.
+- Productos existentes.
+- Conteos anteriores.
+- Evidencias.
+- Reportes.
+- Historiales.
+- Configuraciones.
+
+Cuando sea necesario, desarrolla una migración controlada desde los conteos anteriores al nuevo sistema de movimientos.
+
+No elimines información existente.
+
+No sobrescribas registros históricos.
+
+No realices migraciones irreversibles sin mecanismos de respaldo y recuperación.
+
+Si no existe información suficiente para reconstruir una ubicación, una evidencia o una cantidad individual antigua, conserva el dato como no disponible.
+
+No inventes datos históricos.
+
+## 44. OPTIMIZACIÓN DEL CONSUMO DE INTELIGENCIA ARTIFICIAL
+
+La aplicación deberá consumir la menor cantidad posible de tokens.
+
+Utiliza Gemini únicamente cuando sea necesario para:
+
+- Interpretar facturas escaneadas difíciles.
+- Identificar estructuras documentales ambiguas.
+- Comparar descripciones complejas.
+- Analizar coincidencias de productos que no puedan resolverse mediante reglas convencionales.
+
+No utilices inteligencia artificial para:
+
+- Leer códigos de barras.
+- Importar Excel.
+- Importar CSV.
+- Interpretar XML estructurado.
+- Buscar coincidencias exactas.
+- Validar dígitos de control.
+- Sumar cantidades.
+- Calcular diferencias.
+- Distribuir mercancía.
+- Generar identificadores.
+- Comprimir fotografías.
+- Consultar bodegas.
+- Administrar usuarios.
+- Determinar permisos.
+- Confirmar movimientos.
+- Calcular estadísticas.
+
+Conserva los resultados de análisis previamente validados.
+
+No reproceses repetidamente las mismas facturas.
+
+No envíes todo el inventario a Gemini para encontrar un producto.
+
+Utiliza búsqueda local o consultas eficientes para reducir los candidatos y envía únicamente la información estrictamente necesaria cuando se requiera análisis inteligente.
+
+Limita los reintentos automáticos.
+
+Protege las credenciales y utiliza servicios oficiales compatibles con la arquitectura existente.
+
+No actives servicios de pago sin autorización.
+
+## 45. OPTIMIZACIÓN DE FIREBASE
+
+Diseña el sistema para minimizar:
+
+- Lecturas innecesarias.
+- Escrituras redundantes.
+- Consultas repetitivas.
+- Descargas de imágenes.
+- Almacenamiento duplicado.
+- Listeners permanentes innecesarios.
+- Transferencias de archivos.
+- Ejecuciones de backend innecesarias.
+
+Mantén sincronización en tiempo real únicamente donde sea necesaria para la recepción activa.
+
+Utiliza paginación, índices, caché y consultas específicas.
+
+No descargues todos los movimientos históricos al abrir una factura.
+
+No descargues las mil ubicaciones de bodega repetidamente si pueden mantenerse mediante una estrategia eficiente y validada.
+
+No sacrifiques la consistencia de los conteos ni la seguridad para ahorrar recursos.
+
+## 46. MANEJO DE CONECTIVIDAD
+
+Mantén las protecciones contra pérdida de conexión.
+
+Permite conservar temporalmente:
+
+- Formularios.
+- Cantidades no confirmadas.
+- Distribuciones.
+- Fotografías comprimidas pendientes.
+
+Exige validación del servidor para confirmar movimientos.
+
+No consideres una operación definitiva hasta que el servidor confirme su registro.
+
+No dupliques movimientos cuando se restablezca la conexión.
+
+Utiliza identificadores idempotentes.
+
+Cuando el usuario recupere una operación pendiente, verifica que:
+
+- La cuenta continúe autorizada.
+- La factura continúe abierta.
+- El lote no haya sido registrado.
+- El movimiento no haya sido confirmado anteriormente.
+
+Muestra claramente la diferencia entre:
+
+- Borrador.
+- Pendiente de sincronización.
+- Evidencia pendiente.
+- Confirmado.
+
+## 47. PRUEBAS OBLIGATORIAS DE INVENTARIO Y FACTURAS
+
+Ejecuta pruebas para:
+
+- Inventarios con códigos invertidos entre columnas.
+- Códigos alfanuméricos.
+- Códigos con ceros iniciales.
+- Códigos de barras cortos y largos.
+- Dos códigos ambiguos.
+- Códigos duplicados.
+- Nombres duplicados.
+- Catálogos grandes.
+- Actualizaciones del inventario.
+- Facturas PDF con columnas diferentes.
+- Facturas con SKU al inicio de la descripción.
+- Facturas con clave SAT y código comercial separados.
+- CFDI XML con NoIdentificacion.
+- CFDI XML sin NoIdentificacion.
+- Facturas escaneadas de múltiples páginas.
+- Facturas duplicadas importadas en formatos distintos.
+- Productos relacionados automáticamente.
+- Productos relacionados manualmente.
+- Descripciones abreviadas.
+- Diferencias de medida.
+- Diferencias de modelo.
+- Diferencias de voltaje.
+- Coincidencias ambiguas.
+- Conversiones de unidades.
+
+Verifica que una clave fiscal nunca sustituya indebidamente al código del proveedor.
+
+## 48. PRUEBAS OBLIGATORIAS DE RECEPCIÓN
+
+Verifica:
+
+- Dos empleados recibiendo diferentes productos.
+- Dos empleados recibiendo cantidades parciales del mismo producto.
+- Varios empleados registrando simultáneamente.
+- Prevención de duplicados del mismo lote.
+- Doble pulsación.
+- Reintentos.
+- Conteo manual sin escáner.
+- Identificación mediante código de barras.
+- Distribución completa en exhibición.
+- Distribución completa en bodega.
+- Distribución entre varias bodegas.
+- Selección de Bodega M1.
+- Selección de Bodega M1000.
+- Intento de seleccionar una bodega inexistente.
+- Distribución incompleta.
+- Distribución excedente.
+- Fotografía obligatoria faltante.
+- Compresión de fotografía.
+- Carga de evidencia interrumpida.
+- Reutilización válida de evidencia.
+- Pérdida de conexión.
+- Recuperación de borradores.
+- Finalización individual.
+- Reincorporación de empleados.
+- Cierre con participantes activos.
+- Cierre con movimientos pendientes.
+- Cierre con faltantes autorizados.
+- Cierre con sobrantes autorizados.
+- Reportes con trazabilidad individual.
+
+## 49. PRUEBAS OBLIGATORIAS DE USUARIOS
+
+Verifica:
+
+- Creación de usuario.
+- Nombre de usuario duplicado.
+- Registro con contraseña inválida.
+- Cuenta pendiente de autorización.
+- Intento de acceso a Firestore sin aprobación.
+- Intento de acceso a fotografías sin aprobación.
+- Autorización administrativa.
+- Asignación de rol.
+- Rechazo de solicitud.
+- Suspensión de usuario.
+- Revocación durante una sesión activa.
+- Reactivación.
+- Intento de modificar el propio rol.
+- Intento de acceder a funciones administrativas sin permisos.
+- Conservación del historial después de suspender una cuenta.
+- Protección del último administrador.
+
+## 50. INSTRUCCIONES FINALES DE EJECUCIÓN
+
+Implementa todas estas modificaciones directamente sobre la aplicación existente.
+
+No te limites a explicar cómo deberían implementarse.
+
+No generes únicamente pantallas visuales.
+
+No sustituyas funcionalidades reales por simulaciones.
+
+No elimines características existentes que continúen siendo compatibles con los nuevos requisitos.
+
+Reconstruye la lógica de recepción cuando sea necesario para soportar cantidades parciales por empleado.
+
+Actualiza:
+
+- Arquitectura.
+- Modelos de datos.
+- Repositorios.
+- Servicios.
+- Backend.
+- Reglas de seguridad.
+- Índices.
+- Autenticación.
+- Navegación.
+- Pantallas.
+- Componentes visuales.
+- Reportes.
+- Pruebas.
+
+Continúa autónomamente sin detenerte después de cada módulo para solicitar autorización.
+
+Optimiza el rendimiento, almacenamiento, consumo de inteligencia artificial y costos de Firebase.
+
+Realiza una revisión visual completa de las nuevas pantallas.
+
+Recuerda que no acepto una apariencia genérica de inteligencia artificial.
+
+El resultado debe sentirse como un producto desarrollado y refinado por un equipo humano profesional.
+
+Compila la aplicación y corrige los errores encontrados.
+
+Ejecuta todas las pruebas disponibles.
+
+Cuando una función requiera configuración externa o no pueda probarse dentro del entorno, identifícala expresamente.
+
+No declares que una funcionalidad está terminada únicamente porque existe una pantalla o un botón.
+
+Al finalizar, entrega un resumen de:
+
+- Funcionalidades implementadas.
+- Funcionalidades verificadas.
+- Cambios en la base de datos.
+- Migraciones necesarias.
+- Mejoras de seguridad.
+- Optimizaciones de costos.
+- Pruebas ejecutadas.
+- Configuraciones externas pendientes.
+
+Comienza ahora la implementación integral de estas modificaciones en MATHERRAM.

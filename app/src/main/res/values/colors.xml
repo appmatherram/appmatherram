@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="matherram_red">#C90E11</color>
+    <color name="matherram_red_dark">#A30B0D</color>
+    <color name="matherram_red_deep">#79090B</color>
+    <color name="matherram_background">#F7F8F9</color>
+    <color name="matherram_ink">#171717</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

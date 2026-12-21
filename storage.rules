@@ -1,0 +1,70 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isInvoiceDocument() {
+      return (
+        (request.resource.contentType == 'application/pdf' && request.resource.size <= 25 * 1024 * 1024) ||
+        ((request.resource.contentType == 'application/xml' || request.resource.contentType == 'text/xml') && request.resource.size <= 15 * 1024 * 1024)
+      );
+    }
+
+    function isCompressedEvidenceImage() {
+      return request.resource.contentType == 'image/jpeg' &&
+        request.resource.size <= 700 * 1024;
+    }
+
+    // Valida que la evidencia cargada esté vinculada al usuario autenticado y factura destino.
+    // Nota técnica: Cloud Storage Rules solo permite firestore.get() contra la base '(default)',
+    // no contra bases nominales como 'ai-studio-android-matherra-...'; el bloqueo por rol/status
+    // en Storage requiere Custom Claims vía Cloud Functions (plan Blaze).
+    function isValidEvidenceMetadata(invoiceId, fileName) {
+      return fileName.matches('^ev_[a-zA-Z0-9_\\-]+\\.jpg$') &&
+        request.resource.metadata != null &&
+        request.resource.metadata.employeeUid == request.auth.uid &&
+        request.resource.metadata.invoiceId == invoiceId &&
+        request.resource.metadata.photoId is string &&
+        request.resource.metadata.photoId.size() >= 6 &&
+        request.resource.metadata.photoId.size() <= 64;
+    }
+
+    // Facturas originales PDF/XML (solo carga autenticada; nunca públicas ni sobrescribibles)
+    match /matherram/invoices/{invoiceId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isInvoiceDocument();
+      allow update, delete: if false;
+    }
+
+    // Evidencias fotográficas comprimidas de cajas/bodega:
+    // creación autenticada <= 700KB JPEG, metadatos vinculados al empleado/factura, inmutable.
+    match /matherram/evidence/{invoiceId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() &&
+        isCompressedEvidenceImage() &&
+        isValidEvidenceMetadata(invoiceId, fileName);
+      allow update, delete: if false;
+    }
+
+    // Área temporal privada por usuario para cargas en curso antes de confirmación
+    match /matherram/evidence_staging/{uid}/{invoiceId}/{fileName} {
+      allow read, delete: if isSignedIn() && request.auth.uid == uid;
+      allow create: if isSignedIn() && request.auth.uid == uid && isCompressedEvidenceImage();
+      allow update: if false;
+    }
+
+    // Reportes exportados
+    match /matherram/reports/{reportId}/{fileName} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.size <= 15 * 1024 * 1024;
+      allow update, delete: if false;
+    }
+
+    // Denegar cualquier otra ruta
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,1163 @@
+# MATHERRAM — REDISEÑO PROFESIONAL, EXPERIENCIA DE USUARIO Y OPTIMIZACIÓN OPERATIVA
+
+Realiza una actualización integral de MATHERRAM para mejorar su diseño, experiencia de usuario, facilidad de operación, navegación, escaneo de códigos de barras, eliminación de facturas y prevención de documentos duplicados.
+
+No quiero una actualización superficial. Quiero un software empresarial especializado, con la calidad visual y funcional de una aplicación comercial desarrollada por un equipo profesional.
+
+## 1. EQUIPO DE TRABAJO Y NIVEL DE CALIDAD
+
+Actúa como un equipo multidisciplinario integrado por:
+
+- Director de diseño de producto.
+- Diseñador UX/UI senior.
+- Director de arte.
+- Diseñador de interfaces Android.
+- Especialista en accesibilidad.
+- Ingeniero Android senior.
+- Especialista en arquitectura de software.
+- Especialista en Firebase.
+- Especialista en logística, almacenes e inventarios.
+- Especialista en optimización de rendimiento.
+
+El resultado debe transmitir que detrás de MATHERRAM existe un equipo humano de profesionales especializados.
+
+No quiero una aplicación que parezca generada automáticamente por inteligencia artificial.
+
+Puedes utilizar Material 3 y Jetpack Compose como infraestructura técnica, pero no debes depender exclusivamente de su apariencia predeterminada.
+
+## 2. AUTORIZACIÓN PARA CONSULTAR INTERNET Y DESCARGAR RECURSOS
+
+Tienes autorización expresa para consultar páginas web, documentación técnica, repositorios y recursos externos necesarios para realizar correctamente esta actualización.
+
+Puedes consultar y descargar, cuando sea necesario:
+
+- Documentación oficial de Android.
+- Documentación de Jetpack Compose.
+- Documentación de Firebase.
+- Documentación de Google ML Kit.
+- Documentación de Kotlin.
+- Librerías de código abierto.
+- Dependencias compatibles.
+- Repositorios públicos de GitHub.
+- Ejemplos de implementación.
+- Recursos gráficos.
+- Tipografías.
+- Iconografía.
+- Archivos de audio.
+- Efectos sonoros.
+- Recursos de accesibilidad.
+- Herramientas de desarrollo.
+- Referencias de diseño.
+- Archivos técnicos que permitan solucionar errores.
+- Recursos necesarios para ejecutar pruebas.
+
+Puedes investigar soluciones implementadas por otras aplicaciones comerciales y adoptar sus mejores principios de diseño y funcionamiento.
+
+Consulta preferentemente fuentes oficiales, mantenidas, confiables y actualizadas.
+
+Puedes utilizar como referencias de experiencia de usuario aplicaciones como:
+
+- Shopify POS.
+- Square POS.
+- Sortly.
+- Odoo Inventory.
+- Zoho Inventory.
+- Zebra.
+- Microsoft Dynamics 365.
+- SAP Fiori.
+- Linear.
+
+No copies directamente sus interfaces, marcas, recursos propietarios ni identidad visual.
+
+Utiliza sus mejores principios de usabilidad para crear una experiencia original y especializada para MATHERRAM.
+
+No necesitas solicitarme autorización para cada consulta o descarga de recursos gratuitos necesarios.
+
+Sin embargo:
+
+- Verifica las licencias de uso comercial.
+- Evita dependencias abandonadas o inseguras.
+- No descargues ni ejecutes archivos de procedencia dudosa.
+- No envíes información privada de MATHERRAM a páginas externas.
+- No compartas facturas, inventarios, credenciales ni datos de empleados.
+- No contrates servicios de pago.
+- No habilites API facturables.
+- No reincorpores Gemini ni otros servicios generativos.
+- No hagas que la aplicación dependa de páginas externas para funcionar.
+
+Los recursos utilizados en tiempo de ejecución deben integrarse localmente cuando sea posible.
+
+Esta autorización corresponde al proceso de desarrollo, no a permitir conexiones externas innecesarias durante el funcionamiento de la aplicación.
+
+## 3. AUDITORÍA INTEGRAL DE LAS INTERFACES
+
+Actualmente existen apartados demasiado similares entre sí.
+
+Algunas pantallas utilizan prácticamente la misma distribución, tarjetas, encabezados y estructura visual, aunque sus funciones sean completamente diferentes.
+
+Esto puede provocar confusión entre los usuarios.
+
+Revisa todas las pantallas existentes e identifica:
+
+- Diseños repetitivos.
+- Información innecesaria.
+- Jerarquías visuales deficientes.
+- Acciones poco claras.
+- Elementos duplicados.
+- Navegación confusa.
+- Formularios demasiado extensos.
+- Espacios desaprovechados.
+- Botones innecesarios.
+- Problemas de legibilidad.
+- Uso excesivo de tarjetas.
+- Pantallas visualmente indistinguibles.
+- Inconsistencias entre módulos.
+
+No te limites a modificar colores, tamaños de texto, bordes o espaciados.
+
+Replantea la composición de las interfaces cuando sea necesario.
+
+## 4. COHERENCIA SIN MONOTONÍA VISUAL
+
+La coherencia visual no significa que todas las pantallas deban verse iguales.
+
+Todas las interfaces deben compartir la misma identidad institucional, pero cada apartado debe tener una composición adecuada para su función.
+
+Una pantalla de búsqueda debe sentirse como una herramienta de búsqueda.
+
+Una pantalla de recepción debe sentirse como una herramienta operativa.
+
+Una pantalla de historial debe facilitar la consulta cronológica.
+
+Una pantalla de administración debe transmitir control y organización.
+
+Una pantalla de captura fotográfica debe priorizar la cámara y la evidencia.
+
+No reutilices indiscriminadamente la misma estructura para todas las pantallas.
+
+El usuario debe poder reconocer visualmente dónde se encuentra y qué actividad está realizando, incluso antes de leer el título.
+
+## 5. IDENTIDAD VISUAL DE MATHERRAM
+
+Conserva:
+
+- Color institucional #C90E11.
+- Logotipo oficial.
+- Icono institucional.
+- Identidad comercial existente.
+
+Utiliza el rojo institucional estratégicamente en acciones principales, navegación seleccionada y elementos de marca.
+
+No satures las pantallas con rojo.
+
+Utiliza superficies neutras, blancos, grises y contrastes adecuados.
+
+Puedes modificar tipografías, composiciones, iconografía, tamaños, espaciados y componentes si esto mejora significativamente el resultado.
+
+Evita:
+
+- Degradados innecesarios.
+- Efectos de cristal.
+- Sombras exageradas.
+- Bordes excesivamente redondeados.
+- Tarjetas gigantes.
+- Emojis como iconografía funcional.
+- Elementos decorativos innecesarios.
+- Colores sin significado.
+- Encabezados desproporcionados.
+- Espacios vacíos exagerados.
+- Diseños genéricos de dashboards.
+- Interfaces que parezcan demostraciones de Jetpack Compose.
+
+La aplicación debe sentirse sobria, moderna, especializada y profesional.
+
+## 6. SIMPLIFICACIÓN DE LA INFORMACIÓN
+
+Audita todos los textos, etiquetas, títulos, indicadores y datos visibles.
+
+Elimina de las interfaces toda información que no contribuya directamente a la tarea que está realizando el usuario.
+
+No confundas eliminar información visual con eliminar registros de la base de datos.
+
+Conserva la información administrativa, técnica e histórica cuando sea necesaria para auditoría.
+
+Evita mostrar permanentemente:
+
+- UID de empleados.
+- Identificadores de Firebase.
+- Identificadores internos de operaciones.
+- Rutas de Storage.
+- Nombres técnicos de estados.
+- Explicaciones que repitan los títulos.
+- Datos duplicados.
+- Contadores sin utilidad.
+- Información administrativa innecesaria.
+- Información técnica del OCR.
+- Puntuaciones internas de similitud.
+- Mensajes de sincronización cuando todo funciona correctamente.
+- Información que el usuario no pueda utilizar para tomar decisiones.
+
+Aplica divulgación progresiva.
+
+La información secundaria debe estar disponible mediante detalles, secciones expandibles o menús contextuales cuando sea necesaria.
+
+No obligues al usuario a leer demasiada información para realizar una operación sencilla.
+
+## 7. DISEÑO ORIENTADO A TAREAS
+
+Cada pantalla debe responder claramente:
+
+1. ¿Dónde estoy?
+2. ¿Qué necesito saber?
+3. ¿Qué debo hacer ahora?
+
+Define una jerarquía clara entre información principal, secundaria y complementaria.
+
+Cada pantalla debe tener una acción principal fácilmente identificable.
+
+No otorgues el mismo peso visual a todos los botones.
+
+Reduce la cantidad de pasos necesarios para completar operaciones.
+
+Diseña considerando que los empleados pueden trabajar de pie, abrir cajas, manipular mercancía y utilizar el teléfono con una sola mano.
+
+## 8. REDISEÑO ESPECÍFICO POR APARTADO
+
+### Inicio
+
+Debe funcionar como un centro operativo.
+
+Prioriza:
+
+- Recepciones pendientes.
+- Recepciones en proceso.
+- Continuar recepción.
+- Importar factura, según permisos.
+- Buscar mercancía.
+- Actividades que requieren atención.
+
+No agregues estadísticas o gráficos únicamente para llenar espacios.
+
+Adapta el inicio al rol del usuario.
+
+### Listado de facturas
+
+Utiliza listados compactos y fáciles de recorrer.
+
+Muestra:
+
+- Proveedor.
+- Folio.
+- Fecha.
+- Estado.
+- Progreso de recepción, cuando corresponda.
+
+Distingue claramente las facturas pendientes, en proceso y finalizadas.
+
+Incorpora búsqueda y filtros eficientes.
+
+No utilices tarjetas enormes para cada factura.
+
+### Importación de facturas
+
+Diseña un flujo guiado y comprensible para:
+
+- Importar PDF.
+- Importar XML.
+- Escanear factura.
+- Capturar factura manualmente.
+
+Muestra información útil sobre el progreso.
+
+No muestres detalles internos de OCR, coordenadas, algoritmos o librerías.
+
+Destaca las partidas que requieren revisión humana.
+
+Minimiza visualmente las partidas correctamente identificadas.
+
+### Detalle de factura
+
+Presenta una visión organizada del documento:
+
+- Proveedor.
+- Folio.
+- Fecha.
+- Estado.
+- Resumen de cantidades.
+- Productos.
+- Participaciones de empleados, cuando corresponda.
+- Acceso al documento original.
+
+Diferencia claramente esta pantalla de la pantalla de recepción operativa.
+
+### Recepción de mercancía
+
+Esta sección es prioritaria.
+
+Muestra claramente:
+
+- Producto.
+- Código.
+- Cantidad esperada.
+- Cantidad recibida acumulada.
+- Cantidad pendiente.
+- Cantidad que está registrando el empleado.
+- Cantidad destinada a exhibición.
+- Cantidad destinada a bodega.
+- Ubicación.
+- Evidencia cuando corresponda.
+
+Utiliza controles numéricos cómodos.
+
+Facilita el acceso al escáner.
+
+Mantén la acción de confirmar claramente identificada y accesible.
+
+No muestres información administrativa innecesaria durante el conteo.
+
+### Distribución de mercancía
+
+Diferencia visualmente:
+
+- Exhibición.
+- Bodega.
+- Ubicaciones.
+- Cantidades pendientes de asignar.
+
+El empleado no debe necesitar realizar cálculos mentales para verificar que distribuyó correctamente todas las piezas.
+
+Conserva la posibilidad de distribuir mercancía en varias ubicaciones.
+
+### Captura de evidencia
+
+Diseña esta pantalla como una herramienta de captura fotográfica.
+
+Prioriza:
+
+- Cámara.
+- Vista previa.
+- Producto o caja correspondiente.
+- Ubicación.
+- Confirmar fotografía.
+- Repetir fotografía.
+
+No muestres tamaños de archivos, rutas de Storage ni información técnica innecesaria.
+
+### Catálogo
+
+El buscador debe tener protagonismo.
+
+Permite localizar productos mediante nombre o cualquiera de los dos códigos existentes.
+
+Utiliza resultados compactos.
+
+Los atributos adicionales deben aparecer en el detalle del producto.
+
+### Localizador de mercancía
+
+Debe distinguirse claramente del catálogo.
+
+Su objetivo es responder dónde se ha almacenado un producto.
+
+Prioriza:
+
+- Ubicaciones de bodega.
+- Cantidades históricas registradas.
+- Fecha del movimiento.
+- Evidencia fotográfica.
+- Información que ayude a identificar físicamente la mercancía.
+
+No presentes cantidades históricas como existencias actuales si la aplicación no controla las salidas de inventario.
+
+### Historial
+
+Utiliza una estructura cronológica.
+
+Prioriza:
+
+- Fecha.
+- Tipo de movimiento.
+- Producto o factura.
+- Empleado responsable.
+- Resultado.
+
+Permite consultar detalles sin saturar el listado.
+
+### Reportes
+
+Utiliza estructuras de lectura y análisis diferentes a las pantallas de recepción.
+
+Destaca resultados, cantidades recibidas, faltantes e incidencias.
+
+Mantén el acceso a información detallada y exportación cuando corresponda.
+
+### Administración de usuarios
+
+Distingue claramente:
+
+- Pendientes.
+- Activos.
+- Suspendidos.
+- Rechazados.
+
+Protege las acciones delicadas mediante confirmaciones.
+
+No reutilices la composición de las pantallas operativas.
+
+### Configuración
+
+Agrupa las opciones por categorías comprensibles.
+
+Oculta configuraciones técnicas innecesarias para los empleados.
+
+Incluye únicamente ajustes útiles para la operación y administración.
+
+### Inicio de sesión y registro
+
+Conserva el acceso mediante usuario y contraseña.
+
+Mantén el registro sujeto a autorización administrativa.
+
+Utiliza una interfaz institucional, limpia, segura y profesional.
+
+No introduzcas inicio de sesión obligatorio mediante cuentas de Google.
+
+## 9. NAVEGACIÓN
+
+Audita toda la navegación.
+
+Elimina:
+
+- Pantallas intermedias innecesarias.
+- Acciones duplicadas.
+- Submenús excesivos.
+- Rutas inconsistentes.
+- Botones ambiguos.
+
+Conserva el contexto del usuario cuando regrese de una pantalla secundaria.
+
+No pierdas búsquedas, filtros, posiciones de desplazamiento ni borradores por cambios de navegación.
+
+Adapta los accesos a los permisos reales del usuario.
+
+No muestres funciones para las que el empleado no está autorizado.
+
+## 10. SISTEMA VISUAL DE ESTADOS
+
+Establece una semántica consistente:
+
+- Verde: correcto, completo o finalizado satisfactoriamente.
+- Ámbar: revisión pendiente, advertencia o recepción parcial.
+- Rojo: faltante confirmado, error, incompatibilidad o acción destructiva.
+- Gris: neutral o pendiente de iniciar.
+- Azul: actividad en proceso o información, cuando resulte apropiado.
+
+No dependas exclusivamente del color.
+
+Utiliza textos e iconos cuando sean necesarios.
+
+Diferencia claramente una cantidad pendiente durante la recepción de un faltante confirmado al finalizar.
+
+No presentes una recepción en proceso como una operación incorrecta.
+
+## 11. DESIGN SYSTEM PROFESIONAL
+
+Construye o perfecciona un sistema visual propio de MATHERRAM.
+
+Define:
+
+- Tipografías.
+- Jerarquías.
+- Escalas de espaciado.
+- Estilos numéricos.
+- Iconografía.
+- Botones principales.
+- Botones secundarios.
+- Acciones destructivas.
+- Campos numéricos.
+- Buscadores.
+- Listados.
+- Diálogos.
+- Estados vacíos.
+- Indicadores de progreso.
+- Mensajes de error.
+- Componentes de recepción.
+- Componentes de administración.
+
+Utiliza números tabulares cuando ayuden a comparar cantidades.
+
+Mantén áreas táctiles de al menos 48 dp cuando sea posible.
+
+Garantiza contraste y legibilidad.
+
+Comprueba diferentes tamaños de pantalla y configuraciones de tamaño de texto.
+
+Evita que el teclado oculte acciones importantes.
+
+No utilices tarjetas para absolutamente toda la información.
+
+Emplea superficies planas, listas, divisores, tablas compactas y composiciones adaptadas a cada tarea.
+
+## 12. REDACCIÓN DE LA INTERFAZ
+
+Revisa todos los textos.
+
+Utiliza español natural de México.
+
+Evita lenguaje robótico, explicaciones extensas y términos técnicos incomprensibles.
+
+Ejemplos:
+
+En lugar de "Proceso de asociación de entidad concluido satisfactoriamente", utiliza "Producto identificado".
+
+En lugar de "Error de persistencia de transacción", utiliza "No se pudo guardar el movimiento. Intenta nuevamente".
+
+En lugar de "Conflicto de identificadores comerciales", utiliza "Revisa el código del producto".
+
+Los mensajes deben explicar qué ocurrió y qué puede hacer el empleado.
+
+Conserva los detalles técnicos únicamente en registros de diagnóstico protegidos.
+
+## 13. SONIDO PROFESIONAL DEL ESCÁNER DE CÓDIGOS DE BARRAS
+
+Modifica la respuesta sonora del escáner.
+
+Actualmente necesito un sonido considerablemente más audible, que pueda escucharse claramente en el ambiente de trabajo de una ferretería.
+
+Quiero una experiencia sonora similar a la de un lector de códigos de barras comercial o una terminal de inventario profesional.
+
+Utiliza como referencia funcional los lectores industriales de Zebra, Honeywell y Datalogic.
+
+El sonido de lectura correcta debe ser:
+
+- Fuerte y claramente audible.
+- Corto.
+- Nítido.
+- Inmediato.
+- Fácil de reconocer.
+- Diferente a una notificación convencional.
+- Adecuado para ambientes con ruido.
+- Sin distorsión.
+- No excesivamente prolongado.
+- Seguro para la audición.
+
+No utilices sonidos suaves, melodías, campanas ni efectos que parezcan notificaciones de mensajería.
+
+Puedes consultar y descargar un efecto sonoro adecuado desde fuentes confiables, siempre que cuente con una licencia compatible con uso comercial.
+
+También puedes generar localmente un tono equivalente mediante programación convencional, sin recurrir a servicios de inteligencia artificial.
+
+Integra el audio directamente en los recursos de Android, preferentemente dentro de res/raw.
+
+No descargues el sonido cada vez que se utilice el escáner.
+
+Utiliza SoundPool u otro mecanismo nativo apropiado para reproducir efectos sonoros de baja latencia.
+
+Precarga el sonido antes de iniciar el escaneo.
+
+Configura los atributos de audio de manera adecuada para Android.
+
+El sonido debe reproducirse con la mayor intensidad clara y segura que permita la configuración de volumen del dispositivo.
+
+No modifiques silenciosamente el volumen general del teléfono ni intentes evadir las restricciones de audio del sistema.
+
+## 14. RESPUESTA SONORA SEGÚN EL RESULTADO
+
+Implementa respuestas claramente diferenciadas.
+
+### Código leído correctamente
+
+Reproduce un pitido corto, fuerte y limpio inmediatamente después de aceptar el código.
+
+Añade una vibración breve como confirmación complementaria.
+
+### Producto no encontrado
+
+Utiliza una respuesta sonora diferente, acompañada de un mensaje sencillo.
+
+Ejemplo:
+
+"Producto no encontrado".
+
+Ofrece inmediatamente la posibilidad de buscar manualmente por nombre o código.
+
+### Producto incompatible o que no corresponde
+
+Utiliza una señal sonora de advertencia claramente diferenciable del sonido correcto.
+
+Muestra únicamente la información necesaria para resolver el problema.
+
+### Error de lectura
+
+No reproduzcas el sonido de éxito cuando el código no haya sido leído o aceptado correctamente.
+
+No reproduzcas alertas repetidamente por cada fotograma en el que la cámara no detecte un código.
+
+Distingue entre la confirmación de lectura del código y la confirmación de un movimiento guardado.
+
+Un sonido de escaneo no debe significar que la recepción ya fue registrada en Firestore.
+
+## 15. PREVENCIÓN DE ESCANEOS REPETIDOS
+
+Revisa el comportamiento del escáner para evitar que un mismo código visible frente a la cámara genere múltiples eventos consecutivos.
+
+Implementa:
+
+- Control de eventos repetidos.
+- Procesamiento de una sola detección por lectura aceptada.
+- Bloqueo temporal durante la resolución del código.
+- Reactivación controlada del escáner.
+- Protección contra navegación múltiple.
+- Protección contra incrementos accidentales.
+- Prevención de reproducción repetitiva del sonido.
+
+Si el empleado necesita escanear intencionalmente el mismo producto varias veces, permite hacerlo mediante un flujo controlado.
+
+No bloquees permanentemente un código que ya fue escaneado.
+
+Distingue entre una nueva lectura intencional y la detección repetida del mismo código por la cámara.
+
+La reproducción sonora nunca debe ocasionar registros duplicados de mercancía.
+
+## 16. CONFIGURACIÓN DEL SONIDO Y VIBRACIÓN
+
+Agrega dentro de Configuración una sección sencilla denominada "Escáner".
+
+Incluye:
+
+- Sonido de lectura activado o desactivado.
+- Intensidad del sonido.
+- Vibración activada o desactivada.
+- Botón para probar el sonido.
+
+Establece de manera predeterminada:
+
+- Sonido activado.
+- Intensidad alta.
+- Vibración activada.
+
+Los ajustes de intensidad deben operar dentro del volumen permitido por el dispositivo.
+
+Guarda las preferencias localmente mediante DataStore o el mecanismo de configuración existente.
+
+No generes lecturas ni escrituras de Firestore para guardar preferencias locales de sonido.
+
+La reproducción sonora y la vibración deberán funcionar sin conexión a internet.
+
+Si el dispositivo tiene el volumen demasiado bajo o silenciado, informa discretamente al usuario cuando resulte necesario.
+
+No conviertas esta advertencia en un mensaje permanente o repetitivo.
+
+Aplica este comportamiento a todos los escáneres de códigos de barras utilizados en MATHERRAM.
+
+## 17. ELIMINACIÓN DE FACTURAS IMPORTADAS POR ERROR
+
+Implementa una función que permita eliminar facturas cuando todavía no haya comenzado su recepción.
+
+El usuario puede equivocarse al importar un documento.
+
+Permite que un empleado autorizado elimine las facturas que él mismo importó, siempre que todavía no hayan iniciado su recepción.
+
+Los administradores podrán eliminar cualquier factura que cumpla las condiciones establecidas.
+
+Los supervisores podrán hacerlo cuando sus permisos existentes lo permitan.
+
+## 18. CONDICIONES DE ELIMINACIÓN
+
+La eliminación estará permitida únicamente cuando:
+
+- La recepción no haya iniciado formalmente.
+- No existan movimientos confirmados.
+- No existan cantidades recibidas registradas.
+- No existan cantidades destinadas a exhibición.
+- No existan cantidades registradas en bodega.
+- No existan evidencias vinculadas a movimientos confirmados.
+- No exista cierre de recepción.
+- El usuario tenga autorización.
+
+Consultar una factura, revisar sus partidas o abrir el PDF no debe considerarse automáticamente como iniciar la recepción.
+
+Asignar empleados tampoco debe impedir su eliminación si estos todavía no comenzaron efectivamente el trabajo.
+
+Si existen borradores con cantidades o evidencias pendientes, protege dicho trabajo y evita eliminarlo silenciosamente.
+
+Una vez iniciada la recepción, bloquea la eliminación ordinaria, incluso para administradores.
+
+Las correcciones posteriores deberán realizarse mediante procedimientos independientes y auditados.
+
+## 19. INTERFAZ PARA ELIMINAR FACTURAS
+
+Incluye la acción "Eliminar factura" en el menú contextual de la factura.
+
+No la conviertas en una acción principal.
+
+Antes de confirmar, muestra:
+
+- Proveedor.
+- Folio.
+- Fecha.
+- Advertencia.
+- Motivo, cuando corresponda.
+
+Mensaje sugerido:
+
+"¿Eliminar esta factura? Todavía no se ha iniciado su recepción. Se retirará de las facturas pendientes".
+
+Botones:
+
+- Cancelar.
+- Eliminar factura.
+
+Si otro empleado inicia la recepción mientras el diálogo está abierto, vuelve a comprobar las condiciones y bloquea la eliminación.
+
+## 20. ELIMINACIÓN SEGURA Y AUDITORÍA
+
+Implementa preferentemente eliminación lógica.
+
+Retira las facturas eliminadas de:
+
+- Listados operativos.
+- Búsquedas normales.
+- Recepciones pendientes.
+- Estadísticas operativas.
+
+Conserva un registro administrativo mínimo:
+
+- Identidad de la factura.
+- Proveedor.
+- Folio.
+- Usuario que importó.
+- Usuario que eliminó.
+- Fecha y hora.
+- Motivo, cuando corresponda.
+
+Protege la eliminación mediante reglas de Firestore y transacciones.
+
+No dependas exclusivamente de ocultar botones.
+
+La eliminación y el inicio de recepción deben ser operaciones mutuamente excluyentes y seguras ante concurrencia.
+
+Gestiona los archivos PDF y XML innecesarios para evitar costos de almacenamiento.
+
+No elimines archivos referenciados por registros válidos.
+
+Si la eliminación física requiere mecanismos administrativos adicionales, respeta las restricciones de seguridad y costos.
+
+No habilites servicios facturables sin autorización.
+
+## 21. PREVENCIÓN INTEGRAL DE FACTURAS DUPLICADAS
+
+Revisa el mecanismo actual de importación.
+
+No permitas que una misma factura pueda recibirse dos veces por error.
+
+La prevención debe funcionar con:
+
+- PDF digital.
+- PDF escaneado.
+- XML.
+- Facturas fotografiadas.
+- Captura manual.
+- Archivos renombrados.
+- Importaciones desde diferentes empleados.
+- Importaciones simultáneas.
+- Reintentos por pérdida de conexión.
+
+No utilices exclusivamente el nombre del archivo.
+
+## 22. IDENTIFICADORES DE DUPLICADOS
+
+Implementa cuatro niveles de identificación.
+
+### Nivel 1: UUID fiscal
+
+Cuando exista un UUID CFDI válido, utilízalo como identificador prioritario.
+
+Normaliza su representación y valida su formato.
+
+Busca el UUID tanto en XML como en PDF.
+
+No permitas registrar nuevamente una factura con el mismo UUID.
+
+### Nivel 2: Identidad comercial
+
+Cuando no exista UUID, compara:
+
+- RFC del proveedor.
+- Serie.
+- Folio.
+- Tipo de documento, cuando corresponda.
+
+Utiliza fecha, cantidades e importes como datos complementarios.
+
+No consideres duplicadas dos facturas únicamente porque tengan el mismo folio.
+
+Conserva ceros iniciales y componentes relevantes.
+
+### Nivel 3: Huella digital
+
+Calcula una huella SHA-256 del archivo original localmente.
+
+Detecta archivos idénticos aunque tengan nombres diferentes.
+
+No utilices la huella digital como único criterio.
+
+### Nivel 4: Posibles duplicados
+
+Compara mediante programación convencional:
+
+- Proveedor.
+- Fecha.
+- Folio parcial.
+- Productos.
+- Cantidades.
+- Importe total.
+
+Una coincidencia aproximada debe generar una advertencia y solicitar revisión humana.
+
+No bloquees arbitrariamente documentos legítimos.
+
+No utilices Gemini ni servicios externos.
+
+## 23. CASOS DE DUPLICADOS QUE DEBEN RESOLVERSE
+
+Contempla expresamente:
+
+- La misma factura importada primero en PDF y posteriormente en XML.
+- La misma factura escaneada dos veces.
+- El mismo archivo con diferentes nombres.
+- La misma factura importada simultáneamente por dos empleados.
+- Facturas legítimas con folios iguales de proveedores diferentes.
+- Facturas eliminadas antes de comenzar su recepción.
+- Facturas recibidas y cerradas hace meses.
+- Reintentos después de perder conexión.
+
+Si existe una factura PDF y posteriormente se importa su XML, permite vincular el XML al registro existente cuando corresponda.
+
+No crees una nueva recepción.
+
+Una factura eliminada correctamente antes de iniciar su recepción podrá recuperarse o importarse nuevamente mediante un flujo controlado y auditado.
+
+La antigüedad de una factura finalizada no debe permitir su recepción duplicada.
+
+## 24. PROTECCIÓN CONTRA IMPORTACIONES SIMULTÁNEAS
+
+La búsqueda previa de duplicados en la interfaz no es suficiente.
+
+Implementa un mecanismo persistente de unicidad en Firestore mediante:
+
+- Identificadores deterministas.
+- Registros de identidad documental.
+- Transacciones atómicas.
+- Reservas de identidad.
+- Reglas de seguridad.
+- Operaciones idempotentes.
+
+La reserva de identidad y creación de la factura deben ser operaciones coherentes.
+
+No permitas sobrescribir identidades correspondientes a facturas activas.
+
+Gestiona correctamente identidades múltiples, reintentos e importaciones incompletas.
+
+La caché SQLite no debe ser la autoridad definitiva para confirmar la unicidad de una factura.
+
+Sin conexión, permite preparar borradores locales, pero no confirmes definitivamente la creación de una factura hasta comprobar su unicidad en Firestore.
+
+Si alguna garantía requiere validación del lado del servidor, identifica esa limitación y explica la solución segura de menor costo.
+
+No habilites servicios facturables sin autorización.
+
+## 25. EXPERIENCIA DE USUARIO ANTE DUPLICADOS
+
+Cuando exista un duplicado confirmado, muestra:
+
+"Esta factura ya está registrada en MATHERRAM".
+
+Presenta únicamente:
+
+- Proveedor.
+- Folio.
+- Fecha.
+- Estado de recepción.
+- Fecha de importación.
+- Empleado responsable, cuando corresponda.
+
+Ofrece:
+
+- Consultar factura existente, según permisos.
+- Cancelar importación.
+
+Cuando sea un posible duplicado, muestra las diferencias relevantes.
+
+No permitas ignorar un duplicado confirmado mediante un simple botón.
+
+No utilices mensajes técnicos incomprensibles.
+
+## 26. OPTIMIZACIÓN DE RENDIMIENTO
+
+El rediseño no debe incrementar innecesariamente:
+
+- Lecturas de Firestore.
+- Escrituras de Firestore.
+- Consumo de memoria.
+- Transferencias de archivos.
+- Tiempo de inicio.
+- Tamaño del APK.
+- Consumo de batería.
+- Procesos en segundo plano.
+
+Optimiza:
+
+- Recomposiciones de Jetpack Compose.
+- Listados extensos.
+- Carga diferida de imágenes.
+- Caché de recursos.
+- Navegación.
+- Procesamiento de escaneos.
+- Reproducción de audio.
+- Consultas.
+- Búsquedas.
+- Sincronización.
+
+Evita animaciones pesadas y dependencias innecesarias.
+
+El sonido del escáner no debe provocar retrasos, bloqueos ni consumo de recursos significativo.
+
+## 27. CONSERVACIÓN DE LAS OPTIMIZACIONES ANTERIORES
+
+Mantén:
+
+- Procesamiento local de PDF.
+- Lectura local de XML.
+- OCR local mediante ML Kit.
+- Escaneo documental.
+- Comparador determinista de productos.
+- Identificación mediante los dos códigos del inventario.
+- Plantillas de proveedores.
+- Caché SQLite.
+- Sincronización incremental.
+- Compresión fotográfica.
+- Firebase Storage.
+- Firebase Authentication.
+- Firestore.
+- Seguridad.
+- Auditorías.
+- Recepciones simultáneas.
+- Conteos parciales.
+- Prevención de movimientos duplicados.
+- Ubicaciones M1 a M1000.
+
+No reincorpores Gemini, Firebase AI Logic, Vertex AI ni servicios externos de inteligencia artificial.
+
+No utilices API de OCR de pago.
+
+No habilites servicios facturables adicionales.
+
+Conserva el objetivo de minimizar los costos operativos y limitar, en la medida técnicamente posible, los gastos al almacenamiento de fotografías y documentos.
+
+## 28. CONSERVACIÓN DEL PROYECTO FIREBASE
+
+Trabaja exclusivamente sobre los recursos existentes.
+
+Proyecto Firebase:
+
+recepciondemercancia-45977
+
+Base de datos Firestore:
+
+ai-studio-android-matherra-4805bdc0-827b-450f-8789-658ef91718ee
+
+Bucket:
+
+recepciondemercancia-45977.firebasestorage.app
+
+Package Android:
+
+com.aistudio.matherram.kxvpmr
+
+No crees otro proyecto.
+
+No crees bases de datos adicionales.
+
+No elimines datos existentes.
+
+No reviertas las correcciones de seguridad.
+
+No debilites las reglas para solucionar problemas de permisos.
+
+No sustituyas funcionalidades reales por simulaciones.
+
+Si necesitas introducir estructuras para detectar duplicados, realiza una transición compatible con los registros existentes.
+
+Audita las facturas anteriores para identificar posibles duplicados, pero no las elimines automáticamente.
+
+## 29. PRUEBAS DE ESCANEO Y AUDIO
+
+Comprueba específicamente:
+
+- Lectura de códigos de barras válidos.
+- Lectura de códigos desconocidos.
+- Productos incompatibles.
+- Reproducción inmediata del sonido.
+- Intensidad adecuada.
+- Diferenciación de sonidos.
+- Vibración.
+- Configuración de intensidad.
+- Botón de prueba.
+- Funcionamiento sin conexión.
+- Escaneo repetido intencional.
+- Prevención de detecciones consecutivas accidentales.
+- Lectura rápida de productos diferentes.
+- Liberación de recursos de audio y cámara.
+- Compatibilidad con diferentes dispositivos Android.
+
+Cuando el entorno no permita comprobar físicamente la intensidad del sonido, prepara el APK para realizar dicha prueba en dispositivos reales.
+
+No declares verificada la intensidad sonora física si únicamente realizaste pruebas automatizadas.
+
+## 30. PRUEBAS DE ELIMINACIÓN Y DUPLICADOS
+
+Ejecuta pruebas para:
+
+- Eliminación de factura recién importada.
+- Eliminación por el empleado que la importó.
+- Intento de eliminación sin autorización.
+- Bloqueo cuando la recepción ya inició.
+- Bloqueo con movimientos confirmados.
+- Eliminación e inicio de recepción simultáneos.
+- Reimportación controlada.
+- Duplicados por UUID.
+- Duplicados por identidad comercial.
+- Duplicados por SHA-256.
+- Duplicados entre PDF y XML.
+- Duplicados entre escaneos.
+- Importaciones simultáneas.
+- Reintentos por pérdida de conexión.
+- Facturas legítimas con folios iguales de diferentes proveedores.
+- Conservación del historial.
+- Seguridad de las reglas.
+- Compatibilidad con registros existentes.
+
+## 31. AUDITORÍA VISUAL Y PRUEBAS DE USABILIDAD
+
+Revisa todas las interfaces después de implementar los cambios.
+
+Genera vistas previas o capturas reales cuando el entorno lo permita.
+
+Comprueba:
+
+- Legibilidad.
+- Contraste.
+- Jerarquía visual.
+- Diferenciación entre apartados.
+- Navegación.
+- Consistencia.
+- Accesibilidad.
+- Textos cortados.
+- Componentes superpuestos.
+- Botones ocultos.
+- Formularios.
+- Funcionamiento del teclado.
+- Diferentes tamaños de pantalla.
+- Diferentes tamaños de texto.
+- Facilidad de operación con una mano.
+- Comprensión de los estados.
+- Rapidez de las tareas frecuentes.
+
+Compara visualmente las pantallas entre sí.
+
+Si dos secciones con propósitos diferentes siguen pareciendo prácticamente iguales, vuelve a trabajar su composición.
+
+No consideres concluido el diseño únicamente porque la aplicación compile.
+
+## 32. CRITERIOS DE ACEPTACIÓN
+
+La actualización será satisfactoria cuando:
+
+- MATHERRAM tenga una identidad visual profesional.
+- Las pantallas tengan composiciones diferenciadas según su propósito.
+- La navegación sea intuitiva.
+- La información importante destaque.
+- Se haya eliminado información visual innecesaria.
+- El usuario pueda trabajar con menos pasos.
+- El escáner produzca un sonido fuerte y reconocible.
+- Los sonidos no se reproduzcan accidentalmente de forma repetitiva.
+- La vibración funcione correctamente.
+- Las facturas sin recepción iniciada puedan eliminarse.
+- Las facturas duplicadas sean detectadas.
+- Las operaciones simultáneas estén protegidas.
+- La seguridad permanezca intacta.
+- Las funciones anteriores continúen operando.
+- El rendimiento no se vea perjudicado.
+- No se incorporen nuevos costos innecesarios.
+
+## 33. AUTONOMÍA TOTAL DURANTE EL DESARROLLO
+
+Tienes autorización para realizar los cambios necesarios en:
+
+- Interfaces.
+- Navegación.
+- Componentes.
+- Formularios.
+- Listados.
+- Encabezados.
+- Tipografías.
+- Iconografía.
+- Recursos sonoros.
+- Textos.
+- Flujos de interacción.
+- Arquitectura de presentación.
+- Dependencias gratuitas necesarias.
+- Reglas de seguridad.
+- Mecanismos de validación.
+- Estructuras compatibles de almacenamiento.
+- Pruebas automatizadas.
+
+Puedes consultar internet y descargar documentación, dependencias y recursos gratuitos necesarios sin solicitar autorización constantemente.
+
+No quiero que termines una pantalla y me preguntes si debes continuar con la siguiente.
+
+No quiero que interrumpas el trabajo para solicitar confirmaciones sobre decisiones menores de diseño o implementación.
+
+Toma decisiones profesionales fundamentadas y ejecuta la actualización completa.
+
+Si alguna decisión implica costos, modificación irreversible de datos, exposición de información privada o activación de servicios facturables, no la ejecutes sin autorización.
+
+## 34. ENTREGA FINAL
+
+No te limites a proporcionar recomendaciones, análisis o propuestas.
+
+Implementa directamente los cambios sobre el proyecto existente.
+
+Compila la aplicación.
+
+Ejecuta las pruebas disponibles.
+
+Corrige los problemas detectados.
+
+Genera un nuevo APK.
+
+Entrega un informe final que incluya:
+
+- Pantallas rediseñadas.
+- Problemas de experiencia de usuario corregidos.
+- Información innecesaria retirada de las interfaces.
+- Mejoras de navegación.
+- Recursos externos consultados.
+- Dependencias y recursos descargados.
+- Licencias relevantes.
+- Implementación del sonido del escáner.
+- Configuración de volumen y vibración.
+- Prevención de escaneos repetidos.
+- Eliminación de facturas.
+- Prevención de duplicados.
+- Cambios en Firestore.
+- Cambios en reglas de seguridad.
+- Resultados de pruebas.
+- Configuraciones pendientes.
+- Limitaciones.
+- Pruebas que deban realizarse físicamente.
+
+Quiero que MATHERRAM tenga la calidad visual, sonora, funcional y operativa de un software empresarial comercial desarrollado específicamente para una ferretería.
+
+Comienza la implementación integral y continúa hasta completar todos los apartados que permita el entorno.

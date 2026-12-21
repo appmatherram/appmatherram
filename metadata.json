@@ -1,0 +1,6 @@
+{
+  "name": "Matherram",
+  "description": "Sistema empresarial de recepción, inspección, conteo físico y trazabilidad de mercancía para ferretería MATHERRAM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

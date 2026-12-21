@@ -1,0 +1,1571 @@
+package com.example.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.AdminPanelSettings
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.LockReset
+import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.ThemePreference
+import com.example.data.remote.SupabaseConfig
+import com.example.data.sync.SUPABASE_FREE_DB_LIMIT_BYTES
+import com.example.data.sync.StorageAlertThreshold
+import com.example.domain.model.AccessRequest
+import com.example.domain.model.CatalogSyncPhase
+import com.example.domain.model.UserAccount
+import com.example.domain.model.UserRole
+import com.example.domain.model.UserStatus
+import com.example.domain.model.isStrongEnoughPassword
+import com.example.domain.model.isValidUsernameFormat
+import com.example.domain.model.normalizeUsername
+import com.example.security.FIRESTORE_SAFE_DAILY_READ_BUDGET
+import com.example.security.FIRESTORE_SAFE_DAILY_WRITE_BUDGET
+import com.example.ui.components.ConnectivityBanner
+import com.example.ui.components.HairlineSection
+import com.example.ui.components.MatherramConfirmDialog
+import com.example.ui.components.MatherramPrimaryButton
+import com.example.ui.components.MatherramSecondaryButton
+import com.example.ui.components.MatherramSegmentedControl
+import com.example.ui.components.MatherramTextField
+import com.example.ui.components.MatherramTopBar
+import com.example.ui.components.MatherramUnderlineTabs
+import com.example.ui.components.SectionHeader
+import com.example.ui.components.StatusTag
+import com.example.ui.components.StatusTone
+import com.example.ui.theme.MatherramSpacing
+import com.example.ui.theme.MatherramTheme
+import com.example.ui.viewmodel.CatalogAndSearchViewModel
+import com.example.ui.viewmodel.MainViewModel
+
+@Composable
+fun AccountTeamScreen(
+    account: UserAccount,
+    viewModel: MainViewModel,
+    onSignOutRequested: () -> Unit,
+    modifier: Modifier = Modifier,
+    catalogViewModel: CatalogAndSearchViewModel? = null,
+) {
+    val context = LocalContext.current
+    val ext = MatherramTheme.colors
+    val isAdmin = account.roleEnum.canManageEmployees()
+    val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
+    val prefs by viewModel.localPreferences.collectAsStateWithLifecycle()
+    val settings by viewModel.operationalSettings.collectAsStateWithLifecycle()
+    val allUsers by viewModel.allUsers.collectAsStateWithLifecycle()
+    val accessRequests by viewModel.accessRequests.collectAsStateWithLifecycle()
+    val firestoreUsage by viewModel.firestoreUsageSnapshot.collectAsStateWithLifecycle()
+    val systemHealth by viewModel.systemHealthState.collectAsStateWithLifecycle()
+    val isBackingUpToDrive by viewModel.isBackingUpToDrive.collectAsStateWithLifecycle()
+    val isPruningStorage by viewModel.isPruningStorage.collectAsStateWithLifecycle()
+    val pendingSyncOpsCount by viewModel.pendingSyncOpsCount.collectAsStateWithLifecycle()
+    val syncStatus by catalogViewModel?.catalogSyncStatus?.collectAsStateWithLifecycle()
+        ?: remember { mutableStateOf(com.example.domain.model.CatalogSyncStatus()) }
+    val migrationInspection by catalogViewModel?.migrationInspection?.collectAsStateWithLifecycle()
+        ?: remember { mutableStateOf(null) }
+    val migrationProgress by catalogViewModel?.migrationProgress?.collectAsStateWithLifecycle()
+        ?: remember { mutableStateOf(null) }
+    val isMigratingCatalog by catalogViewModel?.isMigratingCatalog?.collectAsStateWithLifecycle()
+        ?: remember { mutableStateOf(false) }
+
+    LaunchedEffect(isAdmin, isOnline) {
+        if (isAdmin) {
+            viewModel.loadTeamManagementData()
+            viewModel.loadSystemHealthMetrics()
+            if (isOnline && !SupabaseConfig.isConfigured) {
+                catalogViewModel?.inspectCatalogMigration()
+            }
+        }
+    }
+
+    var showEditOwnName by remember { mutableStateOf(false) }
+    var showChangePassword by remember { mutableStateOf(false) }
+    var showCreateEmployeeDialog by remember { mutableStateOf(false) }
+    var editingEmployee by remember { mutableStateOf<UserAccount?>(null) }
+    var resetPasswordEmployee by remember { mutableStateOf<UserAccount?>(null) }
+    var approvingRequest by remember { mutableStateOf<AccessRequest?>(null) }
+    var rejectingRequest by remember { mutableStateOf<AccessRequest?>(null) }
+    var adminSectionTab by remember { mutableStateOf("ACCOUNT") }
+    var teamTab by remember { mutableStateOf("SOLICITUDES") }
+    var showSignOutConfirm by remember { mutableStateOf(false) }
+
+    val pendingRequests = remember(accessRequests) {
+        accessRequests.filter { it.statusEnum == UserStatus.PENDING_AUTHORIZATION }
+    }
+    val activeUsers = remember(allUsers) {
+        allUsers.filter { it.statusEnum == UserStatus.ACTIVE && it.active }
+    }
+    val inactiveUsers = remember(allUsers) {
+        allUsers.filter { !(it.statusEnum == UserStatus.ACTIVE && it.active) }
+    }
+
+    var lockSecondsText by remember(settings.lockDurationSeconds) {
+        mutableStateOf(settings.lockDurationSeconds.toString())
+    }
+    var requirePhoto by remember(settings.requirePhotoOnIncident) {
+        mutableStateOf(settings.requirePhotoOnIncident)
+    }
+    var allowDupOverride by remember(settings.allowAdminDuplicateOverride) {
+        mutableStateOf(settings.allowAdminDuplicateOverride)
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        MatherramTopBar(
+            title = if (isAdmin) "Cuenta y equipo" else "Mi cuenta",
+            subtitle = "@${account.username} · ${account.roleEnum.labelEs}",
+        )
+        ConnectivityBanner(isOnline = isOnline)
+
+        if (isAdmin) {
+            MatherramUnderlineTabs(
+                options = listOf(
+                    "ACCOUNT" to "Mi cuenta",
+                    "TEAM" to if (pendingRequests.isNotEmpty()) "Equipo (${pendingRequests.size})" else "Equipo",
+                    "SYSTEM" to "Sistema",
+                ),
+                selectedKey = adminSectionTab,
+                onSelect = { adminSectionTab = it },
+            )
+        }
+
+        val activeSection = if (isAdmin) adminSectionTab else "ACCOUNT"
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(top = MatherramSpacing.sm, bottom = MatherramSpacing.xl),
+            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+        ) {
+            if (account.mustChangePassword) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = MatherramSpacing.md)
+                            .clip(MaterialTheme.shapes.medium)
+                            .background(ext.statusReviewSurface)
+                            .padding(MatherramSpacing.md),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WarningAmber,
+                            contentDescription = null,
+                            tint = ext.statusReview,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Contraseña temporal",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = ext.statusReview,
+                            )
+                            Text(
+                                text = "Cambia tu contraseña para proteger tu cuenta.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        TextButton(onClick = { showChangePassword = true }) {
+                            Text("Cambiar", color = ext.brandRed)
+                        }
+                    }
+                }
+            }
+
+            if (activeSection == "ACCOUNT") {
+                item {
+                    HairlineSection {
+                        Column(
+                            modifier = Modifier.padding(MatherramSpacing.md),
+                            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                            ) {
+                                val initials = account.displayName
+                                    .split(" ")
+                                    .filter { it.isNotBlank() }
+                                    .take(2)
+                                    .joinToString("") { it.first().uppercase() }
+                                    .ifBlank { account.username.take(2).uppercase() }
+
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(ext.brandRedTint)
+                                        .border(1.dp, ext.brandRed.copy(alpha = 0.25f), RoundedCornerShape(14.dp)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = initials,
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = ext.brandRed,
+                                    )
+                                }
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = account.displayName,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "@${account.username}",
+                                        style = MatherramTheme.opTypography.productCode,
+                                        color = ext.textSecondary,
+                                    )
+                                }
+
+                                IconButton(
+                                    onClick = { showEditOwnName = true },
+                                    modifier = Modifier.minimumInteractiveComponentSize(),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "Editar nombre",
+                                        tint = ext.textSecondary,
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                            ) {
+                                StatusTag(
+                                    label = account.roleEnum.labelEs,
+                                    tone = StatusTone.NEUTRAL,
+                                    icon = if (isAdmin) Icons.Default.AdminPanelSettings else Icons.Default.VerifiedUser,
+                                )
+                                StatusTag(
+                                    label = if (account.active) "Activa" else "Inactiva",
+                                    tone = if (account.active) StatusTone.CORRECT else StatusTone.INCIDENT,
+                                )
+                            }
+
+                            MatherramSecondaryButton(
+                                text = "Cambiar contraseña",
+                                icon = Icons.Default.Key,
+                                enabled = isOnline,
+                                onClick = { showChangePassword = true },
+                                modifier = Modifier.fillMaxWidth(),
+                                testTag = "change_own_password_button",
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    SectionHeader(title = "Apariencia y escáner")
+                    HairlineSection {
+                        Column(
+                            modifier = Modifier.padding(MatherramSpacing.md),
+                            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                        ) {
+                            MatherramSegmentedControl(
+                                options = listOf(
+                                    ThemePreference.SYSTEM.name to "Sistema",
+                                    ThemePreference.LIGHT.name to "Claro",
+                                    ThemePreference.DARK.name to "Oscuro",
+                                ),
+                                selectedKey = prefs.themePreference.name,
+                                onSelect = { key -> viewModel.setThemePreference(ThemePreference.fromRaw(key)) },
+                            )
+                            HorizontalDivider(color = ext.divider)
+                            PreferenceSwitchRow(
+                                title = "Sonido al escanear",
+                                subtitle = "Tono corto al leer un código.",
+                                checked = prefs.scannerBeepEnabled,
+                                onCheckedChange = { viewModel.setScannerBeep(it) },
+                            )
+                            HorizontalDivider(color = ext.divider)
+                            PreferenceSwitchRow(
+                                title = "Vibración",
+                                subtitle = "Confirmación táctil al escanear.",
+                                checked = prefs.scannerHapticsEnabled,
+                                onCheckedChange = { viewModel.setScannerHaptics(it) },
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
+                    ) {
+                        MatherramSecondaryButton(
+                            text = "Cerrar sesión",
+                            icon = Icons.AutoMirrored.Filled.Logout,
+                            destructive = true,
+                            onClick = { showSignOutConfirm = true },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTag = "sign_out_button",
+                        )
+                    }
+                }
+            }
+
+            if (isAdmin && activeSection == "TEAM") {
+                item {
+                    SectionHeader(title = "Equipo (${allUsers.size})")
+                    HairlineSection {
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.sm),
+                            ) {
+                                MatherramPrimaryButton(
+                                    text = "Nuevo empleado",
+                                    icon = Icons.Default.PersonAdd,
+                                    enabled = isOnline,
+                                    accentStyle = true,
+                                    onClick = { showCreateEmployeeDialog = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "admin_create_employee_button",
+                                )
+                            }
+
+                            MatherramUnderlineTabs(
+                                options = listOf(
+                                    "SOLICITUDES" to "Solicitudes (${pendingRequests.size})",
+                                    "ACTIVOS" to "Activos (${activeUsers.size})",
+                                    "INACTIVOS" to "Inactivos (${inactiveUsers.size})",
+                                ),
+                                selectedKey = teamTab,
+                                onSelect = { teamTab = it },
+                            )
+
+                            when (teamTab) {
+                                "SOLICITUDES" -> {
+                                    if (pendingRequests.isEmpty()) {
+                                        Text(
+                                            text = "No hay solicitudes pendientes.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = ext.textSecondary,
+                                            modifier = Modifier.padding(MatherramSpacing.md),
+                                        )
+                                    } else {
+                                        pendingRequests.forEachIndexed { idx, req ->
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.sm),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = req.displayName,
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                        )
+                                                        Text(
+                                                            text = "@${req.username}",
+                                                            style = MatherramTheme.opTypography.productCode,
+                                                            color = ext.textSecondary,
+                                                        )
+                                                    }
+                                                    StatusTag(label = "Pendiente", tone = StatusTone.REVIEW)
+                                                }
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                                                ) {
+                                                    MatherramPrimaryButton(
+                                                        text = "Autorizar",
+                                                        enabled = isOnline,
+                                                        accentStyle = true,
+                                                        onClick = { approvingRequest = req },
+                                                        modifier = Modifier.weight(1f),
+                                                        testTag = "approve_request_${req.username}",
+                                                    )
+                                                    MatherramSecondaryButton(
+                                                        text = "Rechazar",
+                                                        destructive = true,
+                                                        enabled = isOnline,
+                                                        onClick = { rejectingRequest = req },
+                                                        modifier = Modifier.weight(1f),
+                                                        testTag = "reject_request_${req.username}",
+                                                    )
+                                                }
+                                            }
+                                            if (idx < pendingRequests.lastIndex) {
+                                                HorizontalDivider(color = ext.divider)
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    val displayList = if (teamTab == "ACTIVOS") activeUsers else inactiveUsers
+                                    if (displayList.isEmpty()) {
+                                        Text(
+                                            text = if (teamTab == "ACTIVOS") "Sin cuentas activas." else "Sin cuentas inactivas.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = ext.textSecondary,
+                                            modifier = Modifier.padding(MatherramSpacing.md),
+                                        )
+                                    } else {
+                                        displayList.forEachIndexed { idx, emp ->
+                                            val isSelf = emp.userId == account.userId
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.sm),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    Text(
+                                                        text = emp.displayName + if (isSelf) " (Tú)" else "",
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                    )
+                                                    Text(
+                                                        text = "@${emp.username}",
+                                                        style = MatherramTheme.opTypography.productCode,
+                                                        color = ext.textSecondary,
+                                                    )
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                                                        StatusTag(label = emp.roleEnum.labelEs, tone = StatusTone.NEUTRAL)
+                                                        val (stLabel, stTone) = when {
+                                                            emp.statusEnum == UserStatus.REJECTED -> "Rechazado" to StatusTone.INCIDENT
+                                                            emp.statusEnum == UserStatus.SUSPENDED -> "Suspendido" to StatusTone.INCIDENT
+                                                            emp.statusEnum == UserStatus.PENDING_AUTHORIZATION -> "Pendiente" to StatusTone.REVIEW
+                                                            emp.active -> "Activo" to StatusTone.CORRECT
+                                                            else -> "Desactivado" to StatusTone.INCIDENT
+                                                        }
+                                                        StatusTag(label = stLabel, tone = stTone)
+                                                        if (emp.mustChangePassword) {
+                                                            StatusTag(label = "Clave temp.", tone = StatusTone.REVIEW)
+                                                        }
+                                                    }
+                                                }
+                                                if (!isSelf) {
+                                                    IconButton(
+                                                        onClick = { editingEmployee = emp },
+                                                        modifier = Modifier
+                                                            .minimumInteractiveComponentSize()
+                                                            .testTag("edit_employee_${emp.username}"),
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Edit,
+                                                            contentDescription = "Editar a ${emp.displayName}",
+                                                            tint = ext.brandRed,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            if (idx < displayList.lastIndex) {
+                                                HorizontalDivider(color = ext.divider)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isAdmin && activeSection == "SYSTEM") {
+                item {
+                    SectionHeader(title = "Reglas de almacén")
+                    HairlineSection {
+                        Column(
+                            modifier = Modifier.padding(MatherramSpacing.md),
+                            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                        ) {
+                            MatherramTextField(
+                                value = lockSecondsText,
+                                onValueChange = { s -> lockSecondsText = s.filter(Char::isDigit) },
+                                label = "Tiempo de reserva (seg., 60–1800)",
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            )
+                            PreferenceSwitchRow(
+                                title = "Pedir foto en diferencias",
+                                subtitle = "Solicita evidencia cuando falten o sobren piezas.",
+                                checked = requirePhoto,
+                                onCheckedChange = { requirePhoto = it },
+                            )
+                            HorizontalDivider(color = ext.divider)
+                            PreferenceSwitchRow(
+                                title = "Permitir facturas repetidas",
+                                subtitle = "Deja registrar una factura duplicada anotando motivo.",
+                                checked = allowDupOverride,
+                                onCheckedChange = { allowDupOverride = it },
+                            )
+                            MatherramPrimaryButton(
+                                text = "Guardar reglas",
+                                icon = Icons.Default.Save,
+                                accentStyle = false,
+                                enabled = isOnline,
+                                onClick = {
+                                    val secs = (lockSecondsText.toLongOrNull() ?: 300L).coerceIn(60L, 1800L)
+                                    viewModel.updateWarehouseSettings(secs, requirePhoto, allowDupOverride)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                testTag = "save_warehouse_settings_button",
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    SectionHeader(
+                        title = "Almacenamiento y respaldos",
+                        actionLabel = if (!systemHealth.isLoading) "Refrescar" else null,
+                        onActionClick = { viewModel.loadSystemHealthMetrics(force = true) },
+                    )
+                    HairlineSection {
+                        Column(
+                            modifier = Modifier.padding(MatherramSpacing.md),
+                            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Estado del servidor",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                StatusTag(
+                                    label = when {
+                                        systemHealth.isServerPaused -> "Pausado"
+                                        systemHealth.isSupabaseConfigured -> "Activo"
+                                        else -> "Firebase"
+                                    },
+                                    tone = when {
+                                        systemHealth.isServerPaused -> StatusTone.REVIEW
+                                        systemHealth.isSupabaseConfigured -> StatusTone.CORRECT
+                                        else -> StatusTone.NEUTRAL
+                                    },
+                                    icon = Icons.Default.CloudDone,
+                                )
+                            }
+
+                            if (systemHealth.isServerPaused) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(ext.statusReviewSurface)
+                                        .padding(MatherramSpacing.sm),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.WarningAmber,
+                                        contentDescription = null,
+                                        tint = ext.statusReview,
+                                    )
+                                    Text(
+                                        text = "El servidor estuvo inactivo y se pausó. Puedes reactivarlo en Supabase.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = ext.divider)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Base de datos (${formatBytesAdmin(SUPABASE_FREE_DB_LIMIT_BYTES)})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                val thresholdTone = when (systemHealth.dbThreshold) {
+                                    StorageAlertThreshold.CRITICAL_95 -> StatusTone.INCIDENT
+                                    StorageAlertThreshold.HIGH_85,
+                                    StorageAlertThreshold.WARNING_70,
+                                    -> StatusTone.REVIEW
+                                    StorageAlertThreshold.NORMAL -> StatusTone.CORRECT
+                                }
+                                StatusTag(
+                                    label = systemHealth.dbThreshold.labelEs,
+                                    tone = thresholdTone,
+                                )
+                            }
+                            if (systemHealth.dbUsedBytes != null) {
+                                val pctInt = (systemHealth.dbUsagePercent * 100f).toInt()
+                                LinearProgressIndicator(
+                                    progress = { systemHealth.dbUsagePercent },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = when (systemHealth.dbThreshold) {
+                                        StorageAlertThreshold.CRITICAL_95 -> ext.statusIncident
+                                        StorageAlertThreshold.HIGH_85,
+                                        StorageAlertThreshold.WARNING_70,
+                                        -> ext.statusReview
+                                        StorageAlertThreshold.NORMAL -> ext.brandRed
+                                    },
+                                )
+                                Text(
+                                    text = "${formatBytesAdmin(systemHealth.dbUsedBytes!!)} de ${formatBytesAdmin(systemHealth.dbLimitBytes)} usados ($pctInt%)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.textSecondary,
+                                )
+                            } else {
+                                Text(
+                                    text = systemHealth.errorMessage ?: "Sin datos de uso por ahora.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.textSecondary,
+                                )
+                            }
+
+                            HorizontalDivider(color = ext.divider)
+
+                            Text(
+                                text = "Google Drive",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            if (systemHealth.isDriveConfigured && systemHealth.driveUsedBytes != null && systemHealth.driveLimitBytes != null) {
+                                LinearProgressIndicator(
+                                    progress = { systemHealth.driveUsagePercent },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = ext.brandRed,
+                                )
+                                Text(
+                                    text = "Usado: ${formatBytesAdmin(systemHealth.driveUsedBytes!!)} de ${formatBytesAdmin(systemHealth.driveLimitBytes!!)} · Libre: ${formatBytesAdmin(systemHealth.driveAvailableBytes ?: 0L)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.textSecondary,
+                                )
+                            } else {
+                                Text(
+                                    text = "Conecta Google Drive para ver el espacio disponible.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.textSecondary,
+                                )
+                            }
+
+                            HorizontalDivider(color = ext.divider)
+
+                            Text(
+                                text = "En este teléfono: ${formatBytesAdmin(systemHealth.sqliteDbBytes)} de catálogo · ${formatBytesAdmin(systemHealth.driveLocalCacheBytes)} en caché",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.textSecondary,
+                            )
+                            Text(
+                                text = "Pendientes por subir: $pendingSyncOpsCount",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (pendingSyncOpsCount > 0) ext.statusReview else ext.textSecondary,
+                            )
+                            val backupSummary = if (!systemHealth.lastBackupFileName.isNullOrBlank()) {
+                                "Último respaldo: ${systemHealth.lastBackupFileName} (${systemHealth.lastBackupCreatedAt.orEmpty().take(16).replace('T', ' ')})"
+                            } else {
+                                "Aún no hay respaldos en Drive."
+                            }
+                            Text(
+                                text = backupSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.textSecondary,
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                            ) {
+                                MatherramPrimaryButton(
+                                    text = if (isBackingUpToDrive) "Respaldando…" else "Respaldar",
+                                    icon = Icons.Default.CloudUpload,
+                                    accentStyle = true,
+                                    loading = isBackingUpToDrive,
+                                    enabled = isOnline && !isBackingUpToDrive && SupabaseConfig.isConfigured,
+                                    onClick = { viewModel.createBackupInDrive() },
+                                    modifier = Modifier.weight(1f),
+                                    testTag = "admin_backup_drive_button",
+                                )
+                                MatherramSecondaryButton(
+                                    text = "Subir cola ($pendingSyncOpsCount)",
+                                    icon = Icons.Default.Sync,
+                                    enabled = isOnline,
+                                    onClick = { viewModel.triggerManualSyncNow() },
+                                    modifier = Modifier.weight(1f),
+                                    testTag = "admin_sync_queue_button",
+                                )
+                            }
+                            if (SupabaseConfig.isConfigured) {
+                                MatherramSecondaryButton(
+                                    text = if (isPruningStorage) "Limpiando…" else "Limpiar temporales",
+                                    icon = Icons.Default.DeleteSweep,
+                                    enabled = isOnline && !isPruningStorage,
+                                    onClick = { viewModel.pruneDatabaseStorage() },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "admin_prune_storage_button",
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    if (SupabaseConfig.isConfigured) {
+                        SectionHeader(title = "Catálogo en este equipo")
+                        HairlineSection {
+                            Column(
+                                modifier = Modifier.padding(MatherramSpacing.md),
+                                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                            ) {
+                                val versionLabel = when {
+                                    systemHealth.catalogVersion > 0L -> "v${systemHealth.catalogVersion}"
+                                    syncStatus.manifestVersion > 0L -> "v${syncStatus.manifestVersion}"
+                                    else -> "Inicial"
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "${syncStatus.localProductCount} productos ($versionLabel)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    StatusTag(
+                                        label = when (syncStatus.phase) {
+                                            CatalogSyncPhase.UPDATING -> "Actualizando…"
+                                            CatalogSyncPhase.ERROR -> "Con aviso"
+                                            CatalogSyncPhase.UP_TO_DATE -> "Al día"
+                                            CatalogSyncPhase.OFFLINE_LOCAL -> "Sin red"
+                                            CatalogSyncPhase.IDLE -> if (syncStatus.localProductCount > 0) "Listo" else "Pendiente"
+                                        },
+                                        tone = when (syncStatus.phase) {
+                                            CatalogSyncPhase.ERROR,
+                                            CatalogSyncPhase.OFFLINE_LOCAL,
+                                            -> StatusTone.REVIEW
+                                            CatalogSyncPhase.UPDATING -> StatusTone.NEUTRAL
+                                            CatalogSyncPhase.UP_TO_DATE -> StatusTone.CORRECT
+                                            CatalogSyncPhase.IDLE -> if (syncStatus.localProductCount > 0) StatusTone.CORRECT else StatusTone.NEUTRAL
+                                        },
+                                        icon = Icons.Default.CloudDone,
+                                    )
+                                }
+                                Text(
+                                    text = "Las búsquedas y el escáner funcionan rápido desde este equipo.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.textSecondary,
+                                )
+                                if (catalogViewModel != null) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                                    ) {
+                                        MatherramPrimaryButton(
+                                            text = if (syncStatus.phase == CatalogSyncPhase.UPDATING) "Sincronizando…" else "Sincronizar cambios",
+                                            icon = Icons.Default.Sync,
+                                            accentStyle = false,
+                                            enabled = isOnline && syncStatus.phase != CatalogSyncPhase.UPDATING,
+                                            onClick = { catalogViewModel.syncCatalogIncrementalNow(forceFull = false) },
+                                            modifier = Modifier.weight(1f),
+                                            testTag = "admin_sync_chunks_now_button",
+                                        )
+                                        MatherramSecondaryButton(
+                                            text = "Recarga total",
+                                            icon = Icons.Default.Refresh,
+                                            enabled = isOnline && syncStatus.phase != CatalogSyncPhase.UPDATING,
+                                            onClick = { catalogViewModel.syncCatalogIncrementalNow(forceFull = true) },
+                                            modifier = Modifier.weight(1f),
+                                            testTag = "admin_resync_full_catalog_button",
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        SectionHeader(
+                            title = "Cuota de Firestore y catálogo",
+                            actionLabel = if (isOnline) "Refrescar" else null,
+                            onActionClick = { catalogViewModel?.inspectCatalogMigration() },
+                        )
+                        HairlineSection {
+                            Column(
+                                modifier = Modifier.padding(MatherramSpacing.md),
+                                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                            ) {
+                                val inspection = migrationInspection
+                                val versionLabel = when {
+                                    inspection != null && inspection.manifestExists -> "v${inspection.publishedVersion}"
+                                    syncStatus.manifestVersion > 0L -> "v${syncStatus.manifestVersion}"
+                                    else -> "Pendiente"
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Manifiesto: $versionLabel",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    StatusTag(
+                                        label = when {
+                                            isMigratingCatalog -> "Migrando…"
+                                            inspection?.migrationStatus == "PAUSED_QUOTA" -> "Pausado"
+                                            inspection?.manifestExists == true -> "Activo (${inspection.remoteManifestChunks})"
+                                            syncStatus.manifestVersion > 0L -> "Activo (${syncStatus.totalChunksCount})"
+                                            else -> "Sin bloques"
+                                        },
+                                        tone = when {
+                                            inspection?.migrationStatus == "PAUSED_QUOTA" -> StatusTone.REVIEW
+                                            inspection?.manifestExists == true || syncStatus.manifestVersion > 0L -> StatusTone.CORRECT
+                                            else -> StatusTone.NEUTRAL
+                                        },
+                                        icon = Icons.Default.CloudDone,
+                                    )
+                                }
+
+                                Text(
+                                    text = "Local: ${syncStatus.localProductCount} · Remoto: ${inspection?.remoteManifestProducts ?: syncStatus.localProductCount}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.textSecondary,
+                                )
+
+                                val progressState = migrationProgress
+                                if (isMigratingCatalog || progressState != null) {
+                                    val pct = if (progressState != null && progressState.estimatedTotalProducts > 0) {
+                                        (progressState.processedProducts.toFloat() / progressState.estimatedTotalProducts.toFloat()).coerceIn(0f, 1f)
+                                    } else 0f
+                                    LinearProgressIndicator(
+                                        progress = { pct },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        color = ext.brandRed,
+                                    )
+                                    if (progressState != null) {
+                                        Text(
+                                            text = progressState.phaseLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ext.textSecondary,
+                                        )
+                                    }
+                                }
+
+                                if (catalogViewModel != null) {
+                                    val needsResume = inspection?.migrationStatus in listOf("IN_PROGRESS", "PAUSED_QUOTA")
+                                    val needsInitial = inspection == null || !inspection.manifestExists || needsResume
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                                    ) {
+                                        if (needsInitial) {
+                                            MatherramPrimaryButton(
+                                                text = if (needsResume) "Reanudar" else "Preparar catálogo",
+                                                icon = Icons.Default.Sync,
+                                                accentStyle = true,
+                                                enabled = isOnline && !isMigratingCatalog,
+                                                onClick = { catalogViewModel.startOrResumeCatalogMigration() },
+                                                modifier = Modifier.weight(1f),
+                                                testTag = "admin_migrate_catalog_chunks_button",
+                                            )
+                                        } else {
+                                            MatherramPrimaryButton(
+                                                text = if (syncStatus.phase == CatalogSyncPhase.UPDATING) "Sincronizando…" else "Sincronizar bloques",
+                                                icon = Icons.Default.Refresh,
+                                                accentStyle = false,
+                                                enabled = isOnline && !isMigratingCatalog,
+                                                onClick = { catalogViewModel.syncCatalogIncrementalNow(forceFull = true) },
+                                                modifier = Modifier.weight(1f),
+                                                testTag = "admin_sync_chunks_now_button",
+                                            )
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = ext.divider)
+
+                                Text(
+                                    text = "Lecturas: ${firestoreUsage.readsRequested}/$FIRESTORE_SAFE_DAILY_READ_BUDGET · Escrituras: ${firestoreUsage.writesRequested}/$FIRESTORE_SAFE_DAILY_WRITE_BUDGET",
+                                    style = MatherramTheme.opTypography.tableNumber,
+                                    color = if (firestoreUsage.readsRequested > FIRESTORE_SAFE_DAILY_READ_BUDGET ||
+                                        firestoreUsage.writesRequested > FIRESTORE_SAFE_DAILY_WRITE_BUDGET
+                                    ) ext.statusIncident else MaterialTheme.colorScheme.onSurface,
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                                ) {
+                                    MatherramSecondaryButton(
+                                        text = "Reiniciar",
+                                        icon = Icons.Default.RestartAlt,
+                                        onClick = { viewModel.resetFirestoreSessionDiagnostics() },
+                                        modifier = Modifier.weight(1f),
+                                        testTag = "reset_firestore_diagnostics_button",
+                                    )
+                                    MatherramSecondaryButton(
+                                        text = "Abrir Firebase",
+                                        icon = Icons.Default.OpenInNew,
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(
+                                                    Intent(
+                                                        Intent.ACTION_VIEW,
+                                                        Uri.parse("https://console.firebase.google.com/project/recepciondemercancia-45977/firestore/usage"),
+                                                    ),
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        testTag = "open_firebase_usage_console_button",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showEditOwnName) {
+        var name by remember { mutableStateOf(account.displayName) }
+        AlertDialog(
+            onDismissRequest = { showEditOwnName = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Editar nombre", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                MatherramTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = "Nombre completo",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = name.trim().length >= 2,
+                    onClick = {
+                        viewModel.updateOwnName(name.trim())
+                        showEditOwnName = false
+                    },
+                ) { Text("Guardar", color = ext.brandRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditOwnName = false }) { Text("Cancelar") }
+            },
+        )
+    }
+
+    if (showChangePassword) {
+        var currentPwd by remember { mutableStateOf("") }
+        var newPwd by remember { mutableStateOf("") }
+        var confirmNewPwd by remember { mutableStateOf("") }
+        val matches = newPwd == confirmNewPwd && confirmNewPwd.isNotBlank()
+        val canSubmit = currentPwd.isNotBlank() && isStrongEnoughPassword(newPwd) && matches
+
+        AlertDialog(
+            onDismissRequest = { showChangePassword = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Cambiar contraseña", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "Usa mínimo 8 caracteres con letras y números.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary,
+                    )
+                    MatherramTextField(
+                        value = currentPwd,
+                        onValueChange = { currentPwd = it },
+                        label = "Contraseña actual",
+                        isPassword = true,
+                        testTag = "own_current_password_input",
+                    )
+                    MatherramTextField(
+                        value = newPwd,
+                        onValueChange = { newPwd = it },
+                        label = "Nueva contraseña",
+                        isPassword = true,
+                        testTag = "own_new_password_input",
+                    )
+                    MatherramTextField(
+                        value = confirmNewPwd,
+                        onValueChange = { confirmNewPwd = it },
+                        label = "Repetir contraseña",
+                        isPassword = true,
+                        isError = confirmNewPwd.isNotEmpty() && !matches,
+                        testTag = "own_confirm_password_input",
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = canSubmit && isOnline,
+                    onClick = {
+                        viewModel.changeOwnPassword(
+                            currentPassword = currentPwd,
+                            newPassword = newPwd,
+                            onSuccess = { showChangePassword = false },
+                        )
+                    },
+                    modifier = Modifier.testTag("own_password_save_button"),
+                ) { Text("Actualizar", color = ext.brandRed) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showChangePassword = false }) { Text("Cancelar") }
+            },
+        )
+    }
+
+    if (showCreateEmployeeDialog) {
+        var displayName by remember { mutableStateOf("") }
+        var username by remember { mutableStateOf("") }
+        var tempPassword by remember { mutableStateOf("") }
+        var selectedRole by remember { mutableStateOf(UserRole.EMPLOYEE) }
+        var isCreating by remember { mutableStateOf(false) }
+        var createError by remember { mutableStateOf<String?>(null) }
+
+        val cleanUser = normalizeUsername(username)
+        val validCreate = displayName.trim().length >= 2 &&
+            isValidUsernameFormat(cleanUser) &&
+            isStrongEnoughPassword(tempPassword)
+
+        AlertDialog(
+            onDismissRequest = { if (!isCreating) showCreateEmployeeDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Nuevo empleado", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "Entrará con este usuario y contraseña temporal.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary,
+                    )
+                    if (!createError.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.errorContainer)
+                                .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs),
+                        ) {
+                            Text(
+                                text = createError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                    MatherramTextField(
+                        value = displayName,
+                        onValueChange = { displayName = it; createError = null },
+                        label = "Nombre completo *",
+                        enabled = !isCreating,
+                        testTag = "create_emp_name_input",
+                    )
+                    MatherramTextField(
+                        value = username,
+                        onValueChange = { username = it.replace(" ", "").lowercase(); createError = null },
+                        label = "Usuario *",
+                        prefixText = "@",
+                        placeholder = "ej. m.garcia",
+                        enabled = !isCreating,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.None,
+                            autoCorrectEnabled = false,
+                            keyboardType = KeyboardType.Ascii,
+                        ),
+                        testTag = "create_emp_username_input",
+                    )
+                    MatherramTextField(
+                        value = tempPassword,
+                        onValueChange = { tempPassword = it; createError = null },
+                        label = "Contraseña temporal (mín. 8) *",
+                        isPassword = true,
+                        enabled = !isCreating,
+                        testTag = "create_emp_password_input",
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "Rol",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ext.textSecondary,
+                    )
+                    MatherramSegmentedControl(
+                        options = UserRole.entries.map { it.name to it.labelEs },
+                        selectedKey = selectedRole.name,
+                        onSelect = { selectedRole = UserRole.fromRaw(it) },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = validCreate && isOnline && !isCreating,
+                    onClick = {
+                        isCreating = true
+                        createError = null
+                        viewModel.createEmployee(
+                            context = context,
+                            username = cleanUser,
+                            displayName = displayName.trim(),
+                            role = selectedRole,
+                            temporaryPassword = tempPassword,
+                            onResult = { ok, errMsg ->
+                                isCreating = false
+                                if (ok) {
+                                    showCreateEmployeeDialog = false
+                                } else {
+                                    createError = errMsg ?: "No se pudo crear la cuenta."
+                                }
+                            },
+                        )
+                    },
+                    modifier = Modifier.testTag("create_emp_submit_button"),
+                ) { Text(if (isCreating) "Creando…" else "Crear", color = ext.brandRed) }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isCreating,
+                    onClick = { showCreateEmployeeDialog = false },
+                ) { Text("Cancelar") }
+            },
+        )
+    }
+
+    val empToEdit = editingEmployee
+    if (empToEdit != null) {
+        var name by remember(empToEdit.userId) { mutableStateOf(empToEdit.displayName) }
+        var role by remember(empToEdit.userId) { mutableStateOf(empToEdit.roleEnum) }
+        var active by remember(empToEdit.userId) { mutableStateOf(empToEdit.active) }
+        var isSaving by remember(empToEdit.userId) { mutableStateOf(false) }
+        var editError by remember(empToEdit.userId) { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { if (!isSaving) editingEmployee = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Editar empleado", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "@${empToEdit.username}",
+                        style = MatherramTheme.opTypography.productCode,
+                        color = ext.textSecondary,
+                    )
+                    if (!editError.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.errorContainer)
+                                .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs),
+                        ) {
+                            Text(
+                                text = editError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                    MatherramTextField(
+                        value = name,
+                        onValueChange = { name = it; editError = null },
+                        label = "Nombre completo",
+                        enabled = !isSaving,
+                    )
+                    Text(
+                        text = "Rol",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ext.textSecondary,
+                    )
+                    MatherramSegmentedControl(
+                        options = UserRole.entries.map { it.name to it.labelEs },
+                        selectedKey = role.name,
+                        onSelect = { if (!isSaving) { role = UserRole.fromRaw(it); editError = null } },
+                    )
+                    PreferenceSwitchRow(
+                        title = "Cuenta activa",
+                        subtitle = "Desactívala para suspender su acceso.",
+                        checked = active,
+                        onCheckedChange = { if (!isSaving) { active = it; editError = null } },
+                    )
+                    HorizontalDivider(color = ext.divider)
+                    MatherramSecondaryButton(
+                        text = "Nueva contraseña temporal",
+                        icon = Icons.Default.LockReset,
+                        enabled = isOnline && !isSaving,
+                        onClick = {
+                            editingEmployee = null
+                            resetPasswordEmployee = empToEdit
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "admin_open_reset_pwd_button",
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = name.trim().length >= 2 && isOnline && !isSaving,
+                    onClick = {
+                        isSaving = true
+                        editError = null
+                        viewModel.updateEmployee(
+                            targetUid = empToEdit.userId,
+                            displayName = name.trim(),
+                            role = role,
+                            active = active,
+                        ) { ok, errMsg ->
+                            isSaving = false
+                            if (ok) {
+                                editingEmployee = null
+                            } else {
+                                editError = errMsg ?: "No se pudo actualizar."
+                            }
+                        }
+                    },
+                ) { Text(if (isSaving) "Guardando…" else "Guardar", color = ext.brandRed) }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isSaving,
+                    onClick = { editingEmployee = null },
+                ) { Text("Cancelar") }
+            },
+        )
+    }
+
+    val empToReset = resetPasswordEmployee
+    if (empToReset != null) {
+        var newTempPwd by remember(empToReset.userId) { mutableStateOf("") }
+        var resetting by remember(empToReset.userId) { mutableStateOf(false) }
+        var resetError by remember(empToReset.userId) { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { if (!resetting) resetPasswordEmployee = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Restablecer clave", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "Asigna una clave temporal para @${empToReset.username}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary,
+                    )
+                    if (!resetError.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.errorContainer)
+                                .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs),
+                        ) {
+                            Text(
+                                text = resetError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                    MatherramTextField(
+                        value = newTempPwd,
+                        onValueChange = { newTempPwd = it; resetError = null },
+                        label = "Clave temporal (mín. 8 caract.)",
+                        isPassword = true,
+                        enabled = !resetting,
+                        testTag = "admin_reset_pwd_input",
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isStrongEnoughPassword(newTempPwd) && isOnline && !resetting,
+                    onClick = {
+                        resetting = true
+                        resetError = null
+                        viewModel.adminResetEmployeePassword(
+                            targetUid = empToReset.userId,
+                            newTemporaryPassword = newTempPwd,
+                            onDone = { success, errMsg ->
+                                resetting = false
+                                if (success) {
+                                    resetPasswordEmployee = null
+                                } else {
+                                    resetError = errMsg ?: "No se pudo restablecer."
+                                }
+                            },
+                        )
+                    },
+                    modifier = Modifier.testTag("admin_reset_pwd_confirm"),
+                ) { Text(if (resetting) "Aplicando…" else "Restablecer", color = ext.brandRed) }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !resetting,
+                    onClick = { resetPasswordEmployee = null },
+                ) { Text("Cancelar") }
+            },
+        )
+    }
+
+    if (showSignOutConfirm) {
+        MatherramConfirmDialog(
+            title = "Cerrar sesión",
+            body = "¿Seguro que quieres salir de tu cuenta?",
+            confirmLabel = "Salir",
+            destructive = true,
+            onDismiss = { showSignOutConfirm = false },
+            onConfirm = {
+                showSignOutConfirm = false
+                onSignOutRequested()
+            },
+        )
+    }
+
+    val approveTarget = approvingRequest
+    if (approveTarget != null) {
+        var assignedRole by remember(approveTarget.id) { mutableStateOf(UserRole.EMPLOYEE) }
+        var note by remember(approveTarget.id) { mutableStateOf("") }
+        var isApproving by remember(approveTarget.id) { mutableStateOf(false) }
+        var approveError by remember(approveTarget.id) { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (!isApproving) approvingRequest = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Autorizar acceso", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "${approveTarget.displayName} (@${approveTarget.username})",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    if (!approveError.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.errorContainer)
+                                .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs),
+                        ) {
+                            Text(
+                                text = approveError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Elige el rol:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary,
+                    )
+                    MatherramSegmentedControl(
+                        options = UserRole.entries.map { it.name to it.labelEs },
+                        selectedKey = assignedRole.name,
+                        onSelect = { if (!isApproving) { assignedRole = UserRole.fromRaw(it); approveError = null } },
+                    )
+                    MatherramTextField(
+                        value = note,
+                        onValueChange = { note = it; approveError = null },
+                        label = "Nota (opcional)",
+                        enabled = !isApproving,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isOnline && !isApproving,
+                    onClick = {
+                        isApproving = true
+                        approveError = null
+                        viewModel.approveAccessRequest(approveTarget, assignedRole, note.trim()) { ok, errMsg ->
+                            isApproving = false
+                            if (ok) {
+                                approvingRequest = null
+                            } else {
+                                approveError = errMsg ?: "No se pudo autorizar."
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_approve_request_button"),
+                ) { Text(if (isApproving) "Autorizando…" else "Autorizar", color = ext.brandRed) }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isApproving,
+                    onClick = { approvingRequest = null },
+                ) { Text("Cancelar") }
+            },
+        )
+    }
+
+    val rejectTarget = rejectingRequest
+    if (rejectTarget != null) {
+        var reason by remember(rejectTarget.id) { mutableStateOf("") }
+        var isRejecting by remember(rejectTarget.id) { mutableStateOf(false) }
+        var rejectError by remember(rejectTarget.id) { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (!isRejecting) rejectingRequest = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Rechazar solicitud", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "${rejectTarget.displayName} (@${rejectTarget.username})",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    if (!rejectError.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.errorContainer)
+                                .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs),
+                        ) {
+                            Text(
+                                text = rejectError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                    MatherramTextField(
+                        value = reason,
+                        onValueChange = { reason = it; rejectError = null },
+                        label = "Motivo *",
+                        placeholder = "Ej. No pertenece al equipo",
+                        singleLine = false,
+                        enabled = !isRejecting,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = reason.trim().length >= 4 && isOnline && !isRejecting,
+                    onClick = {
+                        isRejecting = true
+                        rejectError = null
+                        viewModel.rejectAccessRequest(rejectTarget, reason.trim()) { ok, errMsg ->
+                            isRejecting = false
+                            if (ok) {
+                                rejectingRequest = null
+                            } else {
+                                rejectError = errMsg ?: "No se pudo rechazar."
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_reject_request_button"),
+                ) { Text(if (isRejecting) "Rechazando…" else "Rechazar", color = ext.statusIncident) }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isRejecting,
+                    onClick = { rejectingRequest = null },
+                ) { Text("Cancelar") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun PreferenceSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    val ext = MatherramTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = MatherramSpacing.sm),
+        ) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = ext.textSecondary)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private fun formatBytesAdmin(bytes: Long): String {
+    if (bytes <= 0L) return "0 KB"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(java.util.Locale.US, "%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(java.util.Locale.US, "%.2f MB", mb)
+    val gb = mb / 1024.0
+    return String.format(java.util.Locale.US, "%.2f GB", gb)
+}

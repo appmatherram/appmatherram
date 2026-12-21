@@ -1,0 +1,762 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Cuenta interna de empleado de MATHERRAM autenticada por usuario y contraseña con estado de autorización.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "UID de Firebase Auth" },
+        "username": { "type": "string", "description": "Usuario interno de almacén" },
+        "displayName": { "type": "string", "description": "Nombre completo del empleado" },
+        "role": { "type": "string", "enum": ["ADMIN", "SUPERVISOR", "EMPLOYEE"] },
+        "active": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["PENDING_AUTHORIZATION", "ACTIVE", "REJECTED", "SUSPENDED"] },
+        "statusReason": { "type": "string" },
+        "mustChangePassword": { "type": "boolean" },
+        "approvedByUid": { "type": "string" },
+        "approvedByName": { "type": "string" },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "rejectedByUid": { "type": "string" },
+        "rejectedByName": { "type": "string" },
+        "suspendedByUid": { "type": "string" },
+        "suspendedByName": { "type": "string" },
+        "fcmToken": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "displayName", "role", "active", "mustChangePassword", "organizationId", "createdAt", "updatedAt"]
+    },
+    "AccessRequest": {
+      "title": "AccessRequest",
+      "description": "Solicitud pública de acceso pendiente de aprobación administrativa.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "displayName": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING_AUTHORIZATION", "ACTIVE", "REJECTED", "SUSPENDED"] },
+        "decisionReason": { "type": "string" },
+        "reviewedByUid": { "type": "string" },
+        "reviewedByName": { "type": "string" },
+        "assignedRole": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "displayName", "status", "organizationId", "createdAt", "updatedAt"]
+    },
+    "BootstrapLock": {
+      "title": "BootstrapLock",
+      "description": "Bloqueo atómico de un solo uso para el alta del administrador inicial.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "initializedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "organizationId", "initializedAt"]
+    },
+    "MasterProduct": {
+      "title": "MasterProduct",
+      "description": "Catálogo maestro de productos de ferretería MATHERRAM con dos códigos base, equivalencias y tokens indexados.",
+      "type": "object",
+      "properties": {
+        "internalProductId": { "type": "string" },
+        "productName": { "type": "string" },
+        "originalCode1": { "type": "string" },
+        "originalCode2": { "type": "string" },
+        "normalizedCode1": { "type": "string" },
+        "normalizedCode2": { "type": "string" },
+        "identifiedProviderCode": { "type": "string" },
+        "identifiedBarcode": { "type": "string" },
+        "identifiedBarcodeFormat": { "type": "string" },
+        "codeClassificationNote": { "type": "string" },
+        "additionalEquivalences": { "type": "array" },
+        "normalizedAllCodes": { "type": "array" },
+        "searchTokens": { "type": "array" },
+        "unitOfMeasure": { "type": "string" },
+        "presentation": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "active": { "type": "boolean" },
+        "hasCorruptedCode": { "type": "boolean" },
+        "corruptionNote": { "type": "string" },
+        "importBatchId": { "type": "string" },
+        "modificationCount": { "type": "integer" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["internalProductId", "productName", "active", "organizationId", "createdAt", "updatedAt"]
+    },
+    "ProductCodeEntry": {
+      "title": "ProductCodeEntry",
+      "description": "Índice normalizado de códigos individuales de catálogo maestro.",
+      "type": "object",
+      "properties": {
+        "normalizedCode": { "type": "string" },
+        "rawCode": { "type": "string" },
+        "internalProductId": { "type": "string" },
+        "codeKind": { "type": "string" },
+        "barcodeFormat": { "type": "string" },
+        "active": { "type": "boolean" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["normalizedCode", "rawCode", "internalProductId", "organizationId", "updatedAt"]
+    },
+    "ProductModificationLog": {
+      "title": "ProductModificationLog",
+      "description": "Historial de modificaciones sobre productos del catálogo maestro.",
+      "type": "object",
+      "properties": {
+        "internalProductId": { "type": "string" },
+        "action": { "type": "string" },
+        "summary": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorName": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["internalProductId", "action", "summary", "actorUid", "organizationId", "createdAt"]
+    },
+    "InventoryImportBatch": {
+      "title": "InventoryImportBatch",
+      "description": "Registro resumido de cada importación masiva XLSX/XLS/CSV.",
+      "type": "object",
+      "properties": {
+        "fileName": { "type": "string" },
+        "sheetName": { "type": "string" },
+        "fileFormat": { "type": "string" },
+        "totalRowsRead": { "type": "integer" },
+        "validRows": { "type": "integer" },
+        "insertedCount": { "type": "integer" },
+        "updatedCount": { "type": "integer" },
+        "duplicateCount": { "type": "integer" },
+        "conflictCount": { "type": "integer" },
+        "incompleteCount": { "type": "integer" },
+        "needsReviewCount": { "type": "integer" },
+        "importedByUid": { "type": "string" },
+        "importedByName": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fileName", "importedByUid", "organizationId", "createdAt"]
+    },
+    "SupplierProductMapping": {
+      "title": "SupplierProductMapping",
+      "description": "Equivalencia aprendida entre código de proveedor y producto del catálogo maestro.",
+      "type": "object",
+      "properties": {
+        "supplierKey": { "type": "string" },
+        "supplierRfc": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "providerCode": { "type": "string" },
+        "normalizedProviderCode": { "type": "string" },
+        "internalProductId": { "type": "string" },
+        "masterProductName": { "type": "string" },
+        "confirmedByUid": { "type": "string" },
+        "confirmedByName": { "type": "string" },
+        "active": { "type": "boolean" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["supplierKey", "providerCode", "internalProductId", "confirmedByUid", "organizationId", "createdAt"]
+    },
+    "SupplierParsingRule": {
+      "title": "SupplierParsingRule",
+      "description": "Plantilla multi-versión por RFC para extracción tabular local de facturas.",
+      "type": "object",
+      "properties": {
+        "supplierRfc": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "templateId": { "type": "string" },
+        "formatVersion": { "type": "integer" },
+        "codePlacement": { "type": "string" },
+        "separator": { "type": "string" },
+        "codeRegex": { "type": "string" },
+        "codeColumnIndex": { "type": "integer" },
+        "quantityColumnIndex": { "type": "integer" },
+        "unitColumnIndex": { "type": "integer" },
+        "descriptionColumnIndex": { "type": "integer" },
+        "headerMarkers": { "type": "array" },
+        "dateFormatHint": { "type": "string" },
+        "folioMarker": { "type": "string" },
+        "ignoredLineKeywords": { "type": "array" },
+        "layoutSignature": { "type": "string" },
+        "active": { "type": "boolean" },
+        "prefersXmlNoIdentificacion": { "type": "boolean" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["supplierRfc", "supplierName", "updatedByUid", "organizationId", "updatedAt"]
+    },
+    "BarcodeMapping": {
+      "title": "BarcodeMapping",
+      "description": "Equivalencia verificada entre código de barras comercial y código interno de factura.",
+      "type": "object",
+      "properties": {
+        "barcode": { "type": "string" },
+        "barcodeFormat": { "type": "string" },
+        "internalCode": { "type": "string" },
+        "internalProductId": { "type": "string" },
+        "productDescription": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "supplierRfc": { "type": "string" },
+        "unitOfMeasure": { "type": "string" },
+        "presentation": { "type": "string" },
+        "verifiedByUid": { "type": "string" },
+        "verifiedByName": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["barcode", "internalCode", "productDescription", "verifiedByUid", "verifiedByName", "organizationId", "createdAt", "updatedAt"]
+    },
+    "Invoice": {
+      "title": "Invoice",
+      "description": "Factura y recepción de mercancía con soporte XML/PDF/Escáner, movimientos parciales y control de cierre.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string" },
+        "folio": { "type": "string" },
+        "serie": { "type": "string" },
+        "supplierName": { "type": "string" },
+        "supplierRfc": { "type": "string" },
+        "invoiceDate": { "type": "string" },
+        "fiscalUuid": { "type": "string" },
+        "sourceType": { "type": "string", "enum": ["PDF", "XML_CFDI", "CAMERA_SCAN", "PDF_AND_XML"] },
+        "fileSha256": { "type": "string" },
+        "xmlSha256": { "type": "string" },
+        "pdfFileName": { "type": "string" },
+        "xmlFileName": { "type": "string" },
+        "localPdfPath": { "type": "string" },
+        "storagePdfPath": { "type": "string" },
+        "storageXmlPath": { "type": "string" },
+        "importAuditSummary": { "type": "string" },
+        "pageCount": { "type": "integer" },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING_VALIDATION", "PENDING_RECEPTION", "IN_PROGRESS", "PENDING_CLOSURE", "CLOSED_CLEAN", "CLOSED_WITH_INCIDENTS", "CANCELLED"]
+        },
+        "totalCodes": { "type": "integer" },
+        "totalExpectedPieces": { "type": "integer" },
+        "reviewedCodes": { "type": "integer" },
+        "partialCodes": { "type": "integer" },
+        "correctCodes": { "type": "integer" },
+        "shortageCodes": { "type": "integer" },
+        "overageCodes": { "type": "integer" },
+        "discrepancyCodes": { "type": "integer" },
+        "pendingCodes": { "type": "integer" },
+        "totalReceivedPieces": { "type": "integer" },
+        "totalShortagePieces": { "type": "integer" },
+        "totalOveragePieces": { "type": "integer" },
+        "totalShelfPieces": { "type": "integer" },
+        "totalWarehousePieces": { "type": "integer" },
+        "movementCount": { "type": "integer" },
+        "participantUids": { "type": "array" },
+        "participantNames": { "type": "array" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "closedAt": { "type": "string", "format": "date-time" },
+        "closedByUid": { "type": "string" },
+        "closedByName": { "type": "string" },
+        "closureNotes": { "type": "string" },
+        "reopenCount": { "type": "integer" },
+        "createdByUid": { "type": "string" },
+        "createdByName": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "folio", "supplierName", "invoiceDate", "fileSha256", "status", "totalCodes", "totalExpectedPieces", "reviewedCodes", "pendingCodes", "totalReceivedPieces", "totalShelfPieces", "totalWarehousePieces", "participantUids", "participantNames", "createdByUid", "createdByName", "createdAt", "updatedAt"]
+    },
+    "InvoiceItem": {
+      "title": "InvoiceItem",
+      "description": "Partida individual de factura con asociación al catálogo maestro, conversión de unidades y totales acumulados.",
+      "type": "object",
+      "properties": {
+        "invoiceId": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "lineNumber": { "type": "integer" },
+        "sourcePage": { "type": "integer" },
+        "productCode": { "type": "string" },
+        "alternativeCodes": { "type": "array" },
+        "scannedBarcode": { "type": "string" },
+        "satClaveProdServ": { "type": "string" },
+        "satClaveUnidad": { "type": "string" },
+        "description": { "type": "string" },
+        "unitOfMeasure": { "type": "string" },
+        "originalInvoiceQuantity": { "type": "integer" },
+        "originalInvoiceUnit": { "type": "string" },
+        "conversionFactor": { "type": "integer" },
+        "conversionValidatedByUid": { "type": "string" },
+        "conversionValidatedByName": { "type": "string" },
+        "expectedQuantity": { "type": "integer" },
+        "doubtfulData": { "type": "boolean" },
+        "doubtfulReason": { "type": "string" },
+        "consolidatedCount": { "type": "integer" },
+        "internalProductId": { "type": "string" },
+        "matchedProductName": { "type": "string" },
+        "catalogCode1": { "type": "string" },
+        "catalogCode2": { "type": "string" },
+        "associationStatus": { "type": "string" },
+        "associationJustification": { "type": "string" },
+        "associationOverrideByUid": { "type": "string" },
+        "associationOverrideByName": { "type": "string" },
+        "associationOverrideReason": { "type": "string" },
+        "excludedNonInventory": { "type": "boolean" },
+        "exclusionReason": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "IN_REVIEW", "PARTIAL", "EXACT", "DISCREPANCY"] },
+        "receivedQuantity": { "type": "integer" },
+        "shelfQuantity": { "type": "integer" },
+        "warehouseQuantity": { "type": "integer" },
+        "difference": { "type": "integer" },
+        "movementCount": { "type": "integer" },
+        "zeroConfirmed": { "type": "boolean" },
+        "countedByUid": { "type": "string" },
+        "countedByName": { "type": "string" },
+        "countedAt": { "type": "string", "format": "date-time" },
+        "observations": { "type": "string" },
+        "evidencePhotoUri": { "type": "string" },
+        "warehouseSummary": { "type": "string" },
+        "lockedByUid": { "type": "string" },
+        "lockedByName": { "type": "string" },
+        "lockSessionId": { "type": "string" },
+        "lockExpiresAtEpochMs": { "type": "integer" },
+        "lastOperationId": { "type": "string" },
+        "version": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["invoiceId", "organizationId", "lineNumber", "sourcePage", "productCode", "description", "expectedQuantity", "status", "version", "createdAt", "updatedAt"]
+    },
+    "ReceptionMovement": {
+      "title": "ReceptionMovement",
+      "description": "Movimiento individual append-only de recepción parcial o total con distribución por bodegas M1..M1000.",
+      "type": "object",
+      "properties": {
+        "operationId": { "type": "string" },
+        "invoiceId": { "type": "string" },
+        "invoiceFolio": { "type": "string" },
+        "itemId": { "type": "string" },
+        "internalProductId": { "type": "string" },
+        "providerCode": { "type": "string" },
+        "catalogCode1": { "type": "string" },
+        "catalogCode2": { "type": "string" },
+        "invoiceDescription": { "type": "string" },
+        "masterProductName": { "type": "string" },
+        "expectedInvoiceQuantity": { "type": "integer" },
+        "receivedQuantity": { "type": "integer" },
+        "shelfQuantity": { "type": "integer" },
+        "warehouseQuantity": { "type": "integer" },
+        "allocations": { "type": "array" },
+        "warehouseIds": { "type": "array" },
+        "evidencePhotoIds": { "type": "array" },
+        "boxOrLotId": { "type": "string" },
+        "employeeUid": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "receivedAtDeviceMs": { "type": "integer" },
+        "accommodatedAtDeviceMs": { "type": "integer" },
+        "recordType": { "type": "string", "enum": ["PARTIAL_RECEPTION", "AUTHORIZED_CORRECTION", "NO_ARRIVAL_CONFIRMATION"] },
+        "observations": { "type": "string" },
+        "authorizedByUid": { "type": "string" },
+        "authorizedByName": { "type": "string" },
+        "status": { "type": "string", "enum": ["CONFIRMED", "SUPERSEDED"] },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["operationId", "invoiceId", "itemId", "employeeUid", "receivedQuantity", "shelfQuantity", "warehouseQuantity", "allocations", "recordType", "status", "organizationId", "createdAt"]
+    },
+    "ReceptionParticipant": {
+      "title": "ReceptionParticipant",
+      "description": "Estado de participación de cada empleado en una factura abierta.",
+      "type": "object",
+      "properties": {
+        "invoiceId": { "type": "string" },
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "role": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "FINISHED", "REACTIVATED", "RESOLVED_BY_SUPERVISOR"] },
+        "movementCount": { "type": "integer" },
+        "distinctItemsCount": { "type": "integer" },
+        "totalReceivedPieces": { "type": "integer" },
+        "totalShelfPieces": { "type": "integer" },
+        "totalWarehousePieces": { "type": "integer" },
+        "resolvedByUid": { "type": "string" },
+        "resolvedByName": { "type": "string" },
+        "resolutionNote": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "finishedAt": { "type": "string", "format": "date-time" },
+        "reactivatedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["invoiceId", "userId", "displayName", "status", "organizationId"]
+    },
+    "PhysicalLotReservation": {
+      "title": "PhysicalLotReservation",
+      "description": "Control anti-duplicado de cajas o lotes físicos por partida.",
+      "type": "object",
+      "properties": {
+        "invoiceId": { "type": "string" },
+        "itemId": { "type": "string" },
+        "lotKey": { "type": "string" },
+        "rawLotLabel": { "type": "string" },
+        "status": { "type": "string", "enum": ["IN_PROCESS", "CONFIRMED", "RELEASED"] },
+        "reservedByUid": { "type": "string" },
+        "reservedByName": { "type": "string" },
+        "operationId": { "type": "string" },
+        "quantity": { "type": "integer" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["invoiceId", "itemId", "lotKey", "status", "organizationId"]
+    },
+    "EvidencePhotoRecord": {
+      "title": "EvidencePhotoRecord",
+      "description": "Metadatos inmutables de fotografía comprimida de caja almacenada en bodega.",
+      "type": "object",
+      "properties": {
+        "photoId": { "type": "string" },
+        "invoiceId": { "type": "string" },
+        "itemId": { "type": "string" },
+        "movementId": { "type": "string" },
+        "productCode": { "type": "string" },
+        "internalProductId": { "type": "string" },
+        "warehouseId": { "type": "string" },
+        "boxOrLotId": { "type": "string" },
+        "storedQuantity": { "type": "integer" },
+        "employeeUid": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "storagePath": { "type": "string" },
+        "thumbnailStoragePath": { "type": "string" },
+        "compressedBytes": { "type": "integer" },
+        "widthPx": { "type": "integer" },
+        "heightPx": { "type": "integer" },
+        "legibilityExceptionUsed": { "type": "boolean" },
+        "reusedFromPhotoId": { "type": "string" },
+        "status": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["photoId", "invoiceId", "itemId", "warehouseId", "employeeUid", "storagePath", "organizationId", "createdAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Notificación operativa interna (solicitudes de usuario, cierres, incidencias, conflictos).",
+      "type": "object",
+      "properties": {
+        "targetRole": { "type": "string", "enum": ["ADMIN", "SUPERVISOR", "ALL", "USER"] },
+        "targetUid": { "type": "string" },
+        "type": { "type": "string", "enum": ["ACCESS_REQUEST", "ACCOUNT_APPROVED", "READY_FOR_CLOSURE", "PENDING_INCIDENT", "PRODUCT_CONFLICT", "PENDING_REVIEW"] },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "referenceCollection": { "type": "string" },
+        "referenceId": { "type": "string" },
+        "readByUids": { "type": "array" },
+        "createdByUid": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["targetRole", "type", "title", "body", "organizationId", "createdAt"]
+    },
+    "CountLock": {
+      "title": "CountLock",
+      "description": "Reserva temporal atómica para bloqueo operativo cuando se solicita.",
+      "type": "object",
+      "properties": {
+        "invoiceId": { "type": "string" },
+        "itemId": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "lockedByUid": { "type": "string" },
+        "lockedByName": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "active": { "type": "boolean" },
+        "expiresAtEpochMs": { "type": "integer" },
+        "acquiredAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["invoiceId", "itemId", "organizationId", "lockedByUid", "lockedByName", "sessionId", "active", "expiresAtEpochMs", "acquiredAt", "updatedAt"]
+    },
+    "CountRecord": {
+      "title": "CountRecord",
+      "description": "Registro histórico compatible de conteos confirmados y correcciones.",
+      "type": "object",
+      "properties": {
+        "operationId": { "type": "string" },
+        "invoiceId": { "type": "string" },
+        "invoiceFolio": { "type": "string" },
+        "itemId": { "type": "string" },
+        "productCode": { "type": "string" },
+        "productDescription": { "type": "string" },
+        "employeeUid": { "type": "string" },
+        "employeeName": { "type": "string" },
+        "expectedQuantity": { "type": "integer" },
+        "receivedQuantity": { "type": "integer" },
+        "shelfQuantity": { "type": "integer" },
+        "warehouseQuantity": { "type": "integer" },
+        "difference": { "type": "integer" },
+        "recordType": { "type": "string", "enum": ["INITIAL_COUNT", "AUTHORIZED_CORRECTION", "PARTIAL_RECEPTION"] },
+        "observations": { "type": "string" },
+        "evidencePhotoUri": { "type": "string" },
+        "authorizedByUid": { "type": "string" },
+        "authorizedByName": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["operationId", "invoiceId", "invoiceFolio", "itemId", "productCode", "productDescription", "employeeUid", "employeeName", "expectedQuantity", "receivedQuantity", "shelfQuantity", "warehouseQuantity", "difference", "recordType", "organizationId", "createdAt"]
+    },
+    "Incident": {
+      "title": "Incident",
+      "description": "Incidencias de faltantes, sobrantes, mercancía no facturada, conflictos de catálogo y solicitudes de corrección.",
+      "type": "object",
+      "properties": {
+        "invoiceId": { "type": "string" },
+        "invoiceFolio": { "type": "string" },
+        "itemId": { "type": "string" },
+        "movementId": { "type": "string" },
+        "productCode": { "type": "string" },
+        "productDescription": { "type": "string" },
+        "incidentType": { "type": "string", "enum": ["SHORTAGE", "OVERAGE", "UNBILLED_MERCHANDISE", "CORRECTION_REQUEST", "DAMAGED", "CATALOG_CONFLICT", "CATALOG_CORRUPTION"] },
+        "category": { "type": "string" },
+        "status": { "type": "string", "enum": ["OPEN", "APPROVED", "REJECTED", "RESOLVED"] },
+        "expectedQuantity": { "type": "integer" },
+        "reportedQuantity": { "type": "integer" },
+        "proposedReceivedQuantity": { "type": "integer" },
+        "proposedShelfQuantity": { "type": "integer" },
+        "proposedWarehouseQuantity": { "type": "integer" },
+        "reason": { "type": "string" },
+        "evidencePhotoUri": { "type": "string" },
+        "reportedByUid": { "type": "string" },
+        "reportedByName": { "type": "string" },
+        "resolvedByUid": { "type": "string" },
+        "resolvedByName": { "type": "string" },
+        "resolutionNote": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["invoiceId", "invoiceFolio", "productCode", "incidentType", "status", "reason", "reportedByUid", "reportedByName", "organizationId", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Bitácora inmutable de auditoría para operaciones críticas.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorName": { "type": "string" },
+        "actorRole": { "type": "string" },
+        "targetCollection": { "type": "string" },
+        "targetId": { "type": "string" },
+        "summary": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "actorUid", "actorName", "actorRole", "targetCollection", "targetId", "summary", "organizationId", "createdAt"]
+    },
+    "OperationIdRecord": {
+      "title": "OperationIdRecord",
+      "description": "Clave de idempotencia contra duplicados y reintentos.",
+      "type": "object",
+      "properties": {
+        "operationId": { "type": "string" },
+        "invoiceId": { "type": "string" },
+        "itemId": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "organizationId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["operationId", "invoiceId", "itemId", "actorUid", "organizationId", "createdAt"]
+    },
+    "OperationalSettings": {
+      "title": "OperationalSettings",
+      "description": "Parámetros operativos de almacén administrables por rol Administrador.",
+      "type": "object",
+      "properties": {
+        "lockDurationSeconds": { "type": "integer" },
+        "requirePhotoOnIncident": { "type": "boolean" },
+        "allowAdminDuplicateOverride": { "type": "boolean" },
+        "organizationId": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lockDurationSeconds", "requirePhotoOnIncident", "allowAdminDuplicateOverride", "organizationId", "updatedByUid", "updatedAt"]
+    },
+    "CatalogManifest": {
+      "title": "CatalogManifest",
+      "description": "Manifiesto global de sincronización diferencial del catálogo en bloques (1 lectura para validar cambios).",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string" },
+        "schemaVersion": { "type": "integer" },
+        "publishedVersion": { "type": "integer" },
+        "totalProducts": { "type": "integer" },
+        "activeProducts": { "type": "integer" },
+        "totalChunks": { "type": "integer" },
+        "manifestHash": { "type": "string" },
+        "status": { "type": "string", "enum": ["READY", "PUBLISHING"] },
+        "publishingOwnerUid": { "type": "string" },
+        "publishingStartedAtMs": { "type": "integer" },
+        "publishingExpiresAtMs": { "type": "integer" },
+        "supplierDataVersion": { "type": "integer" },
+        "barcodeMappingsVersion": { "type": "integer" },
+        "updatedAtMs": { "type": "integer" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "chunks": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "schemaVersion", "publishedVersion", "totalProducts", "activeProducts", "totalChunks", "manifestHash", "status", "chunks", "updatedByUid", "updatedAt"]
+    },
+    "CatalogMigrationState": {
+      "title": "CatalogMigrationState",
+      "description": "Checkpoint reanudable para migración única de productos legados a bloques catalogChunks.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string" },
+        "status": { "type": "string", "enum": ["IDLE", "IN_PROGRESS", "PAUSED_QUOTA", "COMPLETED", "FAILED"] },
+        "lastProcessedProductId": { "type": "string" },
+        "processedProducts": { "type": "integer" },
+        "totalEstimatedProducts": { "type": "integer" },
+        "targetVersion": { "type": "integer" },
+        "chunksWritten": { "type": "integer" },
+        "updatedByUid": { "type": "string" },
+        "updatedByName": { "type": "string" },
+        "lastError": { "type": "string" },
+        "updatedAtMs": { "type": "integer" }
+      },
+      "required": ["organizationId", "status", "processedProducts", "targetVersion", "chunksWritten", "updatedByUid", "updatedByName"]
+    },
+    "CatalogChunk": {
+      "title": "CatalogChunk",
+      "description": "Bloque versionado e inmutable con productos comprimidos en JSON (< 680 KB).",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string" },
+        "chunkId": { "type": "string" },
+        "bucketKey": { "type": "string" },
+        "version": { "type": "integer" },
+        "schemaVersion": { "type": "integer" },
+        "contentHash": { "type": "string" },
+        "itemCount": { "type": "integer" },
+        "byteSize": { "type": "integer" },
+        "payloadJson": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["organizationId", "chunkId", "bucketKey", "version", "schemaVersion", "contentHash", "itemCount", "byteSize", "payloadJson", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Perfiles privados de empleados con usuario interno, rol y estado."
+    },
+    "/accessRequests/{userId}": {
+      "schema": { "$ref": "#/entities/AccessRequest" },
+      "description": "Solicitudes públicas de acceso pendientes de autorización."
+    },
+    "/config/{docId}": {
+      "schema": { "$ref": "#/entities/BootstrapLock" },
+      "description": "Bloqueo atómico de inicialización del primer administrador."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/MasterProduct" },
+      "description": "Catálogo maestro de productos de MATHERRAM."
+    },
+    "/products/{productId}/modifications/{modId}": {
+      "schema": { "$ref": "#/entities/ProductModificationLog" },
+      "description": "Historial de modificaciones por producto maestro."
+    },
+    "/productCodes/{codeId}": {
+      "schema": { "$ref": "#/entities/ProductCodeEntry" },
+      "description": "Índice de códigos normalizados."
+    },
+    "/inventoryImports/{batchId}": {
+      "schema": { "$ref": "#/entities/InventoryImportBatch" },
+      "description": "Bitácora de importaciones masivas de inventario."
+    },
+    "/supplierMappings/{mappingId}": {
+      "schema": { "$ref": "#/entities/SupplierProductMapping" },
+      "description": "Equivalencias aprendidas proveedor-catálogo."
+    },
+    "/supplierParsingRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/SupplierParsingRule" },
+      "description": "Reglas configurables de extracción por proveedor."
+    },
+    "/barcodeMappings/{mappingId}": {
+      "schema": { "$ref": "#/entities/BarcodeMapping" },
+      "description": "Catálogo de equivalencias de códigos de barras."
+    },
+    "/invoices/{invoiceId}": {
+      "schema": { "$ref": "#/entities/Invoice" },
+      "description": "Facturas y recepciones de mercancía."
+    },
+    "/invoices/{invoiceId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/InvoiceItem" },
+      "description": "Partidas individuales por factura."
+    },
+    "/invoices/{invoiceId}/movements/{movementId}": {
+      "schema": { "$ref": "#/entities/ReceptionMovement" },
+      "description": "Movimientos individuales append-only por factura."
+    },
+    "/invoices/{invoiceId}/participants/{userId}": {
+      "schema": { "$ref": "#/entities/ReceptionParticipant" },
+      "description": "Participantes activos o finalizados de una recepción."
+    },
+    "/invoices/{invoiceId}/physicalLots/{lotId}": {
+      "schema": { "$ref": "#/entities/PhysicalLotReservation" },
+      "description": "Control anti-duplicado de lotes/cajas por partida."
+    },
+    "/invoices/{invoiceId}/locks/{itemId}": {
+      "schema": { "$ref": "#/entities/CountLock" },
+      "description": "Reservas temporales de concurrencia."
+    },
+    "/receptionMovements/{movementId}": {
+      "schema": { "$ref": "#/entities/ReceptionMovement" },
+      "description": "Índice global de movimientos para localización de mercancía e historial por empleado."
+    },
+    "/evidencePhotos/{photoId}": {
+      "schema": { "$ref": "#/entities/EvidencePhotoRecord" },
+      "description": "Metadatos de fotografías comprimidas de cajas en bodega."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Notificaciones internas de administración y operación."
+    },
+    "/countRecords/{recordId}": {
+      "schema": { "$ref": "#/entities/CountRecord" },
+      "description": "Historial compatible de conteos confirmados."
+    },
+    "/incidents/{incidentId}": {
+      "schema": { "$ref": "#/entities/Incident" },
+      "description": "Incidencias, conflictos y solicitudes de corrección."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Registro inmutable de auditoría operativa."
+    },
+    "/operationIds/{operationId}": {
+      "schema": { "$ref": "#/entities/OperationIdRecord" },
+      "description": "Control de idempotencia contra operaciones repetidas."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/OperationalSettings" },
+      "description": "Configuración general del almacén MATHERRAM."
+    },
+    "/catalogSync/{docId}": {
+      "schema": { "$ref": "#/entities/CatalogManifest" },
+      "description": "Manifiesto de sincronización en bloques (`manifest`) y checkpoint de migración (`migrationState`)."
+    },
+    "/catalogChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/CatalogChunk" },
+      "description": "Bloques versionados de catálogo maestro para descarga diferencial."
+    }
+  }
+}

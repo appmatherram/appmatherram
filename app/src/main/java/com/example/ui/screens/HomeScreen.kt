@@ -1,0 +1,752 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Place
+import androidx.compose.material.icons.filled.UploadFile
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.domain.model.Incident
+import com.example.domain.model.IncidentStatus
+import com.example.domain.model.Invoice
+import com.example.domain.model.InvoiceStatus
+import com.example.domain.model.LocalCountDraft
+import com.example.domain.model.NotificationItem
+import com.example.domain.model.ReceptionCalculator
+import com.example.domain.model.UserAccount
+import com.example.ui.components.ConnectivityBanner
+import com.example.ui.components.EmptyStateBlock
+import com.example.ui.components.ErrorStateBlock
+import com.example.ui.components.HairlineSection
+import com.example.ui.components.MatherramHeaderBanner
+import com.example.ui.components.MatherramPrimaryButton
+import com.example.ui.components.OperationalProgressBar
+import com.example.ui.components.SectionHeader
+import com.example.ui.components.StatusTag
+import com.example.ui.components.StatusTone
+import com.example.ui.theme.MatherramSpacing
+import com.example.ui.theme.MatherramTheme
+import com.example.ui.viewmodel.UiState
+
+/**
+ * Inicio operativo MATHERRAM:
+ * Enfocado en métricas claras, accesos directos únicos (sin duplicar la barra inferior)
+ * y facturas que requieren atención inmediata.
+ */
+@Composable
+fun HomeScreen(
+    account: UserAccount,
+    invoicesState: UiState<List<Invoice>>,
+    incidents: List<Incident>,
+    notifications: List<NotificationItem>,
+    unreadNotificationCount: Int,
+    pendingDrafts: List<LocalCountDraft>,
+    activeInvoiceId: String?,
+    isOnline: Boolean,
+    isQuotaExhausted: Boolean = false,
+    onOpenInvoice: (String) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onOpenScanner: () -> Unit,
+    onOpenPdfImport: () -> Unit,
+    onOpenCatalog: () -> Unit,
+    onOpenLocateMerchandise: () -> Unit,
+    onOpenReports: () -> Unit,
+    onOpenReceptions: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onOpenTeam: () -> Unit,
+    onMarkNotificationRead: (String) -> Unit,
+    onSyncPendingDraft: (LocalCountDraft) -> Unit,
+    onRetryInvoices: () -> Unit,
+) {
+    val ext = MatherramTheme.colors
+    val role = account.roleEnum
+    var showNotificationsDialog by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        MatherramHeaderBanner(
+            subtitle = "${account.displayName.ifBlank { "@${account.username}" }} · ${role.labelEs}",
+            actions = {
+                IconButton(
+                    onClick = { showNotificationsDialog = true },
+                    modifier = Modifier.testTag("home_notifications_button"),
+                ) {
+                    BadgedBox(
+                        badge = {
+                            if (unreadNotificationCount > 0) {
+                                Badge(containerColor = ext.brandRed, contentColor = Color.White) {
+                                    Text(
+                                        text = if (unreadNotificationCount > 9) "9+" else "$unreadNotificationCount",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = if (unreadNotificationCount > 0) Icons.Default.NotificationsActive else Icons.Default.Notifications,
+                            contentDescription = "Avisos",
+                            tint = if (unreadNotificationCount > 0) ext.brandRed else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            },
+        )
+        ConnectivityBanner(isOnline = isOnline)
+
+        if (isOnline && isQuotaExhausted) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ext.statusReviewSurface)
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.WarningAmber,
+                    contentDescription = null,
+                    tint = ext.statusReview,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "Límite diario de servidor alcanzado. Tus conteos se guardan localmente.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.statusReview,
+                )
+            }
+        }
+
+        if (pendingDrafts.isNotEmpty()) {
+            val firstDraft = pendingDrafts.first()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ext.statusReviewSurface)
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.CloudUpload,
+                    contentDescription = null,
+                    tint = ext.statusReview,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "${pendingDrafts.size} conteo(s) pendiente(s) de subir",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ext.statusReview,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isOnline) {
+                    TextButton(onClick = { onSyncPendingDraft(firstDraft) }) {
+                        Text("Subir ahora", color = ext.brandRed)
+                    }
+                }
+            }
+        }
+
+        when (invoicesState) {
+            UiState.Loading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(strokeWidth = 2.5.dp, color = ext.brandRed)
+                }
+            }
+            is UiState.Error -> {
+                ErrorStateBlock(message = invoicesState.message, onRetry = onRetryInvoices)
+            }
+            is UiState.Success -> {
+                val invoices = invoicesState.data
+                val pendingValidation = invoices.filter { it.statusEnum == InvoiceStatus.PENDING_VALIDATION }
+                val pendingReception = invoices.filter { it.statusEnum == InvoiceStatus.PENDING_RECEPTION }
+                val inProgress = invoices.filter { it.statusEnum == InvoiceStatus.IN_PROGRESS }
+                val pendingClosure = invoices.filter { it.statusEnum == InvoiceStatus.PENDING_CLOSURE }
+                val openIncidents = incidents.filter { it.statusEnum == IncidentStatus.OPEN }
+
+                val resumableInvoice = invoices.firstOrNull { it.id == activeInvoiceId && it.statusEnum.isOpenForCounting() }
+                    ?: inProgress.firstOrNull()
+                    ?: pendingReception.firstOrNull()
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(top = MatherramSpacing.md, bottom = MatherramSpacing.xl),
+                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.md),
+                ) {
+                    // 1. Resumen operativo en tarjeta limpia
+                    item {
+                        HairlineSection {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = MatherramSpacing.sm),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                HomeMetricTile(
+                                    label = "Pendientes",
+                                    value = "${pendingReception.size}",
+                                    onClick = onOpenReceptions,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                HomeVerticalDivider()
+                                HomeMetricTile(
+                                    label = "En curso",
+                                    value = "${inProgress.size}",
+                                    warningHighlight = inProgress.isNotEmpty(),
+                                    onClick = onOpenReceptions,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                HomeVerticalDivider()
+                                HomeMetricTile(
+                                    label = "Por cerrar",
+                                    value = "${pendingClosure.size}",
+                                    onClick = onOpenReceptions,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                HomeVerticalDivider()
+                                HomeMetricTile(
+                                    label = "Incidencias",
+                                    value = "${openIncidents.size}",
+                                    alertHighlight = openIncidents.isNotEmpty(),
+                                    onClick = onOpenReports,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+
+                    // 2. Acciones rápidas únicas (no repetidas de la barra inferior)
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = MatherramSpacing.md),
+                            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                        ) {
+                            if (role.canImportInvoices()) {
+                                MatherramPrimaryButton(
+                                    text = "Cargar factura",
+                                    onClick = onOpenPdfImport,
+                                    icon = Icons.Default.UploadFile,
+                                    accentStyle = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "home_import_pdf_button",
+                                )
+                            } else if (resumableInvoice != null) {
+                                MatherramPrimaryButton(
+                                    text = "Continuar folio ${resumableInvoice.folio}",
+                                    onClick = { onOpenInvoice(resumableInvoice.id) },
+                                    icon = Icons.AutoMirrored.Filled.ArrowForward,
+                                    accentStyle = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "home_continue_reception_button",
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                            ) {
+                                QuickActionTile(
+                                    title = "Catálogo",
+                                    subtitle = "Códigos y productos",
+                                    icon = Icons.Default.Inventory2,
+                                    onClick = onOpenCatalog,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("home_catalog_button"),
+                                )
+                                QuickActionTile(
+                                    title = "Localizar",
+                                    subtitle = "Bodegas M1–M1000",
+                                    icon = Icons.Default.Place,
+                                    onClick = onOpenLocateMerchandise,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("home_locate_button"),
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. Cola prioritaria para Supervisor / Administrador
+                    if (role.canValidateInvoices() && (pendingValidation.isNotEmpty() || pendingClosure.isNotEmpty())) {
+                        val attnList = pendingValidation + pendingClosure
+                        item {
+                            SectionHeader(
+                                title = "Requieren autorización",
+                                trailingText = "${attnList.size}",
+                            )
+                        }
+                        items(attnList, key = { "attn_${it.id}" }) { inv ->
+                            OperationalInvoiceRow(
+                                invoice = inv,
+                                onClick = { onOpenInvoice(inv.id) },
+                            )
+                        }
+                    }
+
+                    // 4. Recepciones en curso o por recibir
+                    val activeList = (inProgress + pendingReception).take(8)
+                    item {
+                        SectionHeader(
+                            title = "Recepciones abiertas",
+                            trailingText = if (activeList.isNotEmpty()) "${activeList.size}" else null,
+                        )
+                    }
+
+                    if (activeList.isEmpty()) {
+                        item {
+                            HairlineSection {
+                                EmptyStateBlock(
+                                    title = "Todo al día",
+                                    description = if (role.canImportInvoices()) {
+                                        "Usa \"Cargar factura\" para iniciar una nueva recepción."
+                                    } else {
+                                        "No hay facturas pendientes asignadas por ahora."
+                                    },
+                                )
+                            }
+                        }
+                    } else {
+                        items(activeList, key = { "act_${it.id}" }) { inv ->
+                            OperationalInvoiceRow(
+                                invoice = inv,
+                                onClick = { onOpenInvoice(inv.id) },
+                            )
+                        }
+                    }
+
+                    // 5. Incidencias abiertas (resumen directo)
+                    if (openIncidents.isNotEmpty()) {
+                        item {
+                            SectionHeader(
+                                title = "Incidencias abiertas",
+                                trailingText = "${openIncidents.size}",
+                            )
+                        }
+                        items(openIncidents.take(4), key = { "inc_${it.id}" }) { inc ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = MatherramSpacing.md)
+                                    .clip(MaterialTheme.shapes.medium)
+                                    .background(MaterialTheme.colorScheme.surface)
+                                    .border(1.dp, ext.divider, MaterialTheme.shapes.medium)
+                                    .clickable { onOpenReports() }
+                                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.sm),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.WarningAmber,
+                                    contentDescription = null,
+                                    tint = ext.statusIncident,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = inc.invoiceFolio,
+                                            style = MatherramTheme.opTypography.folio,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        StatusTag(
+                                            label = inc.typeEnum.labelEs,
+                                            tone = StatusTone.INCIDENT,
+                                        )
+                                    }
+                                    Text(
+                                        text = "${inc.productCode} · ${inc.reason}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ext.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = null,
+                                    tint = ext.textTertiary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showNotificationsDialog) {
+        AlertDialog(
+            onDismissRequest = { showNotificationsDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = {
+                Text(
+                    text = "Avisos",
+                    style = MaterialTheme.typography.titleLarge,
+                )
+            },
+            text = {
+                if (notifications.isEmpty()) {
+                    Text(
+                        text = "Sin avisos recientes.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ext.textSecondary,
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(320.dp),
+                        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                    ) {
+                        items(notifications, key = { it.id }) { notif ->
+                            val unread = account.userId !in notif.readByUids
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.small)
+                                    .background(if (unread) ext.brandRedTint.copy(alpha = 0.6f) else ext.surfaceSubtle)
+                                    .clickable { if (unread) onMarkNotificationRead(notif.id) }
+                                    .padding(MatherramSpacing.sm)
+                                    .testTag("notification_row_${notif.id}"),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = notif.title.ifBlank { notif.typeEnum.labelEs },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (unread) {
+                                        StatusTag(label = "Nuevo", tone = StatusTone.INCIDENT)
+                                    }
+                                }
+                                Text(
+                                    text = notif.body,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.textSecondary,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (notifications.any { account.userId !in it.readByUids }) {
+                    TextButton(
+                        onClick = {
+                            notifications
+                                .filter { account.userId !in it.readByUids }
+                                .forEach { onMarkNotificationRead(it.id) }
+                            showNotificationsDialog = false
+                        },
+                    ) {
+                        Text("Marcar leídos", color = ext.brandRed)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNotificationsDialog = false }) {
+                    Text("Cerrar")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun QuickActionTile(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ext = MatherramTheme.colors
+    Row(
+        modifier = modifier
+            .clip(MaterialTheme.shapes.medium)
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, ext.divider, MaterialTheme.shapes.medium)
+            .clickable(onClick = onClick)
+            .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(ext.brandRedTint),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = ext.brandRed,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = ext.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun HomeMetricTile(
+    label: String,
+    value: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    warningHighlight: Boolean = false,
+    alertHighlight: Boolean = false,
+) {
+    val ext = MatherramTheme.colors
+    val valueColor = when {
+        alertHighlight -> ext.statusIncident
+        warningHighlight -> ext.statusReview
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Column(
+        modifier = modifier
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(
+            text = value,
+            style = MatherramTheme.opTypography.metricValue,
+            color = valueColor,
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = ext.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun HomeVerticalDivider() {
+    Box(
+        modifier = Modifier
+            .size(width = 1.dp, height = 28.dp)
+            .background(MatherramTheme.colors.divider),
+    )
+}
+
+@Composable
+fun OperationalInvoiceRow(
+    invoice: Invoice,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onDeleteClick: (() -> Unit)? = null,
+) {
+    val ext = MatherramTheme.colors
+    val (tone, statusIcon) = invoiceStatusStyle(invoice.statusEnum)
+    val progressFraction = if (invoice.totalCodes > 0L) {
+        invoice.reviewedCodes.toFloat() / invoice.totalCodes.toFloat()
+    } else 0f
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = MatherramSpacing.md)
+            .clip(MaterialTheme.shapes.medium)
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, ext.divider, MaterialTheme.shapes.medium)
+            .clickable(onClick = onClick)
+            .padding(MatherramSpacing.md)
+            .testTag("invoice_row_${invoice.id}"),
+        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    text = invoice.folio,
+                    style = MatherramTheme.opTypography.folio,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "· ${invoice.invoiceDate}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.textSecondary,
+                    maxLines = 1,
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                StatusTag(
+                    label = invoice.statusEnum.labelEs,
+                    tone = tone,
+                    icon = statusIcon,
+                )
+                if (onDeleteClick != null) {
+                    IconButton(
+                        onClick = onDeleteClick,
+                        modifier = Modifier.testTag("delete_invoice_button_${invoice.id}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DeleteOutline,
+                            contentDescription = "Eliminar recepción",
+                            tint = ext.statusIncident,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = invoice.supplierName,
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+
+        OperationalProgressBar(
+            progress = progressFraction,
+            barColor = when {
+                invoice.discrepancyCodes > 0L && invoice.pendingCodes == 0L -> ext.statusIncident
+                invoice.pendingCodes == 0L && invoice.totalCodes > 0L -> ext.statusCorrect
+                else -> ext.brandRed
+            },
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "${ReceptionCalculator.formatPercent(invoice.reviewProgressPercent)} · ${invoice.reviewedCodes}/${invoice.totalCodes} cód. (${invoice.totalExpectedPieces} pzas)",
+                style = MaterialTheme.typography.bodySmall,
+                color = ext.textSecondary,
+            )
+            if (invoice.discrepancyCodes > 0L) {
+                Text(
+                    text = "${invoice.discrepancyCodes} dif.",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = ext.statusIncident,
+                )
+            } else if (invoice.reviewedCodes > 0L) {
+                Text(
+                    text = "Exact. ${ReceptionCalculator.formatPercent(invoice.accuracyPercent)}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = ext.statusCorrect,
+                )
+            }
+        }
+
+        if (invoice.participantNames.isNotEmpty()) {
+            Text(
+                text = invoice.participantNames.joinToString(", "),
+                style = MaterialTheme.typography.labelSmall,
+                color = ext.textTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+fun invoiceStatusStyle(status: InvoiceStatus) = when (status) {
+    InvoiceStatus.PENDING_VALIDATION -> StatusTone.REVIEW to Icons.Default.WarningAmber
+    InvoiceStatus.PENDING_RECEPTION -> StatusTone.PENDING to null
+    InvoiceStatus.IN_PROGRESS -> StatusTone.REVIEW to null
+    InvoiceStatus.PENDING_CLOSURE -> StatusTone.CORRECT to Icons.Default.CheckCircle
+    InvoiceStatus.CLOSED_CLEAN -> StatusTone.CORRECT to Icons.Default.CheckCircle
+    InvoiceStatus.CLOSED_WITH_INCIDENTS -> StatusTone.INCIDENT to Icons.Default.WarningAmber
+    InvoiceStatus.CANCELLED -> StatusTone.NEUTRAL to null
+}
