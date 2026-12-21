@@ -453,6 +453,10 @@ internal fun OperationalWorkspaceScaffold(
     val settings by viewModel.operationalSettings.collectAsStateWithLifecycle()
     val supplierRules by catalogViewModel.supplierParsingRules.collectAsStateWithLifecycle()
     val customSynonyms by viewModel.customSynonyms.collectAsStateWithLifecycle()
+    val pendingDeletionOps by viewModel.pendingDeletionOps.collectAsStateWithLifecycle()
+    val serverPendingDriveDeletions by viewModel.serverPendingDriveDeletions.collectAsStateWithLifecycle()
+    val deletingInvoiceIds by viewModel.deletingInvoiceIds.collectAsStateWithLifecycle()
+    val isRetryingDeletions by viewModel.isRetryingDeletions.collectAsStateWithLifecycle()
 
     LaunchedEffect(snackbarMessage) {
         val msg = snackbarMessage
@@ -629,11 +633,22 @@ internal fun OperationalWorkspaceScaffold(
                             },
                             onOpenPdfImport = { navController.navigate(Routes.PDF_IMPORT) },
                             onRetry = { viewModel.refreshStaffAccess() },
-                            onDeleteInvoice = if (account.roleEnum == UserRole.ADMIN) {
-                                { invoice, reason -> viewModel.deleteReceptionWithFiles(invoice, reason) }
+                            onDeleteInvoice = if (account.roleEnum.canDeleteUnstartedInvoices()) {
+                                { invoice, reason ->
+                                    if (invoice.isUnstarted) {
+                                        viewModel.deleteUnstartedInvoice(invoice.id, reason, invoice.folio)
+                                    } else {
+                                        viewModel.deleteReceptionWithFiles(invoice, reason)
+                                    }
+                                }
                             } else {
                                 null
                             },
+                            pendingDeletionOps = pendingDeletionOps,
+                            serverPendingDriveDeletions = serverPendingDriveDeletions,
+                            deletingInvoiceIds = deletingInvoiceIds,
+                            isRetryingDeletions = isRetryingDeletions,
+                            onRetryPendingDeletions = { viewModel.retryPendingDeletionsNow(context) },
                         )
                     }
 

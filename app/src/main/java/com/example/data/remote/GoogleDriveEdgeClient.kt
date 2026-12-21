@@ -41,6 +41,30 @@ data class DeleteReceptionResult(
     val driveFilesDeleted: Int,
     val driveErrors: List<String>,
     val storagePathsDeleted: List<String>,
+    val idempotentReplay: Boolean = false,
+    val pendingDriveDeletions: Int = 0,
+    val pendingQueueCount: Int = 0,
+    val queuedOffline: Boolean = false,
+    val operationId: String? = null,
+)
+
+data class ServerDriveDeletionItem(
+    val id: String,
+    val driveFileId: String,
+    val sourceInvoiceId: String?,
+    val sourceFolio: String,
+    val status: String,
+    val retryCount: Int,
+    val lastError: String?,
+    val nextRetryAt: String?,
+)
+
+data class RetryDriveDeletionsResult(
+    val processed: Int,
+    val driveFilesDeleted: Int,
+    val pendingCount: Int,
+    val driveErrors: List<String>,
+    val items: List<ServerDriveDeletionItem>,
 )
 
 class GoogleDriveEdgeClient(
@@ -189,13 +213,44 @@ class GoogleDriveEdgeClient(
         )
     }
 
-    suspend fun deleteReceptionAndDriveFiles(
+    suspend fun deleteUnstartedInvoice(
         invoiceId: String,
         reason: String,
+        operationId: String? = null,
     ): Result<DeleteReceptionResult> = runCatching {
         val payload = JSONObject().apply {
             put("invoiceId", invoiceId)
             put("reason", reason)
+            if (!operationId.isNullOrBlank()) put("operationId", operationId)
+        }.toString()
+        val raw = try {
+            httpClient.callEdgeFunctionRaw(
+                functionName = "drive-proxy",
+                queryParams = mapOf("action" to "delete_unstarted_invoice"),
+                method = "POST",
+                body = payload.toRequestBody(JSON_MEDIA),
+            ).decodeToString()
+        } catch (err: SupabaseException) {
+            if (err.httpStatus == 400 && err.message.contains("Acción no soportada", ignoreCase = true)) {
+                throw SupabaseException(
+                    httpStatus = 400,
+                    message = "Despliega la Edge Function actualizada 'drive-proxy' en Supabase para eliminar facturas y sus archivos de Google Drive.",
+                )
+            }
+            throw err
+        }
+        parseDeleteResult(raw, invoiceId, operationId)
+    }
+
+    suspend fun deleteReceptionAndDriveFiles(
+        invoiceId: String,
+        reason: String,
+        operationId: String? = null,
+    ): Result<DeleteReceptionResult> = runCatching {
+        val payload = JSONObject().apply {
+            put("invoiceId", invoiceId)
+            put("reason", reason)
+            if (!operationId.isNullOrBlank()) put("operationId", operationId)
         }.toString()
         val raw = try {
             httpClient.callEdgeFunctionRaw(
@@ -213,6 +268,14 @@ class GoogleDriveEdgeClient(
             }
             throw err
         }
+        parseDeleteResult(raw, invoiceId, operationId)
+    }
+
+    private fun parseDeleteResult(
+        raw: String,
+        invoiceId: String,
+        operationId: String?,
+    ): DeleteReceptionResult {
         val json = JSONObject(raw)
         val errArr = json.optJSONArray("driveErrors")
         val errors = if (errArr != null) {
@@ -222,13 +285,18 @@ class GoogleDriveEdgeClient(
         val paths = if (pathsArr != null) {
             List(pathsArr.length()) { idx -> pathsArr.optString(idx, "") }.filter { it.isNotBlank() }
         } else emptyList()
-        DeleteReceptionResult(
+        return DeleteReceptionResult(
             invoiceId = json.optString("invoiceId", invoiceId),
             folio = json.optString("folio", ""),
             driveRowsDeleted = json.optInt("driveRowsDeleted", 0),
             driveFilesDeleted = json.optInt("driveFilesDeleted", 0),
             driveErrors = errors,
             storagePathsDeleted = paths,
+            idempotentReplay = json.optBoolean("idempotentReplay", false),
+            pendingDriveDeletions = json.optInt("pendingDriveDeletions", 0),
+            pendingQueueCount = json.optInt("pendingQueueCount", 0),
+            queuedOffline = false,
+            operationId = operationId,
         )
     }
 
@@ -244,6 +312,61 @@ class GoogleDriveEdgeClient(
             body = payload.toRequestBody(JSON_MEDIA),
         ).decodeToString()
         JSONObject(raw).optInt("driveFilesDeleted", 0)
+    }
+
+    suspend fun retryDriveDeletions(
+        force: Boolean = false,
+        driveFileIds: List<String> = emptyList(),
+    ): Result<RetryDriveDeletionsResult> = runCatching {
+        val payload = JSONObject().apply {
+            put("force", force)
+            if (driveFileIds.isNotEmpty()) put("driveFileIds", JSONArray(driveFileIds))
+        }.toString()
+        val raw = httpClient.callEdgeFunctionRaw(
+            functionName = "drive-proxy",
+            queryParams = mapOf("action" to "retry_deletions"),
+            method = "POST",
+            body = payload.toRequestBody(JSON_MEDIA),
+        ).decodeToString()
+        val json = JSONObject(raw)
+        val errArr = json.optJSONArray("driveErrors")
+        val errors = if (errArr != null) {
+            List(errArr.length()) { idx -> errArr.optString(idx, "") }.filter { it.isNotBlank() }
+        } else emptyList()
+        RetryDriveDeletionsResult(
+            processed = json.optInt("processed", 0),
+            driveFilesDeleted = json.optInt("driveFilesDeleted", 0),
+            pendingCount = json.optInt("pendingCount", 0),
+            driveErrors = errors,
+            items = parseServerQueueItems(json.optJSONArray("items")),
+        )
+    }
+
+    suspend fun fetchDriveDeletionQueueStatus(): Result<List<ServerDriveDeletionItem>> = runCatching {
+        val raw = httpClient.callEdgeFunctionRaw(
+            functionName = "drive-proxy",
+            queryParams = mapOf("action" to "deletion_queue_status"),
+            method = "GET",
+        ).decodeToString()
+        val json = JSONObject(raw)
+        parseServerQueueItems(json.optJSONArray("items"))
+    }
+
+    private fun parseServerQueueItems(arr: JSONArray?): List<ServerDriveDeletionItem> {
+        if (arr == null) return emptyList()
+        return List(arr.length()) { idx ->
+            val obj = arr.getJSONObject(idx)
+            ServerDriveDeletionItem(
+                id = obj.optString("id", ""),
+                driveFileId = obj.optString("drive_file_id", ""),
+                sourceInvoiceId = obj.optString("source_invoice_id", "").takeIf { it.isNotBlank() },
+                sourceFolio = obj.optString("source_folio", ""),
+                status = obj.optString("status", "PENDING"),
+                retryCount = obj.optInt("retry_count", 0),
+                lastError = obj.optString("last_error", "").takeIf { it.isNotBlank() },
+                nextRetryAt = obj.optString("next_retry_at", "").takeIf { it.isNotBlank() },
+            )
+        }
     }
 
     suspend fun pruneDatabaseStorage(retentionDays: Int = 14): Result<JSONObject> = runCatching {

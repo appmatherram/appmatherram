@@ -4,6 +4,9 @@ import com.example.data.local.CatalogLocalCache
 import com.example.data.local.LocalPreferencesStore
 import com.example.data.remote.DeleteReceptionResult
 import com.example.data.remote.GoogleDriveEdgeClient
+import com.example.data.remote.RetryDriveDeletionsResult
+import com.example.data.remote.ServerDriveDeletionItem
+import com.example.data.remote.SupabaseException
 import com.example.data.remote.SupabaseMappers.toCountLock
 import com.example.data.remote.SupabaseMappers.toIncident
 import com.example.data.remote.SupabaseMappers.toInvoice
@@ -11,6 +14,10 @@ import com.example.data.remote.SupabaseMappers.toInvoiceItem
 import com.example.data.remote.SupabaseMappers.toPhysicalLotReservation
 import com.example.data.remote.SupabaseMappers.toReceptionMovement
 import com.example.data.remote.SupabaseMappers.toReceptionParticipant
+import com.example.data.sync.OfflineSyncWorker
+import com.example.data.sync.PendingSyncOp
+import com.example.data.sync.SyncOpStatus
+import com.example.data.sync.SyncOpType
 import com.example.domain.catalog.CodeInterpreter
 import com.example.domain.model.BarcodeMapping
 import com.example.domain.model.CountLock
@@ -1576,49 +1583,115 @@ class ReceptionOperationsRepository(
         }
     }
 
+    private fun isRetryableDeletionFailure(err: Throwable): Boolean = when {
+        err is java.io.IOException -> true
+        err is SupabaseException -> err.httpStatus == 0 || err.isServerPaused || err.isRateLimited || err.httpStatus >= 500
+        else -> false
+    }
+
     suspend fun deleteUnstartedInvoice(
         actor: UserAccount,
         invoiceId: String,
         reason: String,
-    ): Result<Unit> {
+        folioHint: String = "",
+        operationId: String? = null,
+    ): Result<DeleteReceptionResult> {
         val path = "invoices/$invoiceId"
         return try {
             val uid = core.requireUserId()
+            require(actor.isOperational && actor.roleEnum.canDeleteUnstartedInvoices()) {
+                "Solo Supervisor o Administrador pueden eliminar facturas sin recepción iniciada."
+            }
+            val cleanReason = reason.trim()
+            require(cleanReason.length >= 4) {
+                "Ingresa un motivo obligatorio (mínimo 4 caracteres) para registrar la eliminación en auditoría."
+            }
             if (core.useSupabase) {
-                val invArr = core.supabaseHttp().restGet("invoices", mapOf("id" to "eq.$invoiceId", "limit" to "1"))
-                val invoice = invArr.optJSONObject(0)?.toInvoice()
-                    ?: throw IllegalArgumentException("La factura no existe.")
-                val status = invoice.statusEnum
-                require(status == InvoiceStatus.PENDING_RECEPTION || status == InvoiceStatus.PENDING_VALIDATION || (status == InvoiceStatus.IN_PROGRESS && invoice.reviewedCodes == 0L)) {
-                    "No se puede eliminar la factura porque su recepción ya ha iniciado formalmente."
+                val cache = effectiveLocalCache()
+                if (cache?.isDeletionQueuedForInvoice(invoiceId) == true) {
+                    return Result.success(
+                        DeleteReceptionResult(
+                            invoiceId = invoiceId,
+                            folio = folioHint,
+                            driveRowsDeleted = 0,
+                            driveFilesDeleted = 0,
+                            driveErrors = emptyList(),
+                            storagePathsDeleted = emptyList(),
+                            queuedOffline = true,
+                        ),
+                    )
                 }
-                require(invoice.movementCount == 0L && invoice.totalReceivedPieces == 0L && invoice.reviewedCodes == 0L) {
-                    "Existen movimientos o conteos registrados en esta factura."
+
+                val opId = operationId?.takeIf { it.isNotBlank() }
+                    ?: "del_inv_${invoiceId}_${UUID.randomUUID().toString().take(8)}"
+
+                try {
+                    val res = GoogleDriveEdgeClient(core.supabaseHttp())
+                        .deleteUnstartedInvoice(invoiceId, cleanReason, opId)
+                        .getOrThrow()
+                    withContext(Dispatchers.IO) {
+                        cache?.clearInvoiceLocalArtifacts(invoiceId, res.storagePathsDeleted)
+                    }
+                    core.appContext?.let { ctx ->
+                        runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId) }
+                    }
+                    if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                        cache?.enqueueDeletionSyncOp(
+                            PendingSyncOp(
+                                operationId = "retry_drive_deletions",
+                                invoiceId = "",
+                                itemId = "",
+                                opType = SyncOpType.RETRY_DRIVE_DELETIONS,
+                                payloadJson = JSONObject().put("sourceFolio", res.folio.ifBlank { folioHint }).toString(),
+                                status = SyncOpStatus.FAILED,
+                                lastError = res.driveErrors.firstOrNull()
+                                    ?: "${res.pendingQueueCount} archivo(s) pendientes por eliminar en Drive",
+                                nextRetryAtMs = System.currentTimeMillis() + 15_000L,
+                            ),
+                        )
+                        core.appContext?.let { OfflineSyncWorker.schedule(it, immediate = false) }
+                    }
+                    core.notifyLocalMutation("invoices")
+                    core.notifyLocalMutation("notifications")
+                    return Result.success(res)
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Throwable) {
+                    if (!isRetryableDeletionFailure(err)) {
+                        throw err
+                    }
+                    val errMsg = err.message ?: "Sin conexión con el servidor"
+                    val queuedOpId = cache?.enqueueDeletionSyncOp(
+                        PendingSyncOp(
+                            operationId = opId,
+                            invoiceId = invoiceId,
+                            itemId = "",
+                            opType = SyncOpType.DELETE_UNSTARTED_INVOICE,
+                            payloadJson = JSONObject().apply {
+                                put("invoiceId", invoiceId)
+                                put("folio", folioHint)
+                                put("reason", cleanReason)
+                            }.toString(),
+                            status = SyncOpStatus.FAILED,
+                            retryCount = 1,
+                            lastError = errMsg,
+                            nextRetryAtMs = System.currentTimeMillis() + 15_000L,
+                        ),
+                    ) ?: opId
+                    core.appContext?.let { OfflineSyncWorker.schedule(it, immediate = false) }
+                    return Result.success(
+                        DeleteReceptionResult(
+                            invoiceId = invoiceId,
+                            folio = folioHint,
+                            driveRowsDeleted = 0,
+                            driveFilesDeleted = 0,
+                            driveErrors = listOf(errMsg),
+                            storagePathsDeleted = emptyList(),
+                            queuedOffline = true,
+                            operationId = queuedOpId,
+                        ),
+                    )
                 }
-                val rpcRaw = core.supabaseHttp().rpc(
-                    "fn_delete_unstarted_invoice",
-                    JSONObject().apply { put("p_invoice_id", invoiceId) },
-                )
-                val rpcJson = runCatching { JSONObject(rpcRaw) }.getOrNull()
-                val driveIdsArr = rpcJson?.optJSONArray("drive_file_ids_to_delete")
-                val driveIds = if (driveIdsArr != null) {
-                    List(driveIdsArr.length()) { driveIdsArr.optString(it, "") }.filter { it.isNotBlank() }
-                } else emptyList()
-                val pathsArr = rpcJson?.optJSONArray("storage_paths_deleted")
-                val storagePaths = if (pathsArr != null) {
-                    List(pathsArr.length()) { pathsArr.optString(it, "") }.filter { it.isNotBlank() }
-                } else emptyList()
-                if (driveIds.isNotEmpty()) {
-                    runCatching { GoogleDriveEdgeClient(core.supabaseHttp()).deleteDriveFiles(driveIds) }
-                }
-                withContext(Dispatchers.IO) {
-                    effectiveLocalCache()?.clearInvoiceLocalArtifacts(invoiceId, storagePaths)
-                }
-                core.appContext?.let { ctx ->
-                    runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId) }
-                }
-                core.notifyLocalMutation("invoices")
-                return Result.success(Unit)
             }
             val invRef = db.collection("invoices").document(invoiceId)
             val invSnap = invRef.get().await()
@@ -1627,17 +1700,11 @@ class ReceptionOperationsRepository(
             val invoice = invSnap.toObject(Invoice::class.java)
                 ?: throw IllegalStateException("No se pudo leer la factura.")
 
-            val status = invoice.statusEnum
-            require(status == InvoiceStatus.PENDING_RECEPTION || status == InvoiceStatus.PENDING_VALIDATION || (status == InvoiceStatus.IN_PROGRESS && invoice.reviewedCodes == 0L)) {
+            require(invoice.isUnstarted) {
                 "No se puede eliminar la factura porque su recepción ya ha iniciado formalmente."
             }
-            require(invoice.movementCount == 0L && invoice.totalReceivedPieces == 0L && invoice.reviewedCodes == 0L) {
-                "Existen movimientos o conteos registrados en esta factura."
-            }
 
-            val canDelete = actor.roleEnum == UserRole.ADMIN ||
-                actor.roleEnum == UserRole.SUPERVISOR ||
-                invoice.createdByUid == uid
+            val canDelete = actor.roleEnum.canDeleteUnstartedInvoices() || invoice.createdByUid == uid
             require(canDelete) { "No tienes autorización para eliminar esta factura." }
 
             val movesSnap = invRef.collection("movements")
@@ -1661,9 +1728,18 @@ class ReceptionOperationsRepository(
                 action = "INVOICE_DELETED",
                 targetCollection = "invoices",
                 targetId = invoiceId,
-                summary = "Factura eliminada antes de iniciar recepción: ${invoice.folio} (${invoice.supplierName}). Motivo: ${reason.trim()}",
+                summary = "Factura eliminada antes de iniciar recepción: ${invoice.folio} (${invoice.supplierName}). Motivo: $cleanReason",
             )
-            Result.success(Unit)
+            Result.success(
+                DeleteReceptionResult(
+                    invoiceId = invoiceId,
+                    folio = invoice.folio,
+                    driveRowsDeleted = 0,
+                    driveFilesDeleted = 0,
+                    driveErrors = emptyList(),
+                    storagePathsDeleted = emptyList(),
+                ),
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1675,18 +1751,21 @@ class ReceptionOperationsRepository(
     /**
      * Eliminación completa exclusiva del Administrador:
      * - Elimina la recepción y todas sus tablas hijas en PostgreSQL (ítems, movimientos, asignaciones, lotes, incidencias, fotos).
-     * - Elimina los archivos asociados (PDF, XML, fotografías de evidencia) en Google Drive privado y su metadata en `drive_files`.
-     * - Limpia borradores, cola offline pendiente y caché local del dispositivo.
+     * - Encola y elimina físicamente los archivos asociados (PDF, XML, fotografías de evidencia) en Google Drive privado
+     *   únicamente cuando ningún otro registro los referencia.
+     * - Si falla la red, encola la eliminación en SQLite `pending_sync_ops` para reintento idempotente automático.
      */
     suspend fun deleteReceptionWithFiles(
         actor: UserAccount,
         invoiceId: String,
         reason: String,
+        folioHint: String = "",
+        operationId: String? = null,
     ): Result<DeleteReceptionResult> {
         val path = "invoices/$invoiceId"
         return try {
             core.requireUserId()
-            require(actor.isOperational && actor.roleEnum == UserRole.ADMIN) {
+            require(actor.isOperational && actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
                 "Solo el Administrador puede eliminar recepciones y sus archivos."
             }
             val cleanReason = reason.trim()
@@ -1695,19 +1774,92 @@ class ReceptionOperationsRepository(
             }
 
             if (core.useSupabase) {
-                val res = GoogleDriveEdgeClient(core.supabaseHttp())
-                    .deleteReceptionAndDriveFiles(invoiceId, cleanReason)
-                    .getOrThrow()
-                withContext(Dispatchers.IO) {
-                    effectiveLocalCache()?.clearInvoiceLocalArtifacts(invoiceId, res.storagePathsDeleted)
+                val cache = effectiveLocalCache()
+                if (cache?.isDeletionQueuedForInvoice(invoiceId) == true) {
+                    return Result.success(
+                        DeleteReceptionResult(
+                            invoiceId = invoiceId,
+                            folio = folioHint,
+                            driveRowsDeleted = 0,
+                            driveFilesDeleted = 0,
+                            driveErrors = emptyList(),
+                            storagePathsDeleted = emptyList(),
+                            queuedOffline = true,
+                        ),
+                    )
                 }
-                core.appContext?.let { ctx ->
-                    runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId) }
+
+                val opId = operationId?.takeIf { it.isNotBlank() }
+                    ?: "del_rec_${invoiceId}_${UUID.randomUUID().toString().take(8)}"
+
+                try {
+                    val res = GoogleDriveEdgeClient(core.supabaseHttp())
+                        .deleteReceptionAndDriveFiles(invoiceId, cleanReason, opId)
+                        .getOrThrow()
+                    withContext(Dispatchers.IO) {
+                        cache?.clearInvoiceLocalArtifacts(invoiceId, res.storagePathsDeleted)
+                    }
+                    core.appContext?.let { ctx ->
+                        runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId) }
+                    }
+                    if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                        cache?.enqueueDeletionSyncOp(
+                            PendingSyncOp(
+                                operationId = "retry_drive_deletions",
+                                invoiceId = "",
+                                itemId = "",
+                                opType = SyncOpType.RETRY_DRIVE_DELETIONS,
+                                payloadJson = JSONObject().put("sourceFolio", res.folio.ifBlank { folioHint }).toString(),
+                                status = SyncOpStatus.FAILED,
+                                lastError = res.driveErrors.firstOrNull()
+                                    ?: "${res.pendingQueueCount} archivo(s) pendientes por eliminar en Drive",
+                                nextRetryAtMs = System.currentTimeMillis() + 15_000L,
+                            ),
+                        )
+                        core.appContext?.let { OfflineSyncWorker.schedule(it, immediate = false) }
+                    }
+                    core.notifyLocalMutation("invoices")
+                    core.notifyLocalMutation("incidents")
+                    core.notifyLocalMutation("notifications")
+                    return Result.success(res)
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Throwable) {
+                    if (!isRetryableDeletionFailure(err)) {
+                        throw err
+                    }
+                    val errMsg = err.message ?: "Sin conexión con el servidor"
+                    val queuedOpId = cache?.enqueueDeletionSyncOp(
+                        PendingSyncOp(
+                            operationId = opId,
+                            invoiceId = invoiceId,
+                            itemId = "",
+                            opType = SyncOpType.DELETE_RECEPTION,
+                            payloadJson = JSONObject().apply {
+                                put("invoiceId", invoiceId)
+                                put("folio", folioHint)
+                                put("reason", cleanReason)
+                            }.toString(),
+                            status = SyncOpStatus.FAILED,
+                            retryCount = 1,
+                            lastError = errMsg,
+                            nextRetryAtMs = System.currentTimeMillis() + 15_000L,
+                        ),
+                    ) ?: opId
+                    core.appContext?.let { OfflineSyncWorker.schedule(it, immediate = false) }
+                    return Result.success(
+                        DeleteReceptionResult(
+                            invoiceId = invoiceId,
+                            folio = folioHint,
+                            driveRowsDeleted = 0,
+                            driveFilesDeleted = 0,
+                            driveErrors = listOf(errMsg),
+                            storagePathsDeleted = emptyList(),
+                            queuedOffline = true,
+                            operationId = queuedOpId,
+                        ),
+                    )
                 }
-                core.notifyLocalMutation("invoices")
-                core.notifyLocalMutation("incidents")
-                core.notifyLocalMutation("notifications")
-                return Result.success(res)
             }
 
             val invRef = db.collection("invoices").document(invoiceId)
@@ -1781,6 +1933,56 @@ class ReceptionOperationsRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun retryPendingDriveDeletions(
+        actor: UserAccount,
+        force: Boolean = true,
+    ): Result<RetryDriveDeletionsResult> {
+        return try {
+            core.requireUserId()
+            require(actor.isOperational && actor.roleEnum.canDeleteUnstartedInvoices()) {
+                "Solo Supervisor o Administrador pueden reintentar eliminaciones pendientes."
+            }
+            if (!core.useSupabase) {
+                return Result.success(
+                    RetryDriveDeletionsResult(
+                        processed = 0,
+                        driveFilesDeleted = 0,
+                        pendingCount = 0,
+                        driveErrors = emptyList(),
+                        items = emptyList(),
+                    ),
+                )
+            }
+            val res = GoogleDriveEdgeClient(core.supabaseHttp())
+                .retryDriveDeletions(force = force)
+                .getOrThrow()
+            if (res.pendingCount == 0 && res.driveErrors.isEmpty()) {
+                effectiveLocalCache()?.markPendingSyncSuccess("retry_drive_deletions")
+            }
+            Result.success(res)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchPendingServerDriveDeletions(
+        actor: UserAccount,
+    ): Result<List<ServerDriveDeletionItem>> {
+        return try {
+            core.requireUserId()
+            if (!core.useSupabase || !actor.isOperational || !actor.roleEnum.canDeleteUnstartedInvoices()) {
+                return Result.success(emptyList())
+            }
+            GoogleDriveEdgeClient(core.supabaseHttp()).fetchDriveDeletionQueueStatus()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
             Result.failure(e)
         }
     }

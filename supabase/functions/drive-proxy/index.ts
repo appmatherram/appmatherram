@@ -54,13 +54,27 @@ Deno.serve(async (req: Request) => {
       let mimeType = "application/octet-stream";
       let fileName = "archivo";
 
-      if (fileId) {
-        const { data: df } = await adminClient
+      const findOrgDriveFileByAnyId = async (candidate: string) => {
+        const clean = candidate.trim();
+        if (!clean) return null;
+        const byRowId = await adminClient
           .from("drive_files")
           .select("id, drive_file_id, mime_type, file_name")
-          .or(`id.eq.${fileId},drive_file_id.eq.${fileId}`)
+          .eq("id", clean)
           .eq("organization_id", staff.organizationId)
           .maybeSingle();
+        if (byRowId.data) return byRowId.data;
+        const byDriveId = await adminClient
+          .from("drive_files")
+          .select("id, drive_file_id, mime_type, file_name")
+          .eq("drive_file_id", clean)
+          .eq("organization_id", staff.organizationId)
+          .maybeSingle();
+        return byDriveId.data ?? null;
+      };
+
+      if (fileId) {
+        const df = await findOrgDriveFileByAnyId(fileId);
         if (df) {
           driveFileId = df.drive_file_id;
           mimeType = df.mime_type;
@@ -71,12 +85,7 @@ Deno.serve(async (req: Request) => {
       if (!driveFileId && storagePath) {
         if (storagePath.startsWith("drive://")) {
           const idPart = storagePath.slice("drive://".length).split("/")[0];
-          const { data: df } = await adminClient
-            .from("drive_files")
-            .select("id, drive_file_id, mime_type, file_name")
-            .or(`id.eq.${idPart},drive_file_id.eq.${idPart}`)
-            .eq("organization_id", staff.organizationId)
-            .maybeSingle();
+          const df = await findOrgDriveFileByAnyId(idPart);
           if (df) {
             driveFileId = df.drive_file_id;
             mimeType = df.mime_type;
@@ -87,14 +96,11 @@ Deno.serve(async (req: Request) => {
             .from("evidence_photos")
             .select("drive_file_id")
             .eq("storage_path", storagePath)
+            .eq("organization_id", staff.organizationId)
             .maybeSingle();
           const candidateId = ev?.drive_file_id ?? "";
           if (candidateId) {
-            const { data: df } = await adminClient
-              .from("drive_files")
-              .select("drive_file_id, mime_type, file_name")
-              .eq("id", candidateId)
-              .maybeSingle();
+            const df = await findOrgDriveFileByAnyId(candidateId);
             if (df) {
               driveFileId = df.drive_file_id;
               mimeType = df.mime_type;
@@ -258,24 +264,125 @@ Deno.serve(async (req: Request) => {
       }, 201);
     }
 
-    if (action === "delete_reception") {
+    type ClaimedQueueItem = {
+      id: string;
+      drive_file_id: string;
+      retry_count: number;
+      can_delete: boolean;
+      source_invoice_id?: string | null;
+      source_folio?: string;
+    };
+
+    const processDriveDeletionQueue = async (
+      targetDriveFileIds: string[] | null,
+      force: boolean,
+    ): Promise<{
+      processed: number;
+      driveFilesDeleted: number;
+      pendingDriveDeletions: number;
+      pendingQueueCount: number;
+      driveErrors: string[];
+    }> => {
+      const { data: claimedRaw, error: claimErr } = await adminClient.rpc("fn_claim_drive_deletion_batch", {
+        p_org_id: staff.organizationId,
+        p_drive_file_ids: targetDriveFileIds && targetDriveFileIds.length > 0 ? targetDriveFileIds : null,
+        p_limit: 50,
+        p_force: force,
+      });
+      if (claimErr) {
+        throw new Error(`No se pudo consultar la cola de eliminación: ${claimErr.message}`);
+      }
+
+      const claimed = Array.isArray(claimedRaw) ? (claimedRaw as ClaimedQueueItem[]) : [];
+      let driveFilesDeleted = 0;
+      let pendingDriveDeletions = 0;
+      const driveErrors: string[] = [];
+      const oauthReady = isDriveOAuthConfigured();
+
+      for (const item of claimed) {
+        if (!item.can_delete) {
+          continue;
+        }
+        if (!oauthReady) {
+          const msg = "Falta configuración OAuth de Google Drive en secretos del servidor.";
+          await adminClient.rpc("fn_complete_drive_deletion_item", {
+            p_queue_id: item.id,
+            p_success: false,
+            p_error: msg,
+          });
+          pendingDriveDeletions++;
+          if (!driveErrors.includes(msg)) driveErrors.push(msg);
+          continue;
+        }
+        try {
+          const res = await deletePrivateFileFromDrive(item.drive_file_id);
+          if (res.deleted || res.notFound) {
+            await adminClient.rpc("fn_complete_drive_deletion_item", {
+              p_queue_id: item.id,
+              p_success: true,
+              p_error: null,
+            });
+            driveFilesDeleted++;
+          } else {
+            const msg = `Google Drive no confirmó eliminación para ${item.drive_file_id}.`;
+            await adminClient.rpc("fn_complete_drive_deletion_item", {
+              p_queue_id: item.id,
+              p_success: false,
+              p_error: msg,
+            });
+            pendingDriveDeletions++;
+            driveErrors.push(msg);
+          }
+        } catch (delErr) {
+          const msg = delErr instanceof Error ? delErr.message : String(delErr);
+          await adminClient.rpc("fn_complete_drive_deletion_item", {
+            p_queue_id: item.id,
+            p_success: false,
+            p_error: msg,
+          });
+          pendingDriveDeletions++;
+          driveErrors.push(msg);
+        }
+      }
+
+      const { count } = await adminClient
+        .from("drive_deletion_queue")
+        .select("id", { count: "exact", head: true })
+        .eq("organization_id", staff.organizationId)
+        .in("status", ["PENDING", "IN_PROGRESS", "FAILED"]);
+
+      return {
+        processed: claimed.length,
+        driveFilesDeleted,
+        pendingDriveDeletions,
+        pendingQueueCount: Number(count ?? pendingDriveDeletions),
+        driveErrors,
+      };
+    };
+
+    if (action === "delete_unstarted_invoice") {
       if (req.method !== "POST") {
         return jsonResponse({ error: "Método no permitido." }, 405);
       }
-      if (staff.role !== "ADMIN") {
-        return jsonResponse({ error: "Solo el Administrador puede eliminar recepciones y sus archivos." }, 403);
+      if (staff.role !== "ADMIN" && staff.role !== "SUPERVISOR") {
+        return jsonResponse({ error: "Solo Administrador o Supervisor pueden eliminar facturas sin recepción iniciada." }, 403);
       }
       const payload = await req.json().catch(() => ({}));
       const invoiceId = String(payload.invoiceId ?? "").trim();
       const reason = String(payload.reason ?? "").trim();
+      const operationId = String(payload.operationId ?? "").trim();
       if (!invoiceId) {
         return jsonResponse({ error: "Se requiere invoiceId." }, 400);
       }
+      if (reason.length < 4) {
+        return jsonResponse({ error: "El motivo de eliminación es obligatorio (mínimo 4 caracteres)." }, 400);
+      }
 
-      const { data: rpcRes, error: rpcErr } = await adminClient.rpc("fn_delete_reception_complete", {
+      const { data: rpcRes, error: rpcErr } = await adminClient.rpc("fn_delete_unstarted_invoice", {
         p_invoice_id: invoiceId,
         p_reason: reason,
         p_actor_uid: staff.userId,
+        p_operation_id: operationId || null,
       });
       if (rpcErr) {
         return jsonResponse({ error: rpcErr.message }, 400);
@@ -288,29 +395,73 @@ Deno.serve(async (req: Request) => {
         ? (rpcRes.storage_paths_deleted as string[])
         : [];
 
-      let driveFilesDeleted = 0;
-      const driveErrors: string[] = [];
-      if (driveFileIds.length > 0 && isDriveOAuthConfigured()) {
-        for (const dfId of driveFileIds) {
-          if (!dfId) continue;
-          try {
-            const res = await deletePrivateFileFromDrive(dfId);
-            if (res.deleted || res.notFound) {
-              driveFilesDeleted++;
-            }
-          } catch (delErr) {
-            driveErrors.push(delErr instanceof Error ? delErr.message : String(delErr));
-          }
-        }
-      }
+      const queueResult = driveFileIds.length > 0
+        ? await processDriveDeletionQueue(driveFileIds, true)
+        : { processed: 0, driveFilesDeleted: 0, pendingDriveDeletions: 0, pendingQueueCount: 0, driveErrors: [] };
 
       return jsonResponse({
         deleted: true,
+        idempotentReplay: Boolean(rpcRes?.idempotent_replay ?? false),
         invoiceId,
         folio: String(rpcRes?.folio ?? ""),
         driveRowsDeleted: Number(rpcRes?.drive_rows_deleted ?? 0),
-        driveFilesDeleted,
-        driveErrors,
+        driveFilesDeleted: queueResult.driveFilesDeleted,
+        pendingDriveDeletions: queueResult.pendingDriveDeletions,
+        pendingQueueCount: queueResult.pendingQueueCount,
+        driveErrors: queueResult.driveErrors,
+        storagePathsDeleted,
+      }, 200);
+    }
+
+    if (action === "delete_reception") {
+      if (req.method !== "POST") {
+        return jsonResponse({ error: "Método no permitido." }, 405);
+      }
+      if (staff.role !== "ADMIN") {
+        return jsonResponse({ error: "Solo el Administrador puede eliminar recepciones y sus archivos." }, 403);
+      }
+      const payload = await req.json().catch(() => ({}));
+      const invoiceId = String(payload.invoiceId ?? "").trim();
+      const reason = String(payload.reason ?? "").trim();
+      const operationId = String(payload.operationId ?? "").trim();
+      if (!invoiceId) {
+        return jsonResponse({ error: "Se requiere invoiceId." }, 400);
+      }
+      if (reason.length < 4) {
+        return jsonResponse({ error: "El motivo de eliminación es obligatorio (mínimo 4 caracteres)." }, 400);
+      }
+
+      const { data: rpcRes, error: rpcErr } = await adminClient.rpc("fn_delete_reception_complete", {
+        p_invoice_id: invoiceId,
+        p_reason: reason,
+        p_actor_uid: staff.userId,
+        p_operation_id: operationId || null,
+      });
+      if (rpcErr) {
+        return jsonResponse({ error: rpcErr.message }, 400);
+      }
+
+      const driveFileIds = Array.isArray(rpcRes?.drive_file_ids_to_delete)
+        ? (rpcRes.drive_file_ids_to_delete as string[])
+        : [];
+      const storagePathsDeleted = Array.isArray(rpcRes?.storage_paths_deleted)
+        ? (rpcRes.storage_paths_deleted as string[])
+        : [];
+
+      const queueResult = driveFileIds.length > 0
+        ? await processDriveDeletionQueue(driveFileIds, true)
+        : { processed: 0, driveFilesDeleted: 0, pendingDriveDeletions: 0, pendingQueueCount: 0, driveErrors: [] };
+
+      return jsonResponse({
+        deleted: true,
+        idempotentReplay: Boolean(rpcRes?.idempotent_replay ?? false),
+        invoiceId,
+        folio: String(rpcRes?.folio ?? ""),
+        driveRowsDeleted: Number(rpcRes?.drive_rows_deleted ?? 0),
+        driveFilesDeleted: queueResult.driveFilesDeleted,
+        pendingDriveDeletions: queueResult.pendingDriveDeletions,
+        pendingQueueCount: queueResult.pendingQueueCount,
+        driveErrors: queueResult.driveErrors,
         storagePathsDeleted,
       }, 200);
     }
@@ -326,22 +477,88 @@ Deno.serve(async (req: Request) => {
       const driveFileIds = Array.isArray(payload.driveFileIds)
         ? (payload.driveFileIds as unknown[]).map((x) => String(x ?? "").trim()).filter(Boolean)
         : [];
+      const reason = String(payload.reason ?? "Depuración de archivos").trim();
 
-      let driveFilesDeleted = 0;
-      const driveErrors: string[] = [];
-      if (driveFileIds.length > 0 && isDriveOAuthConfigured()) {
-        for (const dfId of driveFileIds) {
-          try {
-            const res = await deletePrivateFileFromDrive(dfId);
-            if (res.deleted || res.notFound) {
-              driveFilesDeleted++;
-            }
-          } catch (delErr) {
-            driveErrors.push(delErr instanceof Error ? delErr.message : String(delErr));
-          }
-        }
+      if (driveFileIds.length === 0) {
+        return jsonResponse({ driveFilesDeleted: 0, rejectedCount: 0, pendingDriveDeletions: 0, driveErrors: [] }, 200);
       }
-      return jsonResponse({ driveFilesDeleted, driveErrors }, 200);
+
+      const { data: verifyRes, error: verifyErr } = await adminClient.rpc("fn_verify_and_enqueue_drive_files", {
+        p_org_id: staff.organizationId,
+        p_drive_file_ids: driveFileIds,
+        p_actor_uid: staff.userId,
+        p_actor_name: staff.displayName,
+        p_reason: reason,
+      });
+      if (verifyErr) {
+        return jsonResponse({ error: verifyErr.message }, 400);
+      }
+
+      const allowedIds = Array.isArray(verifyRes?.allowed_ids) ? (verifyRes.allowed_ids as string[]) : [];
+      const rejectedIds = Array.isArray(verifyRes?.rejected_ids) ? (verifyRes.rejected_ids as string[]) : [];
+
+      const queueResult = allowedIds.length > 0
+        ? await processDriveDeletionQueue(allowedIds, true)
+        : { processed: 0, driveFilesDeleted: 0, pendingDriveDeletions: 0, pendingQueueCount: 0, driveErrors: [] };
+
+      return jsonResponse({
+        driveFilesDeleted: queueResult.driveFilesDeleted,
+        rejectedCount: rejectedIds.length,
+        pendingDriveDeletions: queueResult.pendingDriveDeletions,
+        pendingQueueCount: queueResult.pendingQueueCount,
+        driveErrors: queueResult.driveErrors,
+      }, 200);
+    }
+
+    if (action === "retry_deletions") {
+      if (req.method !== "POST") {
+        return jsonResponse({ error: "Método no permitido." }, 405);
+      }
+      if (staff.role !== "ADMIN" && staff.role !== "SUPERVISOR") {
+        return jsonResponse({ error: "Solo Administrador o Supervisor pueden reintentar eliminaciones." }, 403);
+      }
+      const payload = await req.json().catch(() => ({}));
+      const force = Boolean(payload.force ?? false);
+      const targetIds = Array.isArray(payload.driveFileIds)
+        ? (payload.driveFileIds as unknown[]).map((x) => String(x ?? "").trim()).filter(Boolean)
+        : null;
+
+      const queueResult = await processDriveDeletionQueue(targetIds, force);
+      const { data: pendingRows } = await adminClient
+        .from("drive_deletion_queue")
+        .select("id, drive_file_id, source_invoice_id, source_folio, status, retry_count, last_error, next_retry_at, updated_at")
+        .eq("organization_id", staff.organizationId)
+        .in("status", ["PENDING", "IN_PROGRESS", "FAILED"])
+        .order("created_at", { ascending: false })
+        .limit(50);
+
+      return jsonResponse({
+        processed: queueResult.processed,
+        driveFilesDeleted: queueResult.driveFilesDeleted,
+        pendingCount: pendingRows?.length ?? queueResult.pendingQueueCount,
+        driveErrors: queueResult.driveErrors,
+        items: pendingRows ?? [],
+      }, 200);
+    }
+
+    if (action === "deletion_queue_status") {
+      if (staff.role !== "ADMIN" && staff.role !== "SUPERVISOR") {
+        return jsonResponse({ error: "Solo Administrador o Supervisor pueden consultar la cola de eliminación." }, 403);
+      }
+      const { data: pendingRows, error: qErr } = await adminClient
+        .from("drive_deletion_queue")
+        .select("id, drive_file_id, source_invoice_id, source_folio, status, retry_count, last_error, next_retry_at, updated_at")
+        .eq("organization_id", staff.organizationId)
+        .in("status", ["PENDING", "IN_PROGRESS", "FAILED"])
+        .order("created_at", { ascending: false })
+        .limit(50);
+      if (qErr) {
+        return jsonResponse({ error: qErr.message }, 400);
+      }
+      return jsonResponse({
+        pendingCount: pendingRows?.length ?? 0,
+        items: pendingRows ?? [],
+      }, 200);
     }
 
     return jsonResponse({ error: "Acción no soportada." }, 400);

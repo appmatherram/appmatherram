@@ -19,6 +19,7 @@ import com.example.data.local.NetworkMonitor
 import com.example.data.local.PreviewSeedData
 import com.example.data.local.UserLocalPreferences
 import com.example.data.media.EvidencePhotoManager
+import com.example.data.remote.ServerDriveDeletionItem
 import com.example.data.remote.SupabaseConfig
 import com.example.data.remote.SupabaseRealtimeClient
 import com.example.data.repository.DuplicateInvoiceMatch
@@ -32,6 +33,8 @@ import com.example.data.repository.ReceptionRepository
 import com.example.data.repository.StaffAccessResult
 import com.example.data.repository.UserRepository
 import com.example.data.sync.OfflineSyncWorker
+import com.example.data.sync.PendingSyncOp
+import com.example.data.sync.SyncOpType
 import com.example.data.sync.SystemHealthUiState
 import com.example.domain.catalog.CodeInterpreter
 import com.example.domain.catalog.LocalProductComparator
@@ -235,6 +238,21 @@ class MainViewModel(
 
     val pendingSyncOpsCount: StateFlow<Int> = localCache?.totalPendingSyncOps
         ?: MutableStateFlow(0).asStateFlow()
+
+    val pendingDeletionOps: StateFlow<List<PendingSyncOp>> = localCache?.pendingDeletionOps
+        ?: MutableStateFlow<List<PendingSyncOp>>(emptyList()).asStateFlow()
+
+    private val _serverPendingDriveDeletions = MutableStateFlow<List<ServerDriveDeletionItem>>(emptyList())
+    val serverPendingDriveDeletions: StateFlow<List<ServerDriveDeletionItem>> = _serverPendingDriveDeletions.asStateFlow()
+
+    private val _deletingInvoiceIds = MutableStateFlow<Set<String>>(emptySet())
+    val deletingInvoiceIds: StateFlow<Set<String>> = _deletingInvoiceIds.asStateFlow()
+
+    private val _isRetryingDeletions = MutableStateFlow(false)
+    val isRetryingDeletions: StateFlow<Boolean> = _isRetryingDeletions.asStateFlow()
+
+    private val _lastDeletionError = MutableStateFlow<String?>(null)
+    val lastDeletionError: StateFlow<String?> = _lastDeletionError.asStateFlow()
 
     val pendingSyncOpsForActiveInvoice: StateFlow<Int> = combine(
         _activeInvoiceId,
@@ -516,6 +534,34 @@ class MainViewModel(
         } else {
             refreshStaffAccess()
             observeLiveProfileUpdates()
+            viewModelScope.launch(Dispatchers.IO) {
+                localCache?.getTotalPendingSyncCount()
+            }
+            viewModelScope.launch {
+                var previousQueuedInvoiceDeletions = emptySet<String>()
+                pendingDeletionOps.collect { ops ->
+                    val currentQueuedInvoiceDeletions = ops
+                        .filter {
+                            (it.opType == SyncOpType.DELETE_UNSTARTED_INVOICE || it.opType == SyncOpType.DELETE_RECEPTION) &&
+                                it.invoiceId.isNotBlank()
+                        }
+                        .map { it.invoiceId }
+                        .toSet()
+                    val firstErr = ops.firstNotNullOfOrNull { it.lastError?.takeIf { err -> err.isNotBlank() } }
+                    if (firstErr != null) {
+                        _lastDeletionError.value = firstErr
+                    } else if (ops.isEmpty() && _serverPendingDriveDeletions.value.isEmpty()) {
+                        _lastDeletionError.value = null
+                    }
+                    if ((previousQueuedInvoiceDeletions - currentQueuedInvoiceDeletions).isNotEmpty()) {
+                        receptionRepository.notifyLocalMutation("invoices")
+                        receptionRepository.notifyLocalMutation("incidents")
+                        loadSystemHealthMetrics(force = true)
+                        refreshPendingServerDriveDeletions()
+                    }
+                    previousQueuedInvoiceDeletions = currentQueuedInvoiceDeletions
+                }
+            }
             viewModelScope.launch {
                 preferencesStore.preferences.collect { prefs ->
                     if (_activeInvoiceId.value == null && !prefs.lastSelectedInvoiceId.isNullOrBlank()) {
@@ -545,6 +591,9 @@ class MainViewModel(
                 launch { catalogRepository.syncCatalogIncremental(forceFull = false) }
                 launch { loadOperationalSettingsOnce() }
                 launch { loadOpenIncidentsSummaryIfNeeded() }
+                if (access.account.roleEnum.canDeleteUnstartedInvoices()) {
+                    launch { refreshPendingServerDriveDeletions() }
+                }
                 appContext?.let { ctx -> launch { OfflineSyncWorker.schedule(ctx) } }
             }
         }
@@ -572,19 +621,97 @@ class MainViewModel(
             val activeConns = realtimeClient?.activeConnectionCount?.value ?: 0
             val state = userRepository.fetchSystemHealthMetrics(activeRealtimeConnections = activeConns)
             _systemHealthState.value = state
+            refreshPendingServerDriveDeletions()
+        }
+    }
+
+    fun refreshPendingServerDriveDeletions() {
+        if (isPreviewMode || !isOnline.value) return
+        val actor = currentAccount.value ?: return
+        if (!actor.roleEnum.canDeleteUnstartedInvoices()) return
+        viewModelScope.launch {
+            operationsRepository.fetchPendingServerDriveDeletions(actor).onSuccess { items ->
+                _serverPendingDriveDeletions.value = items
+                val srvErr = items.firstNotNullOfOrNull { it.lastError?.takeIf { e -> e.isNotBlank() } }
+                if (srvErr != null && _lastDeletionError.value.isNullOrBlank()) {
+                    _lastDeletionError.value = srvErr
+                } else if (items.isEmpty() && pendingDeletionOps.value.isEmpty()) {
+                    _lastDeletionError.value = null
+                }
+            }
+        }
+    }
+
+    fun retryPendingDeletionsNow(context: Context? = appContext) {
+        if (isPreviewMode || _isRetryingDeletions.value) return
+        val actor = currentAccount.value ?: return
+        if (!actor.roleEnum.canDeleteUnstartedInvoices()) {
+            showMessage("Solo Supervisor o Administrador pueden reintentar eliminaciones pendientes.")
+            return
+        }
+        viewModelScope.launch {
+            _isRetryingDeletions.value = true
+            try {
+                val localOps = withContext(Dispatchers.IO) {
+                    localCache?.resetRetryTimestampsForImmediateRetry()
+                    localCache?.getPendingDeletionOps().orEmpty()
+                }
+                if (localOps.isNotEmpty()) {
+                    context?.let { OfflineSyncWorker.schedule(it, immediate = true) }
+                }
+                if (!isOnline.value) {
+                    showMessage("Sin conexión. Los reintentos se ejecutarán automáticamente al volver la red.")
+                    return@launch
+                }
+                operationsRepository.retryPendingDriveDeletions(actor, force = true).fold(
+                    onSuccess = { res ->
+                        val firstErr = res.driveErrors.firstOrNull()
+                        _lastDeletionError.value = firstErr
+                        val msg = when {
+                            res.driveFilesDeleted > 0 && res.pendingCount == 0 ->
+                                "Se eliminaron ${res.driveFilesDeleted} archivo(s) pendientes de Google Drive."
+                            res.pendingCount > 0 ->
+                                "Quedan ${res.pendingCount} archivo(s) pendientes en Drive${if (firstErr != null) ": $firstErr" else ""}."
+                            localOps.isNotEmpty() ->
+                                "Reintento de eliminaciones en cola iniciado."
+                            else -> "No hay archivos pendientes por eliminar."
+                        }
+                        showMessage(msg)
+                        refreshPendingServerDriveDeletions()
+                        loadSystemHealthMetrics(force = true)
+                    },
+                    onFailure = { err ->
+                        val msg = toUserFacingErrorMessage(err, "No se pudieron reintentar las eliminaciones.")
+                        _lastDeletionError.value = msg
+                        showMessage(msg)
+                    },
+                )
+            } finally {
+                _isRetryingDeletions.value = false
+            }
         }
     }
 
     fun triggerManualSyncNow() {
         val ctx = appContext ?: return
         viewModelScope.launch {
-            val pending = withContext(Dispatchers.IO) { localCache?.getTotalPendingSyncCount() ?: 0 }
-            if (pending == 0) {
+            val pending = withContext(Dispatchers.IO) {
+                localCache?.resetRetryTimestampsForImmediateRetry()
+                localCache?.getTotalPendingSyncCount() ?: 0
+            }
+            val serverDrivePending = _serverPendingDriveDeletions.value.size
+            if (pending == 0 && serverDrivePending == 0) {
                 showMessage("No hay operaciones pendientes en cola offline.")
                 return@launch
             }
-            OfflineSyncWorker.schedule(ctx)
-            showMessage("Sincronización en segundo plano programada ($pending pendientes).")
+            if (pending > 0) {
+                OfflineSyncWorker.schedule(ctx, immediate = true)
+            }
+            if (serverDrivePending > 0 && isOnline.value) {
+                retryPendingDeletionsNow(ctx)
+            } else {
+                showMessage("Sincronización en segundo plano programada ($pending pendientes).")
+            }
         }
     }
 
@@ -2800,26 +2927,84 @@ class MainViewModel(
         }
     }
 
-    fun deleteUnstartedInvoice(invoiceId: String, reason: String) {
-        val actor = currentAccount.value ?: return
+    fun deleteUnstartedInvoice(
+        invoiceId: String,
+        reason: String,
+        folioHint: String = "",
+        onResult: (Boolean) -> Unit = {},
+    ) {
+        val actor = currentAccount.value ?: run {
+            onResult(false)
+            return
+        }
+        if (!actor.roleEnum.canDeleteUnstartedInvoices()) {
+            showMessage("Solo Supervisor o Administrador pueden eliminar facturas sin recepción iniciada.")
+            onResult(false)
+            return
+        }
         if (isPreviewMode) {
             previewInvoices.value = previewInvoices.value.filter { it.id != invoiceId }
             showMessage("Factura eliminada.")
             if (_activeInvoiceId.value == invoiceId) _activeInvoiceId.value = null
+            onResult(true)
             return
         }
-        if (!isOnline.value) {
-            showMessage("Se requiere conexión con el servidor para eliminar una factura.")
+        if (invoiceId in _deletingInvoiceIds.value) {
+            showMessage("Ya hay una eliminación en curso para esta factura.")
+            onResult(false)
             return
         }
         viewModelScope.launch {
-            operationsRepository.deleteUnstartedInvoice(actor, invoiceId, reason).fold(
-                onSuccess = {
-                    showMessage("Factura eliminada correctamente.")
-                    if (_activeInvoiceId.value == invoiceId) _activeInvoiceId.value = null
-                },
-                onFailure = { showMessage(toUserFacingErrorMessage(it, "No se pudo eliminar la factura.")) },
-            )
+            val alreadyQueued = withContext(Dispatchers.IO) { localCache?.isDeletionQueuedForInvoice(invoiceId) == true }
+            if (alreadyQueued) {
+                showMessage("Esta factura ya está en cola para eliminarse automáticamente.")
+                onResult(false)
+                return@launch
+            }
+            _deletingInvoiceIds.value = _deletingInvoiceIds.value + invoiceId
+            try {
+                operationsRepository.deleteUnstartedInvoice(
+                    actor = actor,
+                    invoiceId = invoiceId,
+                    reason = reason,
+                    folioHint = folioHint,
+                ).fold(
+                    onSuccess = { res ->
+                        if (res.queuedOffline) {
+                            _lastDeletionError.value = res.driveErrors.firstOrNull()
+                            val label = res.folio.ifBlank { folioHint.ifBlank { "seleccionada" } }
+                            showMessage("Factura $label en cola para eliminarse al recuperar conexión.")
+                            onResult(true)
+                        } else {
+                            if (_activeInvoiceId.value == invoiceId) _activeInvoiceId.value = null
+                            val fileNote = when {
+                                res.driveFilesDeleted > 0 -> " y ${res.driveFilesDeleted} archivo(s) de Drive eliminados"
+                                res.driveRowsDeleted > 0 -> " y ${res.driveRowsDeleted} referencia(s) limpiadas"
+                                else -> ""
+                            }
+                            val pendingNote = if (res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                                val firstErr = res.driveErrors.firstOrNull()
+                                _lastDeletionError.value = firstErr
+                                " (${res.pendingQueueCount.coerceAtLeast(1)} archivo(s) en cola de reintento${if (firstErr != null) ": $firstErr" else ""})"
+                            } else {
+                                ""
+                            }
+                            showMessage("Factura ${res.folio.ifBlank { folioHint }} eliminada$fileNote$pendingNote.")
+                            refreshPendingServerDriveDeletions()
+                            loadSystemHealthMetrics(force = true)
+                            onResult(true)
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = toUserFacingErrorMessage(err, "No se pudo eliminar la factura.")
+                        _lastDeletionError.value = msg
+                        showMessage(msg)
+                        onResult(false)
+                    },
+                )
+            } finally {
+                _deletingInvoiceIds.value = _deletingInvoiceIds.value - invoiceId
+            }
         }
     }
 
@@ -2828,9 +3013,12 @@ class MainViewModel(
         reason: String,
         onResult: (Boolean) -> Unit = {},
     ) {
-        val actor = currentAccount.value ?: return
-        if (actor.roleEnum != UserRole.ADMIN) {
-            showMessage("Solo el Administrador puede eliminar recepciones y sus archivos.")
+        val actor = currentAccount.value ?: run {
+            onResult(false)
+            return
+        }
+        if (!actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
+            showMessage("Solo el Administrador puede eliminar recepciones iniciadas o cerradas.")
             onResult(false)
             return
         }
@@ -2841,34 +3029,63 @@ class MainViewModel(
             onResult(true)
             return
         }
-        if (!isOnline.value) {
-            showMessage("Se requiere conexión con el servidor para eliminar la recepción y sus archivos.")
+        if (invoice.id in _deletingInvoiceIds.value) {
+            showMessage("Ya hay una eliminación en curso para ${invoice.folio}.")
             onResult(false)
             return
         }
         viewModelScope.launch {
-            operationsRepository.deleteReceptionWithFiles(actor, invoice.id, reason).fold(
-                onSuccess = { res ->
-                    if (_activeInvoiceId.value == invoice.id) {
-                        _activeInvoiceId.value = null
-                    }
-                    val fileNote = when {
-                        res.driveFilesDeleted > 0 -> " y ${res.driveFilesDeleted} archivo(s) de Drive eliminados"
-                        res.driveRowsDeleted > 0 -> " y ${res.driveRowsDeleted} referencia(s) de archivo limpiadas"
-                        else -> ""
-                    }
-                    val warnNote = if (res.driveErrors.isNotEmpty()) {
-                        " (aviso Drive: ${res.driveErrors.first()})"
-                    } else ""
-                    showMessage("Recepción ${invoice.folio} eliminada$fileNote$warnNote.")
-                    loadSystemHealthMetrics(force = true)
-                    onResult(true)
-                },
-                onFailure = { err ->
-                    showMessage(toUserFacingErrorMessage(err, "No se pudo eliminar la recepción."))
-                    onResult(false)
-                },
-            )
+            val alreadyQueued = withContext(Dispatchers.IO) { localCache?.isDeletionQueuedForInvoice(invoice.id) == true }
+            if (alreadyQueued) {
+                showMessage("La recepción ${invoice.folio} ya está en cola para eliminarse.")
+                onResult(false)
+                return@launch
+            }
+            _deletingInvoiceIds.value = _deletingInvoiceIds.value + invoice.id
+            try {
+                operationsRepository.deleteReceptionWithFiles(
+                    actor = actor,
+                    invoiceId = invoice.id,
+                    reason = reason,
+                    folioHint = invoice.folio,
+                ).fold(
+                    onSuccess = { res ->
+                        if (res.queuedOffline) {
+                            _lastDeletionError.value = res.driveErrors.firstOrNull()
+                            showMessage("Eliminación de ${invoice.folio} en cola persistente para reintentar automáticamente.")
+                            onResult(true)
+                        } else {
+                            if (_activeInvoiceId.value == invoice.id) {
+                                _activeInvoiceId.value = null
+                            }
+                            val fileNote = when {
+                                res.driveFilesDeleted > 0 -> " y ${res.driveFilesDeleted} archivo(s) de Drive eliminados"
+                                res.driveRowsDeleted > 0 -> " y ${res.driveRowsDeleted} referencia(s) de archivo limpiadas"
+                                else -> ""
+                            }
+                            val warnNote = if (res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                                val firstErr = res.driveErrors.firstOrNull()
+                                _lastDeletionError.value = firstErr
+                                " (${res.pendingQueueCount.coerceAtLeast(1)} archivo(s) de Drive en cola de reintento${if (firstErr != null) ": $firstErr" else ""})"
+                            } else {
+                                ""
+                            }
+                            showMessage("Recepción ${invoice.folio} eliminada$fileNote$warnNote.")
+                            refreshPendingServerDriveDeletions()
+                            loadSystemHealthMetrics(force = true)
+                            onResult(true)
+                        }
+                    },
+                    onFailure = { err ->
+                        val msg = toUserFacingErrorMessage(err, "No se pudo eliminar la recepción.")
+                        _lastDeletionError.value = msg
+                        showMessage(msg)
+                        onResult(false)
+                    },
+                )
+            } finally {
+                _deletingInvoiceIds.value = _deletingInvoiceIds.value - invoice.id
+            }
         }
     }
 

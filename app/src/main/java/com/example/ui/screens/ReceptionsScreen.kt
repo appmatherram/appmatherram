@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -32,12 +34,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.remote.ServerDriveDeletionItem
+import com.example.data.sync.PendingSyncOp
 import com.example.domain.model.Invoice
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.UserAccount
-import com.example.domain.model.UserRole
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.ErrorStateBlock
@@ -61,12 +66,22 @@ fun ReceptionsScreen(
     onOpenPdfImport: () -> Unit,
     onRetry: () -> Unit,
     onDeleteInvoice: ((Invoice, String) -> Unit)? = null,
+    pendingDeletionOps: List<PendingSyncOp> = emptyList(),
+    serverPendingDriveDeletions: List<ServerDriveDeletionItem> = emptyList(),
+    deletingInvoiceIds: Set<String> = emptySet(),
+    isRetryingDeletions: Boolean = false,
+    onRetryPendingDeletions: (() -> Unit)? = null,
 ) {
     val ext = MatherramTheme.colors
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf("ALL") }
     var deleteTarget by remember { mutableStateOf<Invoice?>(null) }
     var deleteReason by remember { mutableStateOf("") }
+    val queuedDeletionByInvoiceId = remember(pendingDeletionOps) {
+        pendingDeletionOps
+            .filter { it.invoiceId.isNotBlank() }
+            .associateBy { it.invoiceId }
+    }
 
     val filterOptions = remember {
         listOf(
@@ -139,6 +154,66 @@ fun ReceptionsScreen(
         }
         HorizontalDivider(color = ext.divider)
 
+        val totalQueuedDeletions = pendingDeletionOps.size + serverPendingDriveDeletions.size
+        if (account.roleEnum.canDeleteUnstartedInvoices() && totalQueuedDeletions > 0) {
+            val latestDeletionError = pendingDeletionOps.firstNotNullOfOrNull { it.lastError?.takeIf { e -> e.isNotBlank() } }
+                ?: serverPendingDriveDeletions.firstNotNullOfOrNull { it.lastError?.takeIf { e -> e.isNotBlank() } }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(ext.statusReviewSurface)
+                    .border(1.dp, ext.statusReview.copy(alpha = 0.35f), MaterialTheme.shapes.small)
+                    .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs)
+                    .testTag("receptions_deletion_queue_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = buildString {
+                            append("Eliminaciones pendientes: ")
+                            if (pendingDeletionOps.isNotEmpty()) append("${pendingDeletionOps.size} en teléfono")
+                            if (pendingDeletionOps.isNotEmpty() && serverPendingDriveDeletions.isNotEmpty()) append(" · ")
+                            if (serverPendingDriveDeletions.isNotEmpty()) append("${serverPendingDriveDeletions.size} en Drive")
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!latestDeletionError.isNullOrBlank()) {
+                        Text(
+                            text = latestDeletionError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.statusIncident,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (onRetryPendingDeletions != null) {
+                    TextButton(
+                        enabled = !isRetryingDeletions,
+                        onClick = onRetryPendingDeletions,
+                        modifier = Modifier.testTag("receptions_retry_deletions_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = "Reintentar eliminaciones pendientes",
+                            tint = ext.brandRed,
+                        )
+                        Text(
+                            text = if (isRetryingDeletions) "Reintentando…" else "Reintentar",
+                            color = ext.brandRed,
+                            modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+
         when (invoicesState) {
             UiState.Loading -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -193,10 +268,22 @@ fun ReceptionsScreen(
                             )
                         }
                         items(filtered, key = { it.id }) { invoice ->
+                            val isDeletingRow = invoice.id in deletingInvoiceIds
+                            val queuedOp = queuedDeletionByInvoiceId[invoice.id]
                             OperationalInvoiceRow(
                                 invoice = invoice,
                                 onClick = { onOpenInvoice(invoice.id) },
-                                onDeleteClick = if (account.roleEnum == UserRole.ADMIN && onDeleteInvoice != null) {
+                                isDeleting = isDeletingRow,
+                                deletionStatusLabel = when {
+                                    isDeletingRow -> "Eliminando…"
+                                    queuedOp != null -> "En cola"
+                                    else -> null
+                                },
+                                onDeleteClick = if (onDeleteInvoice != null &&
+                                    invoice.canBeDeletedBy(account.roleEnum) &&
+                                    !isDeletingRow &&
+                                    queuedOp == null
+                                ) {
                                     {
                                         deleteReason = ""
                                         deleteTarget = invoice
@@ -215,34 +302,43 @@ fun ReceptionsScreen(
     val targetToDelete = deleteTarget
     if (targetToDelete != null && onDeleteInvoice != null) {
         val reasonTrimmed = deleteReason.trim()
+        val isDeletingTarget = targetToDelete.id in deletingInvoiceIds
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.large,
             title = {
                 Text(
-                    text = "Eliminar recepción ${targetToDelete.folio}",
+                    text = if (targetToDelete.isUnstarted) {
+                        "Eliminar factura ${targetToDelete.folio}"
+                    } else {
+                        "Eliminar recepción ${targetToDelete.folio}"
+                    },
                     style = MaterialTheme.typography.titleLarge,
                 )
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
                     Text(
-                        text = "Se eliminarán la factura, sus conteos e incidencias y sus archivos en Drive para liberar espacio.",
+                        text = if (targetToDelete.isUnstarted) {
+                            "Esta factura aún no inicia recepción. Se eliminará junto con su PDF/XML si ningún otro registro los usa, conservando auditoría."
+                        } else {
+                            "Recepción ${targetToDelete.statusEnum.labelEs.lowercase()}. Se eliminarán conteos, incidencias y archivos de Drive no referenciados, conservando auditoría."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = ext.textSecondary,
                     )
                     if (!isOnline) {
                         Text(
-                            text = "Conéctate a internet para eliminar archivos en la nube.",
+                            text = "Sin conexión: la eliminación se guardará en cola persistente para ejecutarse automáticamente al volver la red.",
                             style = MaterialTheme.typography.labelSmall,
-                            color = ext.statusIncident,
+                            color = ext.statusReview,
                         )
                     }
                     MatherramTextField(
                         value = deleteReason,
                         onValueChange = { deleteReason = it },
-                        label = "Motivo (mín. 4 caracteres)",
+                        label = "Motivo obligatorio (mín. 4 caracteres)",
                         placeholder = "Ej. Factura duplicada",
                         singleLine = false,
                         testTag = "delete_reception_reason_input",
@@ -251,7 +347,7 @@ fun ReceptionsScreen(
             },
             confirmButton = {
                 TextButton(
-                    enabled = isOnline && reasonTrimmed.length >= 4,
+                    enabled = !isDeletingTarget && reasonTrimmed.length >= 4,
                     onClick = {
                         val inv = targetToDelete
                         deleteTarget = null
@@ -260,8 +356,8 @@ fun ReceptionsScreen(
                     modifier = Modifier.testTag("confirm_delete_reception_button"),
                 ) {
                     Text(
-                        text = "Eliminar",
-                        color = if (isOnline && reasonTrimmed.length >= 4) ext.statusIncident else ext.textTertiary,
+                        text = if (isOnline) "Eliminar" else "Poner en cola",
+                        color = if (!isDeletingTarget && reasonTrimmed.length >= 4) ext.statusIncident else ext.textTertiary,
                     )
                 }
             },

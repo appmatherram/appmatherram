@@ -160,3 +160,51 @@ test("Storage optimization and reception deletion migration + Edge Functions + m
   assert.ok(!body.includes('put("normalized_all_codes"'), "normalized_all_codes must NOT be sent to PostgreSQL");
   assert.ok(!body.includes('put("search_tokens"'), "search_tokens must NOT be sent to PostgreSQL");
 });
+
+test("Safe deletion migration and drive-proxy enforce roles, audit metadata, unreferenced Drive removal, and persistent retry queue", () => {
+  const mig0006 = fs.readFileSync("supabase/migrations/202612200001_safe_deletion_and_drive_queue.sql", "utf8");
+
+  // Previous migrations must remain intact and products catalog untouched
+  assert.ok(fs.existsSync("supabase/migrations/202612190005_storage_optimization_and_delete_reception.sql"));
+  assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0006),
+    "202612200001 migration must NOT modify or delete from public.products catalog");
+
+  // Persistent queue table, deduplication index, and RLS
+  assert.ok(mig0006.includes("CREATE TABLE IF NOT EXISTS public.drive_deletion_queue"));
+  assert.ok(mig0006.includes("ALTER TABLE public.drive_deletion_queue ENABLE ROW LEVEL SECURITY;"));
+  assert.ok(mig0006.includes("uq_drive_deletion_queue_org_file_active"));
+  assert.ok(mig0006.includes("ON public.drive_deletion_queue (organization_id, drive_file_id)"));
+
+  // Audit logs enhancements & mandatory reason
+  assert.ok(mig0006.includes("ADD COLUMN IF NOT EXISTS reason TEXT"));
+  assert.ok(mig0006.includes("ADD COLUMN IF NOT EXISTS metadata JSONB"));
+  assert.ok(mig0006.includes("IF LENGTH(v_clean_reason) < 4 THEN"));
+
+  // Transactional functions & reference counting
+  assert.ok(mig0006.includes("CREATE OR REPLACE FUNCTION public.fn_is_drive_file_referenced"));
+  assert.ok(mig0006.includes("CREATE OR REPLACE FUNCTION public.fn_delete_unstarted_invoice"));
+  assert.ok(mig0006.includes("CREATE OR REPLACE FUNCTION public.fn_delete_reception_complete"));
+  assert.ok(mig0006.includes("CREATE OR REPLACE FUNCTION public.fn_claim_drive_deletion_batch"));
+  assert.ok(mig0006.includes("CREATE OR REPLACE FUNCTION public.fn_complete_drive_deletion_item"));
+  assert.ok(mig0006.includes("CREATE OR REPLACE FUNCTION public.fn_verify_and_enqueue_drive_files"));
+  assert.ok(mig0006.includes("FOR UPDATE SKIP LOCKED"));
+
+  // Role restrictions: ADMIN & SUPERVISOR for unstarted invoice, ADMIN only for reception
+  assert.ok(mig0006.includes("role IN ('ADMIN', 'SUPERVISOR')"));
+  assert.ok(mig0006.includes("current_staff_is_supervisor_or_admin()"));
+  assert.ok(mig0006.includes("current_staff_is_admin()"));
+
+  // Edge function actions & security
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+  assert.ok(proxyTs.includes('action === "delete_unstarted_invoice"'));
+  assert.ok(proxyTs.includes('action === "delete_reception"'));
+  assert.ok(proxyTs.includes('action === "delete_files"'));
+  assert.ok(proxyTs.includes('action === "retry_deletions"'));
+  assert.ok(proxyTs.includes('action === "deletion_queue_status"'));
+  assert.ok(proxyTs.includes("fn_delete_unstarted_invoice"));
+  assert.ok(proxyTs.includes("fn_verify_and_enqueue_drive_files"));
+  assert.ok(proxyTs.includes("fn_claim_drive_deletion_batch"));
+  assert.ok(proxyTs.includes("fn_complete_drive_deletion_item"));
+  assert.ok(!proxyTs.includes("drive_file_id.eq."), "Must avoid unescaped .or() string interpolation in download lookup");
+});
+

@@ -42,6 +42,8 @@ enum class UserRole(val labelEs: String) {
     fun canManageCatalog(): Boolean = this == ADMIN || this == SUPERVISOR
     fun canViewReports(): Boolean = this == ADMIN || this == SUPERVISOR
     fun canViewAudit(): Boolean = this == ADMIN || this == SUPERVISOR
+    fun canDeleteUnstartedInvoices(): Boolean = this == ADMIN || this == SUPERVISOR
+    fun canDeleteStartedOrClosedReceptions(): Boolean = this == ADMIN
     fun canManageEmployees(): Boolean = this == ADMIN
     fun canManageSettings(): Boolean = this == ADMIN
 
@@ -600,6 +602,19 @@ data class Invoice(
     /** Exactitud de recepción = códigos sin diferencias / códigos revisados * 100; null si 0 revisados */
     val accuracyPercent: Double?
         get() = if (reviewedCodes <= 0L) null else (correctCodes.toDouble() / reviewedCodes.toDouble()) * 100.0
+
+    val isUnstarted: Boolean
+        get() = (statusEnum == InvoiceStatus.PENDING_VALIDATION || statusEnum == InvoiceStatus.PENDING_RECEPTION) &&
+            movementCount == 0L &&
+            reviewedCodes == 0L &&
+            totalReceivedPieces == 0L &&
+            startedAt == null
+
+    fun canBeDeletedBy(role: UserRole): Boolean = when {
+        role.canDeleteStartedOrClosedReceptions() -> true
+        role.canDeleteUnstartedInvoices() -> isUnstarted
+        else -> false
+    }
 }
 
 @Keep

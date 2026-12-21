@@ -113,6 +113,10 @@ fun AccountTeamScreen(
     val isBackingUpToDrive by viewModel.isBackingUpToDrive.collectAsStateWithLifecycle()
     val isPruningStorage by viewModel.isPruningStorage.collectAsStateWithLifecycle()
     val pendingSyncOpsCount by viewModel.pendingSyncOpsCount.collectAsStateWithLifecycle()
+    val pendingDeletionOps by viewModel.pendingDeletionOps.collectAsStateWithLifecycle()
+    val serverPendingDriveDeletions by viewModel.serverPendingDriveDeletions.collectAsStateWithLifecycle()
+    val isRetryingDeletions by viewModel.isRetryingDeletions.collectAsStateWithLifecycle()
+    val lastDeletionError by viewModel.lastDeletionError.collectAsStateWithLifecycle()
     val syncStatus by catalogViewModel?.catalogSyncStatus?.collectAsStateWithLifecycle()
         ?: remember { mutableStateOf(com.example.domain.model.CatalogSyncStatus()) }
     val migrationInspection by catalogViewModel?.migrationInspection?.collectAsStateWithLifecycle()
@@ -725,6 +729,24 @@ fun AccountTeamScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (pendingSyncOpsCount > 0) ext.statusReview else ext.textSecondary,
                             )
+                            val totalPendingDeletions = pendingDeletionOps.size + serverPendingDriveDeletions.size
+                            if (totalPendingDeletions > 0 || !lastDeletionError.isNullOrBlank()) {
+                                Text(
+                                    text = "Eliminaciones pendientes: ${pendingDeletionOps.size} en teléfono · ${serverPendingDriveDeletions.size} en Drive",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.statusIncident,
+                                )
+                                val errDetail = pendingDeletionOps.firstNotNullOfOrNull { it.lastError?.takeIf { e -> e.isNotBlank() } }
+                                    ?: serverPendingDriveDeletions.firstNotNullOfOrNull { it.lastError?.takeIf { e -> e.isNotBlank() } }
+                                    ?: lastDeletionError
+                                if (!errDetail.isNullOrBlank()) {
+                                    Text(
+                                        text = "Último aviso de eliminación: $errDetail",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ext.textSecondary,
+                                    )
+                                }
+                            }
                             val backupSummary = if (!systemHealth.lastBackupFileName.isNullOrBlank()) {
                                 "Último respaldo: ${systemHealth.lastBackupFileName} (${systemHealth.lastBackupCreatedAt.orEmpty().take(16).replace('T', ' ')})"
                             } else {
@@ -757,6 +779,16 @@ fun AccountTeamScreen(
                                     onClick = { viewModel.triggerManualSyncNow() },
                                     modifier = Modifier.weight(1f),
                                     testTag = "admin_sync_queue_button",
+                                )
+                            }
+                            if (totalPendingDeletions > 0) {
+                                MatherramSecondaryButton(
+                                    text = if (isRetryingDeletions) "Reintentando…" else "Reintentar eliminaciones ($totalPendingDeletions)",
+                                    icon = Icons.Default.Sync,
+                                    enabled = !isRetryingDeletions,
+                                    onClick = { viewModel.retryPendingDeletionsNow(context) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "admin_retry_deletions_button",
                                 )
                             }
                             if (SupabaseConfig.isConfigured) {

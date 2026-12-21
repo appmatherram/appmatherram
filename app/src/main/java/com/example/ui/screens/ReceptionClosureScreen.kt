@@ -93,10 +93,16 @@ fun ReceptionClosureScreen(
     val incidents by viewModel.incidents.collectAsStateWithLifecycle()
     val pendingDrafts by viewModel.pendingDrafts.collectAsStateWithLifecycle()
     val pendingOfflineSyncCount by viewModel.pendingSyncOpsForActiveInvoice.collectAsStateWithLifecycle()
+    val pendingDeletionOps by viewModel.pendingDeletionOps.collectAsStateWithLifecycle()
+    val serverPendingDriveDeletions by viewModel.serverPendingDriveDeletions.collectAsStateWithLifecycle()
+    val deletingInvoiceIds by viewModel.deletingInvoiceIds.collectAsStateWithLifecycle()
+    val isRetryingDeletions by viewModel.isRetryingDeletions.collectAsStateWithLifecycle()
+    val lastDeletionError by viewModel.lastDeletionError.collectAsStateWithLifecycle()
 
     LaunchedEffect(invoiceId) {
         viewModel.selectActiveInvoice(invoiceId)
         viewModel.loadOpenIncidentsSummaryIfNeeded()
+        viewModel.refreshPendingServerDriveDeletions()
     }
 
     val currentInvoice = invoice
@@ -475,7 +481,10 @@ fun ReceptionClosureScreen(
                 }
             }
 
-            if (account.roleEnum == UserRole.ADMIN) {
+            if (account.roleEnum.canDeleteStartedOrClosedReceptions()) {
+                val queuedOpForInvoice = pendingDeletionOps.firstOrNull { it.invoiceId == currentInvoice.id }
+                val isDeletingThis = isDeletingReception || currentInvoice.id in deletingInvoiceIds
+                val hasPendingRetries = pendingDeletionOps.isNotEmpty() || serverPendingDriveDeletions.isNotEmpty()
                 item {
                     SectionHeader(title = "Administrar folio")
                     HairlineSection {
@@ -484,19 +493,45 @@ fun ReceptionClosureScreen(
                             verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                         ) {
                             Text(
-                                text = "Elimina este folio y libera el espacio de sus archivos y fotos.",
+                                text = "Elimina este folio en transacción segura, conserva auditoría y borra archivos de Drive no compartidos.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ext.textSecondary,
                             )
+                            if (queuedOpForInvoice != null) {
+                                Text(
+                                    text = "En cola persistente (intentos: ${queuedOpForInvoice.retryCount})${queuedOpForInvoice.lastError?.let { " · $it" } ?: ""}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ext.statusReview,
+                                )
+                            } else if (hasPendingRetries && !lastDeletionError.isNullOrBlank()) {
+                                Text(
+                                    text = "Cola Drive pendiente: $lastDeletionError",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ext.statusIncident,
+                                )
+                            }
                             MatherramSecondaryButton(
-                                text = if (isDeletingReception) "Eliminando…" else "Eliminar recepción",
+                                text = when {
+                                    isDeletingThis -> "Eliminando…"
+                                    queuedOpForInvoice != null -> "En cola para eliminar"
+                                    else -> "Eliminar recepción"
+                                },
                                 icon = Icons.Default.DeleteForever,
                                 destructive = true,
-                                enabled = isOnline && !isDeletingReception,
+                                enabled = !isDeletingThis && queuedOpForInvoice == null,
                                 onClick = { showDeleteDialog = true },
                                 modifier = Modifier.fillMaxWidth(),
                                 testTag = "closure_delete_reception_button",
                             )
+                            if (hasPendingRetries) {
+                                MatherramSecondaryButton(
+                                    text = if (isRetryingDeletions) "Reintentando…" else "Reintentar eliminaciones pendientes",
+                                    enabled = !isRetryingDeletions,
+                                    onClick = { viewModel.retryPendingDeletionsNow() },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "closure_retry_deletions_button",
+                                )
+                            }
                         }
                     }
                 }
@@ -675,22 +710,30 @@ fun ReceptionClosureScreen(
     if (showDeleteDialog && currentInvoice != null) {
         var reason by remember { mutableStateOf("") }
         val reasonTrimmed = reason.trim()
+        val isDeletingThis = isDeletingReception || currentInvoice.id in deletingInvoiceIds
         AlertDialog(
-            onDismissRequest = { if (!isDeletingReception) showDeleteDialog = false },
+            onDismissRequest = { if (!isDeletingThis) showDeleteDialog = false },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.large,
             title = { Text("Eliminar ${currentInvoice.folio}", style = MaterialTheme.typography.titleLarge) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
                     Text(
-                        text = "Se borrará permanentemente la recepción, sus conteos, incidencias y archivos.",
+                        text = "Se borrará permanentemente la recepción (${currentInvoice.statusEnum.labelEs.lowercase()}), sus conteos, incidencias y archivos de Drive si ningún otro registro los utiliza.",
                         style = MaterialTheme.typography.bodySmall,
                         color = ext.textSecondary,
                     )
+                    if (!isOnline) {
+                        Text(
+                            text = "Sin conexión: la solicitud quedará en cola persistente para ejecutarse automáticamente al recuperar red.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.statusReview,
+                        )
+                    }
                     MatherramTextField(
                         value = reason,
                         onValueChange = { reason = it },
-                        label = "Motivo (mín. 4 caracteres)",
+                        label = "Motivo obligatorio (mín. 4 caracteres)",
                         singleLine = false,
                         testTag = "closure_delete_reason_input",
                     )
@@ -698,7 +741,7 @@ fun ReceptionClosureScreen(
             },
             confirmButton = {
                 TextButton(
-                    enabled = isOnline && !isDeletingReception && reasonTrimmed.length >= 4,
+                    enabled = !isDeletingThis && reasonTrimmed.length >= 4,
                     onClick = {
                         isDeletingReception = true
                         showDeleteDialog = false
@@ -710,14 +753,14 @@ fun ReceptionClosureScreen(
                     modifier = Modifier.testTag("closure_confirm_delete_reception_button"),
                 ) {
                     Text(
-                        text = "Eliminar",
-                        color = if (isOnline && reasonTrimmed.length >= 4) ext.statusIncident else ext.textTertiary,
+                        text = if (isOnline) "Eliminar" else "Poner en cola",
+                        color = if (!isDeletingThis && reasonTrimmed.length >= 4) ext.statusIncident else ext.textTertiary,
                     )
                 }
             },
             dismissButton = {
                 TextButton(
-                    enabled = !isDeletingReception,
+                    enabled = !isDeletingThis,
                     onClick = { showDeleteDialog = false },
                 ) { Text("Volver") }
             },

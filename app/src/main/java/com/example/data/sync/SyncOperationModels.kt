@@ -23,6 +23,15 @@ fun evaluateStorageThreshold(usedBytes: Long, limitBytes: Long): StorageAlertThr
 enum class SyncOpType {
     RECORD_MOVEMENT,
     UPLOAD_EVIDENCE_PHOTO,
+    DELETE_UNSTARTED_INVOICE,
+    DELETE_RECEPTION,
+    RETRY_DRIVE_DELETIONS,
+    ;
+
+    val isDeletionOp: Boolean
+        get() = this == DELETE_UNSTARTED_INVOICE ||
+            this == DELETE_RECEPTION ||
+            this == RETRY_DRIVE_DELETIONS
 }
 
 enum class SyncOpStatus {

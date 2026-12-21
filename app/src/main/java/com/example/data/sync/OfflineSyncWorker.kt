@@ -57,6 +57,9 @@ class OfflineSyncWorker(
             }
 
             try {
+                if (op.opType.isDeletionOp) {
+                    cache.markPendingSyncInFlight(op.operationId)
+                }
                 when (op.opType) {
                     SyncOpType.UPLOAD_EVIDENCE_PHOTO -> {
                         val payload = JSONObject(op.payloadJson)
@@ -131,14 +134,94 @@ class OfflineSyncWorker(
                         httpClient.rpc("fn_record_reception_movement", payload)
                         cache.markPendingSyncSuccess(op.operationId)
                     }
+
+                    SyncOpType.DELETE_UNSTARTED_INVOICE -> {
+                        val payload = JSONObject(op.payloadJson)
+                        val reason = payload.optString("reason", "Eliminación de factura")
+                        val res = driveClient.deleteUnstartedInvoice(
+                            invoiceId = op.invoiceId,
+                            reason = reason,
+                            operationId = op.operationId,
+                        ).getOrThrow()
+                        cache.clearInvoiceLocalArtifacts(op.invoiceId, res.storagePathsDeleted)
+                        cache.markPendingSyncSuccess(op.operationId)
+                        if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                            cache.enqueueDeletionSyncOp(
+                                PendingSyncOp(
+                                    operationId = "retry_drive_deletions",
+                                    invoiceId = "",
+                                    itemId = "",
+                                    opType = SyncOpType.RETRY_DRIVE_DELETIONS,
+                                    payloadJson = JSONObject().put("sourceFolio", res.folio).toString(),
+                                    status = SyncOpStatus.FAILED,
+                                    lastError = res.driveErrors.firstOrNull(),
+                                    nextRetryAtMs = System.currentTimeMillis() + computeBackoffMs(0),
+                                ),
+                            )
+                            shouldRetry = true
+                        }
+                    }
+
+                    SyncOpType.DELETE_RECEPTION -> {
+                        val payload = JSONObject(op.payloadJson)
+                        val reason = payload.optString("reason", "Eliminación de recepción")
+                        val res = driveClient.deleteReceptionAndDriveFiles(
+                            invoiceId = op.invoiceId,
+                            reason = reason,
+                            operationId = op.operationId,
+                        ).getOrThrow()
+                        cache.clearInvoiceLocalArtifacts(op.invoiceId, res.storagePathsDeleted)
+                        cache.markPendingSyncSuccess(op.operationId)
+                        if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                            cache.enqueueDeletionSyncOp(
+                                PendingSyncOp(
+                                    operationId = "retry_drive_deletions",
+                                    invoiceId = "",
+                                    itemId = "",
+                                    opType = SyncOpType.RETRY_DRIVE_DELETIONS,
+                                    payloadJson = JSONObject().put("sourceFolio", res.folio).toString(),
+                                    status = SyncOpStatus.FAILED,
+                                    lastError = res.driveErrors.firstOrNull(),
+                                    nextRetryAtMs = System.currentTimeMillis() + computeBackoffMs(0),
+                                ),
+                            )
+                            shouldRetry = true
+                        }
+                    }
+
+                    SyncOpType.RETRY_DRIVE_DELETIONS -> {
+                        val res = driveClient.retryDriveDeletions(force = false).getOrThrow()
+                        if (res.pendingCount == 0 && res.driveErrors.isEmpty()) {
+                            cache.markPendingSyncSuccess(op.operationId)
+                        } else {
+                            val errMsg = res.driveErrors.firstOrNull()
+                                ?: "${res.pendingCount} archivo(s) pendientes por eliminar en Google Drive"
+                            val backoffMs = computeBackoffMs(op.retryCount)
+                            cache.markPendingSyncRetry(
+                                op.operationId,
+                                errMsg,
+                                System.currentTimeMillis() + backoffMs,
+                            )
+                            shouldRetry = true
+                        }
+                    }
                 }
             } catch (e: SupabaseException) {
                 Log.w(TAG, "Deferred op ${op.operationId}: HTTP ${e.httpStatus} - ${e.message}")
-                val backoffMs = computeBackoffMs(op.retryCount)
-                cache.markPendingSyncRetry(op.operationId, e.message, System.currentTimeMillis() + backoffMs)
-                if (e.isServerPaused || e.isRateLimited || e.httpStatus == 0 || e.httpStatus >= 500) {
-                    shouldRetry = true
-                    if (e.isServerPaused) break
+                val alreadyRemoved = op.opType in setOf(
+                    SyncOpType.DELETE_UNSTARTED_INVOICE,
+                    SyncOpType.DELETE_RECEPTION,
+                ) && e.httpStatus == 400 && e.message.contains("no encontrada", ignoreCase = true)
+                if (alreadyRemoved) {
+                    cache.clearInvoiceLocalArtifacts(op.invoiceId, emptyList())
+                    cache.markPendingSyncSuccess(op.operationId)
+                } else {
+                    val backoffMs = computeBackoffMs(op.retryCount)
+                    cache.markPendingSyncRetry(op.operationId, e.message, System.currentTimeMillis() + backoffMs)
+                    if (e.isServerPaused || e.isRateLimited || e.httpStatus == 0 || e.httpStatus >= 500) {
+                        shouldRetry = true
+                        if (e.isServerPaused) break
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed op ${op.operationId}: ${e.message}")

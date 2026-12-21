@@ -70,6 +70,9 @@ class CatalogLocalCache(
     private val _totalPendingSyncOps = MutableStateFlow(0)
     val totalPendingSyncOps: StateFlow<Int> = _totalPendingSyncOps.asStateFlow()
 
+    private val _pendingDeletionOps = MutableStateFlow<List<PendingSyncOp>>(emptyList())
+    val pendingDeletionOps: StateFlow<List<PendingSyncOp>> = _pendingDeletionOps.asStateFlow()
+
     override fun onCreate(db: SQLiteDatabase) {
         createCoreTables(db)
         createV2IndexesAndTables(db)
@@ -1170,7 +1173,106 @@ class CatalogLocalCache(
             put("created_at_ms", op.createdAtMs)
         }
         writableDatabase.insertWithOnConflict("pending_sync_ops", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-        _totalPendingSyncOps.value = getTotalPendingSyncCount()
+        refreshPendingSyncFlows()
+    }
+
+    /**
+     * Encola una operación de eliminación evitando duplicados activos por factura (o global para Drive).
+     * Retorna el `operationId` activo (nuevo o ya existente).
+     */
+    fun enqueueDeletionSyncOp(op: PendingSyncOp): String {
+        require(op.opType.isDeletionOp) { "enqueueDeletionSyncOp solo admite operaciones de eliminación." }
+        val db = writableDatabase
+        val existingOpId: String? = when (op.opType) {
+            SyncOpType.RETRY_DRIVE_DELETIONS -> {
+                db.rawQuery(
+                    "SELECT operation_id FROM pending_sync_ops WHERE op_type = ? LIMIT 1",
+                    arrayOf(SyncOpType.RETRY_DRIVE_DELETIONS.name),
+                ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            }
+            SyncOpType.DELETE_UNSTARTED_INVOICE, SyncOpType.DELETE_RECEPTION -> {
+                db.rawQuery(
+                    "SELECT operation_id FROM pending_sync_ops WHERE invoice_id = ? AND op_type IN (?, ?) LIMIT 1",
+                    arrayOf(
+                        op.invoiceId,
+                        SyncOpType.DELETE_UNSTARTED_INVOICE.name,
+                        SyncOpType.DELETE_RECEPTION.name,
+                    ),
+                ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            }
+            else -> null
+        }
+
+        if (!existingOpId.isNullOrBlank()) {
+            if (!op.lastError.isNullOrBlank()) {
+                db.execSQL(
+                    "UPDATE pending_sync_ops SET last_error = ?, next_retry_at_ms = ? WHERE operation_id = ?",
+                    arrayOf<Any>(op.lastError.take(240), op.nextRetryAtMs, existingOpId),
+                )
+                refreshPendingSyncFlows()
+            }
+            return existingOpId
+        }
+
+        // Si la factura se va a eliminar, descartamos cargas/movimientos pendientes previos de esa misma factura.
+        if (op.opType != SyncOpType.RETRY_DRIVE_DELETIONS && op.invoiceId.isNotBlank()) {
+            db.delete(
+                "pending_sync_ops",
+                "invoice_id = ? AND op_type IN (?, ?)",
+                arrayOf(
+                    op.invoiceId,
+                    SyncOpType.RECORD_MOVEMENT.name,
+                    SyncOpType.UPLOAD_EVIDENCE_PHOTO.name,
+                ),
+            )
+        }
+
+        val cv = ContentValues().apply {
+            put("operation_id", op.operationId)
+            put("invoice_id", op.invoiceId)
+            put("item_id", op.itemId)
+            put("op_type", op.opType.name)
+            put("payload_json", op.payloadJson)
+            put("status", op.status.name)
+            put("retry_count", op.retryCount)
+            put("last_error", op.lastError)
+            put("next_retry_at_ms", op.nextRetryAtMs)
+            put("created_at_ms", op.createdAtMs)
+        }
+        db.insertWithOnConflict("pending_sync_ops", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        refreshPendingSyncFlows()
+        return op.operationId
+    }
+
+    fun getPendingDeletionOps(): List<PendingSyncOp> {
+        val list = mutableListOf<PendingSyncOp>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM pending_sync_ops WHERE op_type IN (?, ?, ?) ORDER BY created_at_ms ASC",
+            arrayOf(
+                SyncOpType.DELETE_UNSTARTED_INVOICE.name,
+                SyncOpType.DELETE_RECEPTION.name,
+                SyncOpType.RETRY_DRIVE_DELETIONS.name,
+            ),
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(c.toPendingSyncOp())
+            }
+        }
+        return list
+    }
+
+    fun isDeletionQueuedForInvoice(invoiceId: String): Boolean {
+        if (invoiceId.isBlank()) return false
+        readableDatabase.rawQuery(
+            "SELECT COUNT(*) FROM pending_sync_ops WHERE invoice_id = ? AND op_type IN (?, ?)",
+            arrayOf(
+                invoiceId,
+                SyncOpType.DELETE_UNSTARTED_INVOICE.name,
+                SyncOpType.DELETE_RECEPTION.name,
+            ),
+        ).use { c ->
+            return c.moveToFirst() && c.getInt(0) > 0
+        }
     }
 
     fun getPendingSyncOps(limit: Int = 50): List<PendingSyncOp> {
@@ -1180,28 +1282,29 @@ class CatalogLocalCache(
             arrayOf(limit.toString()),
         ).use { c ->
             while (c.moveToNext()) {
-                list.add(
-                    PendingSyncOp(
-                        operationId = c.getString(c.getColumnIndexOrThrow("operation_id")),
-                        invoiceId = c.getString(c.getColumnIndexOrThrow("invoice_id")),
-                        itemId = c.getString(c.getColumnIndexOrThrow("item_id")),
-                        opType = runCatching {
-                            SyncOpType.valueOf(c.getString(c.getColumnIndexOrThrow("op_type")))
-                        }.getOrDefault(SyncOpType.RECORD_MOVEMENT),
-                        payloadJson = c.getString(c.getColumnIndexOrThrow("payload_json")),
-                        status = runCatching {
-                            SyncOpStatus.valueOf(c.getString(c.getColumnIndexOrThrow("status")))
-                        }.getOrDefault(SyncOpStatus.PENDING),
-                        retryCount = c.getInt(c.getColumnIndexOrThrow("retry_count")),
-                        lastError = c.getStringOrNull("last_error"),
-                        nextRetryAtMs = c.getLong(c.getColumnIndexOrThrow("next_retry_at_ms")),
-                        createdAtMs = c.getLong(c.getColumnIndexOrThrow("created_at_ms")),
-                    ),
-                )
+                list.add(c.toPendingSyncOp())
             }
         }
         return list
     }
+
+    private fun android.database.Cursor.toPendingSyncOp(): PendingSyncOp =
+        PendingSyncOp(
+            operationId = getString(getColumnIndexOrThrow("operation_id")),
+            invoiceId = getString(getColumnIndexOrThrow("invoice_id")),
+            itemId = getString(getColumnIndexOrThrow("item_id")),
+            opType = runCatching {
+                SyncOpType.valueOf(getString(getColumnIndexOrThrow("op_type")))
+            }.getOrDefault(SyncOpType.RECORD_MOVEMENT),
+            payloadJson = getString(getColumnIndexOrThrow("payload_json")),
+            status = runCatching {
+                SyncOpStatus.valueOf(getString(getColumnIndexOrThrow("status")))
+            }.getOrDefault(SyncOpStatus.PENDING),
+            retryCount = getInt(getColumnIndexOrThrow("retry_count")),
+            lastError = getStringOrNull("last_error"),
+            nextRetryAtMs = getLong(getColumnIndexOrThrow("next_retry_at_ms")),
+            createdAtMs = getLong(getColumnIndexOrThrow("created_at_ms")),
+        )
 
     fun getPendingSyncCountForInvoice(invoiceId: String): Int {
         if (invoiceId.isBlank()) return 0
@@ -1217,13 +1320,38 @@ class CatalogLocalCache(
         readableDatabase.rawQuery("SELECT COUNT(*) FROM pending_sync_ops", null).use { c ->
             val count = if (c.moveToFirst()) c.getInt(0) else 0
             _totalPendingSyncOps.value = count
+            _pendingDeletionOps.value = getPendingDeletionOps()
             return count
         }
     }
 
+    private fun refreshPendingSyncFlows() {
+        getTotalPendingSyncCount()
+    }
+
+    fun markPendingSyncInFlight(operationId: String) {
+        writableDatabase.execSQL(
+            "UPDATE pending_sync_ops SET status = 'IN_FLIGHT' WHERE operation_id = ?",
+            arrayOf<Any>(operationId),
+        )
+        refreshPendingSyncFlows()
+    }
+
+    fun resetRetryTimestampsForImmediateRetry() {
+        writableDatabase.execSQL(
+            "UPDATE pending_sync_ops SET next_retry_at_ms = 0 WHERE op_type IN (?, ?, ?)",
+            arrayOf<Any>(
+                SyncOpType.DELETE_UNSTARTED_INVOICE.name,
+                SyncOpType.DELETE_RECEPTION.name,
+                SyncOpType.RETRY_DRIVE_DELETIONS.name,
+            ),
+        )
+        refreshPendingSyncFlows()
+    }
+
     fun markPendingSyncSuccess(operationId: String) {
         writableDatabase.delete("pending_sync_ops", "operation_id = ?", arrayOf(operationId))
-        _totalPendingSyncOps.value = getTotalPendingSyncCount()
+        refreshPendingSyncFlows()
     }
 
     fun markPendingSyncRetry(operationId: String, error: String, nextRetryAtMs: Long) {
@@ -1231,7 +1359,7 @@ class CatalogLocalCache(
             "UPDATE pending_sync_ops SET status = 'FAILED', retry_count = retry_count + 1, last_error = ?, next_retry_at_ms = ? WHERE operation_id = ?",
             arrayOf<Any>(error.take(240), nextRetryAtMs, operationId),
         )
-        _totalPendingSyncOps.value = getTotalPendingSyncCount()
+        refreshPendingSyncFlows()
     }
 
     fun putDriveFileCache(
@@ -1310,7 +1438,7 @@ class CatalogLocalCache(
         val db = writableDatabase
         if (invoiceId.isNotBlank()) {
             db.delete("pending_sync_ops", "invoice_id = ?", arrayOf(invoiceId))
-            _totalPendingSyncOps.value = getTotalPendingSyncCount()
+            refreshPendingSyncFlows()
         }
         storagePaths.filter { it.isNotBlank() }.forEach { path ->
             val rowsToDelete = mutableListOf<Pair<String, String>>()

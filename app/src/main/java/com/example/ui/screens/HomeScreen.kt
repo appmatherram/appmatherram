@@ -619,6 +619,8 @@ fun OperationalInvoiceRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     onDeleteClick: (() -> Unit)? = null,
+    isDeleting: Boolean = false,
+    deletionStatusLabel: String? = null,
 ) {
     val ext = MatherramTheme.colors
     val (tone, statusIcon) = invoiceStatusStyle(invoice.statusEnum)
@@ -671,7 +673,12 @@ fun OperationalInvoiceRow(
                     tone = tone,
                     icon = statusIcon,
                 )
-                if (onDeleteClick != null) {
+                if (isDeleting || !deletionStatusLabel.isNullOrBlank()) {
+                    StatusTag(
+                        label = deletionStatusLabel ?: "Eliminando…",
+                        tone = StatusTone.INCIDENT,
+                    )
+                } else if (onDeleteClick != null) {
                     IconButton(
                         onClick = onDeleteClick,
                         modifier = Modifier.testTag("delete_invoice_button_${invoice.id}"),
