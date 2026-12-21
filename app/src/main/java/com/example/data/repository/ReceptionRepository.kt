@@ -21,6 +21,7 @@ import com.example.data.remote.SupabaseMappers.toReceptionParticipant
 import com.example.data.remote.SupabaseMappers.toUserAccount
 import com.example.data.remote.SupabaseRealtimeClient
 import com.example.data.sync.OfflineSyncWorker
+import com.example.data.sync.DriveDeletionWorker
 import com.example.data.sync.PendingSyncOp
 import com.example.data.sync.SyncOpType
 import com.example.domain.catalog.CodeInterpreter
@@ -1077,7 +1078,10 @@ class ReceptionRepository(
                         http.restUpsert("invoice_items", itemsArr.toString(), onConflict = "id")
                     }
                 } catch (itemsErr: Exception) {
-                    runCatching { http.restDelete("invoices", mapOf("id" to "eq.$invoiceId")) }
+                    runCatching {
+                        http.rpc("fn_delete_unstarted_invoice", JSONObject().put("p_invoice_id", invoiceId))
+                        appContext?.let { DriveDeletionWorker.schedule(it) }
+                    }
                     throw itemsErr
                 }
 

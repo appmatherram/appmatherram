@@ -41,6 +41,7 @@ data class DeleteReceptionResult(
     val driveFilesDeleted: Int,
     val driveErrors: List<String>,
     val storagePathsDeleted: List<String>,
+    val drivePending: Boolean = false,
 )
 
 class GoogleDriveEdgeClient(
@@ -229,11 +230,12 @@ class GoogleDriveEdgeClient(
             driveFilesDeleted = json.optInt("driveFilesDeleted", 0),
             driveErrors = errors,
             storagePathsDeleted = paths,
+            drivePending = json.optBoolean("pending", true),
         )
     }
 
-    suspend fun deleteDriveFiles(driveFileIds: List<String>): Result<Int> = runCatching {
-        if (driveFileIds.isEmpty()) return@runCatching 0
+    suspend fun deleteDriveFiles(driveFileIds: List<String>): Result<Boolean> = runCatching {
+        if (driveFileIds.isEmpty()) return@runCatching false
         val payload = JSONObject().apply {
             put("driveFileIds", JSONArray(driveFileIds))
         }.toString()
@@ -243,7 +245,17 @@ class GoogleDriveEdgeClient(
             method = "POST",
             body = payload.toRequestBody(JSON_MEDIA),
         ).decodeToString()
-        JSONObject(raw).optInt("driveFilesDeleted", 0)
+        JSONObject(raw).optBoolean("pending", true)
+    }
+
+    suspend fun retryDriveDeletions(): Result<Boolean> = runCatching {
+        val raw = httpClient.callEdgeFunctionRaw(
+            functionName = "drive-proxy",
+            queryParams = mapOf("action" to "retry_drive_deletions"),
+            method = "POST",
+            body = "{}".toRequestBody(JSON_MEDIA),
+        ).decodeToString()
+        JSONObject(raw).optBoolean("pending", true)
     }
 
     suspend fun pruneDatabaseStorage(retentionDays: Int = 14): Result<JSONObject> = runCatching {

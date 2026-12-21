@@ -3,6 +3,7 @@ package com.example.data.repository
 import com.example.data.local.CatalogLocalCache
 import com.example.data.local.LocalPreferencesStore
 import com.example.data.remote.DeleteReceptionResult
+import com.example.data.sync.DriveDeletionWorker
 import com.example.data.remote.GoogleDriveEdgeClient
 import com.example.data.remote.SupabaseMappers.toCountLock
 import com.example.data.remote.SupabaseMappers.toIncident
@@ -1580,7 +1581,7 @@ class ReceptionOperationsRepository(
         actor: UserAccount,
         invoiceId: String,
         reason: String,
-    ): Result<Unit> {
+    ): Result<Boolean> {
         val path = "invoices/$invoiceId"
         return try {
             val uid = core.requireUserId()
@@ -1608,9 +1609,10 @@ class ReceptionOperationsRepository(
                 val storagePaths = if (pathsArr != null) {
                     List(pathsArr.length()) { pathsArr.optString(it, "") }.filter { it.isNotBlank() }
                 } else emptyList()
-                if (driveIds.isNotEmpty()) {
-                    runCatching { GoogleDriveEdgeClient(core.supabaseHttp()).deleteDriveFiles(driveIds) }
-                }
+                val drivePending = if (driveIds.isNotEmpty()) {
+                    GoogleDriveEdgeClient(core.supabaseHttp()).deleteDriveFiles(driveIds).getOrDefault(true)
+                } else false
+                if (drivePending) core.appContext?.let { DriveDeletionWorker.schedule(it) }
                 withContext(Dispatchers.IO) {
                     effectiveLocalCache()?.clearInvoiceLocalArtifacts(invoiceId, storagePaths)
                 }
@@ -1618,7 +1620,7 @@ class ReceptionOperationsRepository(
                     runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId) }
                 }
                 core.notifyLocalMutation("invoices")
-                return Result.success(Unit)
+                return Result.success(drivePending)
             }
             val invRef = db.collection("invoices").document(invoiceId)
             val invSnap = invRef.get().await()
@@ -1663,7 +1665,7 @@ class ReceptionOperationsRepository(
                 targetId = invoiceId,
                 summary = "Factura eliminada antes de iniciar recepción: ${invoice.folio} (${invoice.supplierName}). Motivo: ${reason.trim()}",
             )
-            Result.success(Unit)
+            Result.success(false)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1698,6 +1700,7 @@ class ReceptionOperationsRepository(
                 val res = GoogleDriveEdgeClient(core.supabaseHttp())
                     .deleteReceptionAndDriveFiles(invoiceId, cleanReason)
                     .getOrThrow()
+                if (res.drivePending) core.appContext?.let { DriveDeletionWorker.schedule(it) }
                 withContext(Dispatchers.IO) {
                     effectiveLocalCache()?.clearInvoiceLocalArtifacts(invoiceId, res.storagePathsDeleted)
                 }
