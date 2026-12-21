@@ -4,6 +4,7 @@ import com.example.data.local.CatalogLocalCache
 import com.example.data.local.LocalPreferencesStore
 import com.example.data.remote.DeleteReceptionResult
 import com.example.data.remote.GoogleDriveEdgeClient
+import com.example.data.remote.OrphanRecoveryResult
 import com.example.data.remote.RetryDriveDeletionsResult
 import com.example.data.remote.ServerDriveDeletionItem
 import com.example.data.remote.SupabaseException
@@ -1980,6 +1981,30 @@ class ReceptionOperationsRepository(
                 return Result.success(emptyList())
             }
             GoogleDriveEdgeClient(core.supabaseHttp()).fetchDriveDeletionQueueStatus()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun recoverOrphanDriveFiles(
+        actor: UserAccount,
+        dryRun: Boolean = true,
+        reason: String = "Recuperación segura de archivos huérfanos en Google Drive",
+    ): Result<OrphanRecoveryResult> {
+        return try {
+            core.requireUserId()
+            require(actor.isOperational && actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
+                "Solo el Administrador puede analizar o recuperar archivos huérfanos en Google Drive."
+            }
+            if (!core.useSupabase) {
+                return Result.failure(IllegalStateException("Disponible únicamente en modo Supabase + Google Drive."))
+            }
+            GoogleDriveEdgeClient(core.supabaseHttp()).recoverOrphanDriveFiles(
+                dryRun = dryRun,
+                reason = reason,
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

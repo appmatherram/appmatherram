@@ -437,4 +437,271 @@ test("Cross-organization isolation simulation prevents tenant leakage across dir
   assert.equal(queue.find((q) => q.id === "ddq_b1")?.status, "PENDING");
 });
 
+test("Migration 202612200002, drive-proxy, and Android enforce real Drive ID linking, missing-link detection, and safe orphan recovery", () => {
+  const mig0007 = fs.readFileSync("supabase/migrations/202612200002_orphan_drive_recovery_and_strict_linking.sql", "utf8");
+  const driveTs = fs.readFileSync("supabase/functions/_shared/driveClient.ts", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+  const repoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/ReceptionRepository.kt", "utf8");
+  const workerKt = fs.readFileSync("app/src/main/java/com/example/data/sync/OfflineSyncWorker.kt", "utf8");
+
+  // Previous migrations & products catalog remain untouched
+  assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0007));
+
+  // invoice_documents RLS + server-only fn_classify_and_recover_orphans
+  assert.ok(mig0007.includes("CREATE POLICY p_inv_docs_write ON public.invoice_documents"));
+  assert.ok(mig0007.includes("CREATE POLICY p_inv_docs_update ON public.invoice_documents"));
+  assert.ok(mig0007.includes("REVOKE ALL ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, TEXT) FROM PUBLIC, anon, authenticated;"));
+  assert.ok(mig0007.includes("GRANT EXECUTE ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, TEXT) TO service_role;"));
+
+  // Deletion functions verify links before delete & mark physical_deletion_verified = FALSE on broken links
+  for (const fnName of ["fn_delete_reception_complete", "fn_delete_unstarted_invoice"]) {
+    const body = extractFunctionBody(mig0007, fnName);
+    assert.ok(body.includes("v_unlinked_files"));
+    assert.ok(body.includes("v_physical_verified"));
+    assert.ok(body.includes("physical_deletion_verified"));
+    assert.ok(body.includes("invoice_documents"));
+    assert.ok(body.includes("drive_pdf_file_id"));
+  }
+
+  // Edge Function supports upload verification, orphan listing & recover_orphans
+  assert.ok(driveTs.includes("export async function verifyPrivateFileExistsInDrive"));
+  assert.ok(driveTs.includes("export async function listManagedDocumentFilesForOrphanScan"));
+  assert.ok(proxyTs.includes('action === "recover_orphans"'));
+  assert.ok(proxyTs.includes("fn_classify_and_recover_orphans"));
+  assert.ok(proxyTs.includes("physicalDeletionComplete"));
+  assert.ok(proxyTs.includes("unlinkedDocuments"));
+
+  // Android persists real Drive IDs, invoice_documents links, and organization_id on offline photo uploads
+  assert.ok(repoKt.includes('put("drive_pdf_file_id"'));
+  assert.ok(repoKt.includes('put("drive_xml_file_id"'));
+  assert.ok(repoKt.includes('http.restUpsert("invoice_documents"'));
+  assert.ok(repoKt.includes('put("sha256_hash", photo.sha256Hash)'));
+  assert.ok(workerKt.includes('put("organization_id"'));
+});
+
+test("Fictitious-file end-to-end simulation validates upload linking, safe deletion, missing-link guard, and orphan recovery", () => {
+  // Pure in-memory simulation using dummy PDF/XML/photo records — touches zero real files or Supabase projects
+  const driveStorage = new Map(); // googleDriveFileId -> { id, name, folderPath, sha256, trashed }
+  const db = {
+    invoices: [],
+    invoice_documents: [],
+    drive_files: [],
+    evidence_photos: [],
+    drive_deletion_queue: [],
+    audit_logs: [],
+  };
+
+  let gIdSeq = 1;
+  let rowIdSeq = 1;
+
+  function simulateUpload({ orgId, invoiceId, folio, category, fileName, dummyContent }) {
+    const sha256 = `sha256_${dummyContent}`;
+    // Reuse non-trashed file for same org + sha256 unless trashed
+    let driveObj = [...driveStorage.values()].find((f) => f.sha256 === sha256 && !f.trashed && f.orgId === orgId);
+    if (!driveObj) {
+      driveObj = {
+        id: `gdrv_dummy_${gIdSeq++}`,
+        orgId,
+        name: fileName,
+        folderPath: category === "EVIDENCIA_FOTO" ? "MATHERRAM/Evidencias" : "MATHERRAM/Facturas",
+        sha256,
+        trashed: false,
+      };
+      driveStorage.set(driveObj.id, driveObj);
+    }
+
+    const row = {
+      id: `drv_dummy_${rowIdSeq++}`,
+      organization_id: orgId,
+      drive_file_id: driveObj.id,
+      file_name: fileName,
+      category,
+      sha256_hash: sha256,
+      invoice_id: invoiceId,
+      reception_label: folio,
+      storage_path: `drive://drv_dummy/${driveObj.id}`,
+    };
+    row.storage_path = `drive://${row.id}/${fileName}`;
+    db.drive_files.push(row);
+    return { row, driveObj };
+  }
+
+  function isDriveFileReferenced(googleFileId) {
+    return db.drive_files.some((df) => {
+      if (df.drive_file_id !== googleFileId) return false;
+      const hasInv = db.invoices.some(
+        (i) => i.id === df.invoice_id || i.drive_pdf_file_id === df.drive_file_id || i.file_sha256 === df.sha256_hash,
+      );
+      const hasDoc = db.invoice_documents.some((d) => d.drive_file_id === df.id);
+      const hasPhoto = db.evidence_photos.some((p) => p.drive_file_id === df.id || p.sha256_hash === df.sha256_hash);
+      return hasInv || hasDoc || hasPhoto;
+    });
+  }
+
+  function simulateDeleteInvoice(invoiceId, reason) {
+    const inv = db.invoices.find((i) => i.id === invoiceId);
+    assert.ok(inv, "Invoice must exist before deletion");
+
+    const linkedPdf = db.drive_files.find(
+      (df) =>
+        df.organization_id === inv.organization_id &&
+        df.category === "FACTURA_PDF" &&
+        (df.drive_file_id === inv.drive_pdf_file_id ||
+          df.invoice_id === inv.id ||
+          db.invoice_documents.some((d) => d.invoice_id === inv.id && d.drive_file_id === df.id)),
+    );
+
+    const unlinkedDocuments = [];
+    if (inv.pdf_file_name && !linkedPdf) {
+      unlinkedDocuments.push(`PDF (${inv.pdf_file_name}) sin ID/vínculo activo en Drive/Supabase`);
+    }
+
+    const candidates = db.drive_files.filter(
+      (df) =>
+        df.organization_id === inv.organization_id &&
+        (df.invoice_id === inv.id ||
+          df.drive_file_id === inv.drive_pdf_file_id ||
+          db.invoice_documents.some((d) => d.invoice_id === inv.id && d.drive_file_id === df.id) ||
+          db.evidence_photos.some((e) => e.invoice_id === inv.id && (e.drive_file_id === df.id || e.sha256_hash === df.sha256_hash))),
+    );
+
+    // Delete invoice & cascading records
+    db.invoices = db.invoices.filter((i) => i.id !== inv.id);
+    db.invoice_documents = db.invoice_documents.filter((d) => d.invoice_id !== inv.id);
+    db.evidence_photos = db.evidence_photos.filter((e) => e.invoice_id !== inv.id);
+
+    let driveFilesDeleted = 0;
+    for (const df of candidates) {
+      if (!isDriveFileReferenced(df.drive_file_id)) {
+        db.drive_files = db.drive_files.filter((x) => x.id !== df.id);
+        if (!isDriveFileReferenced(df.drive_file_id)) {
+          driveStorage.delete(df.drive_file_id);
+          driveFilesDeleted++;
+        }
+      }
+    }
+
+    db.audit_logs.push({ action: "INVOICE_DELETED", target_id: inv.id, reason, unlinkedDocuments });
+
+    return {
+      driveFilesDeleted,
+      pendingQueueCount: 0,
+      unlinkedDocuments,
+      physicalDeletionComplete: unlinkedDocuments.length === 0,
+    };
+  }
+
+  // Scenario 1: Linked dummy PDF upload + deletion succeeds physically
+  const pdf1 = simulateUpload({
+    orgId: "matherram",
+    invoiceId: "inv_dummy_1",
+    folio: "F-DUMMY-001",
+    category: "FACTURA_PDF",
+    fileName: "factura_dummy_001.pdf",
+    dummyContent: "pdf_bytes_001",
+  });
+  db.invoices.push({
+    id: "inv_dummy_1",
+    organization_id: "matherram",
+    folio: "F-DUMMY-001",
+    pdf_file_name: "factura_dummy_001.pdf",
+    drive_pdf_file_id: pdf1.driveObj.id,
+    file_sha256: pdf1.row.sha256_hash,
+  });
+  db.invoice_documents.push({
+    id: "doc_inv_dummy_1_pdf",
+    invoice_id: "inv_dummy_1",
+    doc_kind: "PDF",
+    drive_file_id: pdf1.row.id,
+    storage_path: pdf1.row.storage_path,
+  });
+
+  const del1 = simulateDeleteInvoice("inv_dummy_1", "Prueba factura ficticia");
+  assert.equal(del1.driveFilesDeleted, 1);
+  assert.equal(del1.unlinkedDocuments.length, 0);
+  assert.equal(del1.physicalDeletionComplete, true);
+  assert.equal(driveStorage.has(pdf1.driveObj.id), false, "Dummy PDF must be removed from Drive");
+
+  // Scenario 2: Shared SHA-256 across 2 invoices protects physical file until both are deleted
+  const sharedPdfA = simulateUpload({
+    orgId: "matherram",
+    invoiceId: "inv_shared_a",
+    folio: "F-SHARED-A",
+    category: "FACTURA_PDF",
+    fileName: "shared_dummy.pdf",
+    dummyContent: "same_dummy_pdf_content",
+  });
+  db.invoices.push({
+    id: "inv_shared_a",
+    organization_id: "matherram",
+    folio: "F-SHARED-A",
+    pdf_file_name: "shared_dummy.pdf",
+    drive_pdf_file_id: sharedPdfA.driveObj.id,
+    file_sha256: sharedPdfA.row.sha256_hash,
+  });
+  const sharedPdfB = simulateUpload({
+    orgId: "matherram",
+    invoiceId: "inv_shared_b",
+    folio: "F-SHARED-B",
+    category: "FACTURA_PDF",
+    fileName: "shared_dummy.pdf",
+    dummyContent: "same_dummy_pdf_content",
+  });
+  assert.equal(sharedPdfA.driveObj.id, sharedPdfB.driveObj.id);
+  db.invoices.push({
+    id: "inv_shared_b",
+    organization_id: "matherram",
+    folio: "F-SHARED-B",
+    pdf_file_name: "shared_dummy.pdf",
+    drive_pdf_file_id: sharedPdfB.driveObj.id,
+    file_sha256: sharedPdfB.row.sha256_hash,
+  });
+
+  const delSharedA = simulateDeleteInvoice("inv_shared_a", "Eliminar primera copia");
+  assert.equal(delSharedA.driveFilesDeleted, 0, "File must remain in Drive while inv_shared_b still uses it");
+  assert.equal(driveStorage.has(sharedPdfA.driveObj.id), true);
+
+  // Scenario 3: Broken link refuses to declare physical deletion complete
+  db.invoices.push({
+    id: "inv_unlinked",
+    organization_id: "matherram",
+    folio: "F-SIN-VINCULO",
+    pdf_file_name: "huerfano_previo.pdf",
+    drive_pdf_file_id: null,
+    file_sha256: "sha256_unlinked_dummy",
+  });
+  // Orphan sits in Drive with no DB link
+  driveStorage.set("gdrv_orphan_999", {
+    id: "gdrv_orphan_999",
+    orgId: "matherram",
+    name: "huerfano_previo.pdf",
+    folderPath: "MATHERRAM/Facturas",
+    sha256: "sha256_unlinked_dummy",
+    trashed: false,
+  });
+  const delBroken = simulateDeleteInvoice("inv_unlinked", "Factura sin vínculo");
+  assert.equal(delBroken.driveFilesDeleted, 0);
+  assert.equal(delBroken.physicalDeletionComplete, false);
+  assert.equal(delBroken.unlinkedDocuments.length, 1);
+
+  // Scenario 4: Safe orphan recovery deletes gdrv_orphan_999 while protecting active inv_shared_b file
+  const orphans = [];
+  let protectedCount = 0;
+  for (const driveObj of driveStorage.values()) {
+    if (isDriveFileReferenced(driveObj.id)) {
+      protectedCount++;
+    } else {
+      orphans.push(driveObj);
+    }
+  }
+  for (const orph of orphans) {
+    driveStorage.delete(orph.id);
+  }
+  assert.equal(orphans.map((o) => o.id).join(","), "gdrv_orphan_999");
+  assert.equal(protectedCount, 1);
+  assert.equal(driveStorage.has(sharedPdfB.driveObj.id), true, "Active reception PDF must stay protected during orphan recovery");
+  assert.equal(driveStorage.has("gdrv_orphan_999"), false, "Verified orphan must be deleted");
+});
+
+
 

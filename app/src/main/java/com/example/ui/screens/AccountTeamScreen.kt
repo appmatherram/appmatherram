@@ -117,6 +117,9 @@ fun AccountTeamScreen(
     val serverPendingDriveDeletions by viewModel.serverPendingDriveDeletions.collectAsStateWithLifecycle()
     val isRetryingDeletions by viewModel.isRetryingDeletions.collectAsStateWithLifecycle()
     val lastDeletionError by viewModel.lastDeletionError.collectAsStateWithLifecycle()
+    val isRecoveringOrphans by viewModel.isRecoveringOrphans.collectAsStateWithLifecycle()
+    val orphanScanPreview by viewModel.orphanScanPreview.collectAsStateWithLifecycle()
+    val lastOrphanRecoveryResult by viewModel.lastOrphanRecoveryResult.collectAsStateWithLifecycle()
     val syncStatus by catalogViewModel?.catalogSyncStatus?.collectAsStateWithLifecycle()
         ?: remember { mutableStateOf(com.example.domain.model.CatalogSyncStatus()) }
     val migrationInspection by catalogViewModel?.migrationInspection?.collectAsStateWithLifecycle()
@@ -800,6 +803,27 @@ fun AccountTeamScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                     testTag = "admin_prune_storage_button",
                                 )
+                                MatherramSecondaryButton(
+                                    text = if (isRecoveringOrphans) "Analizando Drive…" else "Recuperar huérfanos en Drive",
+                                    icon = Icons.Default.DeleteSweep,
+                                    enabled = isOnline && !isRecoveringOrphans,
+                                    onClick = { viewModel.scanDriveOrphans() },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "admin_recover_orphans_button",
+                                )
+                                val orphanRes = lastOrphanRecoveryResult
+                                if (orphanRes != null) {
+                                    Text(
+                                        text = if (orphanRes.dryRun) {
+                                            "Drive auditado: 0 huérfanos · ${orphanRes.protectedCount} archivos activos protegidos."
+                                        } else {
+                                            "Huérfanos Drive: ${orphanRes.driveFilesDeleted} eliminados · ${orphanRes.pendingQueueCount} pendientes · ${orphanRes.protectedCount} protegidos."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (orphanRes.pendingQueueCount > 0 || orphanRes.driveErrors.isNotEmpty()) ext.statusReview else ext.statusCorrect,
+                                        modifier = Modifier.testTag("admin_orphan_recovery_status"),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1561,6 +1585,65 @@ fun AccountTeamScreen(
                 TextButton(
                     enabled = !isRejecting,
                     onClick = { rejectingRequest = null },
+                ) { Text("Cancelar") }
+            },
+        )
+    }
+
+    val orphanPreview = orphanScanPreview
+    if (orphanPreview != null) {
+        AlertDialog(
+            onDismissRequest = { if (!isRecoveringOrphans) viewModel.dismissOrphanScanPreview() },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Recuperación segura de huérfanos", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "Archivos revisados en Drive: ${orphanPreview.scannedDriveFiles}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Archivos de recepciones activas protegidos: ${orphanPreview.protectedCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.statusCorrect,
+                    )
+                    Text(
+                        text = "Huérfanos detectados: ${orphanPreview.orphansFound} (${orphanPreview.dbOrphansFound} en BD · ${orphanPreview.driveOrphansFound} en Drive)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ext.statusIncident,
+                    )
+                    if (orphanPreview.orphanNames.isNotEmpty()) {
+                        Text(
+                            text = orphanPreview.orphanNames.take(6).joinToString("\n") { "• $it" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.textSecondary,
+                        )
+                    }
+                    Text(
+                        text = "Solo se eliminarán archivos verificados sin ninguna referencia en facturas, recepciones ni evidencias activas.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ext.textSecondary,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isOnline && !isRecoveringOrphans && orphanPreview.orphansFound > 0,
+                    onClick = { viewModel.executeOrphanRecovery() },
+                    modifier = Modifier.testTag("confirm_recover_orphans_button"),
+                ) {
+                    Text(
+                        text = if (isRecoveringOrphans) "Eliminando…" else "Eliminar huérfanos",
+                        color = ext.statusIncident,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isRecoveringOrphans,
+                    onClick = { viewModel.dismissOrphanScanPreview() },
                 ) { Text("Cancelar") }
             },
         )

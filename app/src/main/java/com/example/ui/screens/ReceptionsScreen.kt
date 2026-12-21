@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
@@ -52,6 +53,7 @@ import com.example.ui.components.MatherramTextField
 import com.example.ui.components.MatherramTopBar
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
+import com.example.ui.viewmodel.DeletionFeedbackSummary
 import com.example.ui.viewmodel.UiState
 
 /**
@@ -71,6 +73,8 @@ fun ReceptionsScreen(
     deletingInvoiceIds: Set<String> = emptySet(),
     isRetryingDeletions: Boolean = false,
     onRetryPendingDeletions: (() -> Unit)? = null,
+    lastDeletionSummary: DeletionFeedbackSummary? = null,
+    onDismissDeletionSummary: (() -> Unit)? = null,
 ) {
     val ext = MatherramTheme.colors
     var searchQuery by remember { mutableStateOf("") }
@@ -208,6 +212,78 @@ fun ReceptionsScreen(
                             text = if (isRetryingDeletions) "Reintentando…" else "Reintentar",
                             color = ext.brandRed,
                             modifier = Modifier.padding(start = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (lastDeletionSummary != null && account.roleEnum.canDeleteUnstartedInvoices()) {
+            val hasProblem = lastDeletionSummary.unlinkedDocuments.isNotEmpty() ||
+                !lastDeletionSummary.physicalDeletionComplete ||
+                lastDeletionSummary.pendingQueueCount > 0 ||
+                lastDeletionSummary.queuedOffline
+            val bgColor = if (hasProblem) ext.statusReviewSurface else ext.statusCorrectSurface
+            val borderColor = if (hasProblem) ext.statusReview.copy(alpha = 0.45f) else ext.statusCorrect.copy(alpha = 0.4f)
+            val titleColor = if (hasProblem) ext.statusIncident else ext.statusCorrect
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(bgColor)
+                    .border(1.dp, borderColor, MaterialTheme.shapes.small)
+                    .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs)
+                    .testTag("receptions_deletion_result_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = buildString {
+                            append(lastDeletionSummary.folio)
+                            append(" · ")
+                            append(
+                                when {
+                                    lastDeletionSummary.queuedOffline -> "En cola offline"
+                                    lastDeletionSummary.physicalDeletionComplete -> "Borrado físico verificado"
+                                    else -> "Borrado físico incompleto o con advertencia"
+                                },
+                            )
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = titleColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Eliminados de Drive: ${lastDeletionSummary.driveFilesDeleted} · Pendientes: ${lastDeletionSummary.pendingQueueCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (lastDeletionSummary.unlinkedDocuments.isNotEmpty()) {
+                        Text(
+                            text = "Vínculos faltantes (${lastDeletionSummary.unlinkedDocuments.size}): ${lastDeletionSummary.unlinkedDocuments.joinToString("; ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.statusIncident,
+                        )
+                    } else if (!lastDeletionSummary.warningMessage.isNullOrBlank()) {
+                        Text(
+                            text = lastDeletionSummary.warningMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.statusIncident,
+                        )
+                    }
+                }
+                if (onDismissDeletionSummary != null) {
+                    IconButton(
+                        onClick = onDismissDeletionSummary,
+                        modifier = Modifier.testTag("dismiss_deletion_result_banner_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Cerrar resumen de eliminación",
+                            tint = ext.textSecondary,
                         )
                     }
                 }

@@ -11,6 +11,11 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.CatalogLocalCache
+import com.example.data.remote.GoogleDriveEdgeClient
+import com.example.data.remote.SupabaseAuthSession
+import com.example.data.remote.SupabaseHttpClient
+import com.example.data.remote.SupabaseMappers.toEvidencePhotoRecord
+import com.example.data.remote.SupabaseMappers.toInvoice
 import com.example.data.sync.PendingSyncOp
 import com.example.data.sync.SyncOpStatus
 import com.example.data.sync.SyncOpType
@@ -21,7 +26,17 @@ import com.example.domain.model.UserRole
 import com.example.domain.model.UserStatus
 import com.example.ui.screens.ReceptionsScreen
 import com.example.ui.theme.MatherramAppTheme
+import com.example.ui.viewmodel.DeletionFeedbackSummary
 import com.example.ui.viewmodel.UiState
+import kotlinx.coroutines.test.runTest
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -265,5 +280,205 @@ class SafeDeletionQueueRobolectricTest {
 
         composeRule.onNodeWithTag("delete_invoice_button_${closed.id}").assertIsDisplayed()
         composeRule.onNodeWithTag("delete_invoice_button_${deleting.id}").assertDoesNotExist()
+    }
+
+    @Test
+    fun supabaseMappers_preserveDriveFileIdsAndEvidenceSha256() {
+        val invJson = JSONObject().apply {
+            put("id", "inv_map_1")
+            put("folio", "F-MAP-01")
+            put("supplier_name", "Proveedor Test")
+            put("invoice_date", "2026-12-20")
+            put("storage_pdf_path", "drive://drv_pdf_1/factura.pdf")
+            put("drive_pdf_file_id", "gdrv_pdf_real_01")
+            put("storage_xml_path", "drive://drv_xml_1/factura.xml")
+            put("drive_xml_file_id", "gdrv_xml_real_01")
+        }
+        val invoice = invJson.toInvoice()
+        assertEquals("gdrv_pdf_real_01", invoice.drivePdfFileId)
+        assertEquals("gdrv_xml_real_01", invoice.driveXmlFileId)
+
+        val evJson = JSONObject().apply {
+            put("id", "ev_1")
+            put("photo_id", "ev_1")
+            put("invoice_id", "inv_map_1")
+            put("item_id", "itm_1")
+            put("storage_path", "drive://drv_ev_1/ev_1.jpg")
+            put("drive_file_id", "drv_ev_1")
+            put("sha256_hash", "abc123sha")
+        }
+        val ev = evJson.toEvidencePhotoRecord()
+        assertEquals("drv_ev_1", ev.driveFileId)
+        assertEquals("abc123sha", ev.sha256Hash)
+    }
+
+    @Test
+    fun dummyPdfUploadDeletionAndOrphanRecovery_roundTripAgainstInMemoryMockEdgeClient() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val mockDriveFiles = linkedMapOf<String, JSONObject>()
+        var nextAction = ""
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val action = req.url.queryParameter("action").orEmpty()
+            nextAction = action
+            val bodyJson = when (action) {
+                "upload" -> {
+                    val gId = "gdrv_dummy_pdf_1"
+                    val rowId = "drv_dummy_row_1"
+                    mockDriveFiles[gId] = JSONObject().put("id", gId).put("name", "factura_ficticia.pdf")
+                    JSONObject().apply {
+                        put("fileId", rowId)
+                        put("driveFileId", gId)
+                        put("storagePath", "drive://$rowId/factura_ficticia.pdf")
+                        put("folderPath", "MATHERRAM/Facturas")
+                        put("sha256", "dummy_sha256_pdf")
+                        put("byteSize", 28)
+                        put("deduplicated", false)
+                    }
+                }
+                "delete_unstarted_invoice" -> {
+                    mockDriveFiles.remove("gdrv_dummy_pdf_1")
+                    JSONObject().apply {
+                        put("deleted", true)
+                        put("invoiceId", "inv_dummy_pdf")
+                        put("folio", "F-DUMMY")
+                        put("expectedDocumentsCount", 1)
+                        put("linkedDriveFilesFound", 1)
+                        put("unlinkedDocuments", JSONArray())
+                        put("physicalDeletionComplete", true)
+                        put("driveRowsDeleted", 1)
+                        put("driveFilesDeleted", 1)
+                        put("pendingDriveDeletions", 0)
+                        put("pendingQueueCount", 0)
+                        put("driveErrors", JSONArray())
+                        put("storagePathsDeleted", JSONArray().put("drive://drv_dummy_row_1/factura_ficticia.pdf"))
+                    }
+                }
+                "delete_reception" -> {
+                    JSONObject().apply {
+                        put("deleted", true)
+                        put("invoiceId", "inv_broken_link")
+                        put("folio", "F-BROKEN")
+                        put("expectedDocumentsCount", 1)
+                        put("linkedDriveFilesFound", 0)
+                        put("unlinkedDocuments", JSONArray().put("PDF (sin_vinculo.pdf) sin ID/vínculo activo en Drive/Supabase"))
+                        put("physicalDeletionComplete", false)
+                        put("driveRowsDeleted", 0)
+                        put("driveFilesDeleted", 0)
+                        put("pendingDriveDeletions", 0)
+                        put("pendingQueueCount", 0)
+                        put("driveErrors", JSONArray())
+                    }
+                }
+                "recover_orphans" -> {
+                    JSONObject().apply {
+                        put("dryRun", false)
+                        put("driveConfigured", true)
+                        put("scannedDriveFiles", 2)
+                        put("dbOrphansFound", 1)
+                        put("driveOrphansFound", 0)
+                        put("orphansFound", 1)
+                        put("protectedCount", 1)
+                        put("queuedForDeletion", 1)
+                        put("driveFilesDeleted", 1)
+                        put("pendingDriveDeletions", 0)
+                        put("pendingQueueCount", 0)
+                        put("driveErrors", JSONArray())
+                        put("orphanNames", JSONArray().put("huerfano_dummy.pdf"))
+                    }
+                }
+                else -> JSONObject()
+            }.toString()
+
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(bodyJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val session = SupabaseAuthSession(
+            userId = "uid_admin_test",
+            email = "admin@matherram.local",
+            accessToken = "mock-jwt",
+            refreshToken = "mock-refresh",
+            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 3600L,
+        )
+        val httpClient = SupabaseHttpClient.createForTesting(ctx, okHttp, session)
+        val edgeClient = GoogleDriveEdgeClient(httpClient)
+
+        // 1. Dummy PDF upload returns real IDs
+        val dummyPdfBytes = "%PDF-1.4\n% FICTITIOUS TEST PDF\n".toByteArray()
+        val uploaded = edgeClient.uploadPrivateFile(
+            bytes = dummyPdfBytes,
+            fileName = "factura_ficticia.pdf",
+            mimeType = "application/pdf",
+            category = "FACTURA_PDF",
+            supplierName = "Proveedor Ficticio",
+            invoiceLabel = "F-DUMMY_inv_dummy_pdf",
+            invoiceId = "inv_dummy_pdf",
+        ).getOrThrow()
+        assertEquals("upload", nextAction)
+        assertEquals("drv_dummy_row_1", uploaded.fileId)
+        assertEquals("gdrv_dummy_pdf_1", uploaded.driveFileId)
+        assertTrue(mockDriveFiles.containsKey("gdrv_dummy_pdf_1"))
+
+        // 2. Deleting linked invoice removes dummy PDF physically and reports exact count
+        val delOk = edgeClient.deleteUnstartedInvoice("inv_dummy_pdf", "Prueba ficticia").getOrThrow()
+        assertEquals(1, delOk.driveFilesDeleted)
+        assertEquals(0, delOk.pendingQueueCount)
+        assertTrue(delOk.physicalDeletionComplete)
+        assertTrue(delOk.unlinkedDocuments.isEmpty())
+        assertFalse(mockDriveFiles.containsKey("gdrv_dummy_pdf_1"))
+
+        // 3. Missing link refuses to declare physical deletion complete
+        val delBroken = edgeClient.deleteReceptionAndDriveFiles("inv_broken_link", "Prueba sin vínculo").getOrThrow()
+        assertFalse(delBroken.physicalDeletionComplete)
+        assertEquals(1, delBroken.unlinkedDocuments.size)
+        assertEquals(0, delBroken.driveFilesDeleted)
+
+        // 4. Orphan recovery deletes verified orphan while preserving active file count
+        val rec = edgeClient.recoverOrphanDriveFiles(dryRun = false, reason = "Limpieza de prueba").getOrThrow()
+        assertEquals(1, rec.driveFilesDeleted)
+        assertEquals(1, rec.protectedCount)
+        assertEquals(0, rec.pendingQueueCount)
+    }
+
+    @Test
+    fun receptionsScreen_displaysDeletedVsPendingCountsAndUnlinkedDocumentWarningBanner() {
+        val summary = DeletionFeedbackSummary(
+            folio = "F-909",
+            driveFilesDeleted = 2,
+            pendingQueueCount = 1,
+            expectedDocumentsCount = 4,
+            linkedDriveFilesFound = 3,
+            unlinkedDocuments = listOf("PDF (F-909.pdf) sin ID/vínculo activo en Drive/Supabase"),
+            physicalDeletionComplete = false,
+        )
+        var dismissed = false
+
+        composeRule.setContent {
+            MatherramAppTheme(darkTheme = false) {
+                ReceptionsScreen(
+                    account = sampleAccount(UserRole.ADMIN),
+                    invoicesState = UiState.Success(emptyList()),
+                    isOnline = true,
+                    onOpenInvoice = {},
+                    onOpenPdfImport = {},
+                    onRetry = {},
+                    lastDeletionSummary = summary,
+                    onDismissDeletionSummary = { dismissed = true },
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("receptions_deletion_result_banner").assertIsDisplayed()
+        composeRule.onNodeWithTag("dismiss_deletion_result_banner_button").performClick()
+        assertTrue(dismissed)
     }
 }

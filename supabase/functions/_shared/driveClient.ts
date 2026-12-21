@@ -290,6 +290,122 @@ export async function deletePrivateFileFromDrive(driveFileId: string): Promise<{
   return { deleted: true, notFound: false };
 }
 
+export async function verifyPrivateFileExistsInDrive(driveFileId: string): Promise<{
+  exists: boolean;
+  trashed: boolean;
+  name?: string;
+}> {
+  const accessToken = await getDriveAccessToken();
+  const res = await fetch(
+    `${DRIVE_API_BASE}/files/${encodeURIComponent(driveFileId)}?fields=id,name,trashed`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+  );
+  if (res.status === 404) {
+    return { exists: false, trashed: true };
+  }
+  if (!res.ok) {
+    const t = await res.text();
+    throw new Error(`Drive verify failed (${res.status}): ${t.slice(0, 180)}`);
+  }
+  const json = await res.json();
+  const trashed = Boolean(json.trashed ?? false);
+  return {
+    exists: !trashed,
+    trashed,
+    name: typeof json.name === "string" ? json.name : undefined,
+  };
+}
+
+export interface DriveListedCandidate {
+  drive_file_id: string;
+  name: string;
+  parent_names: string[];
+  created_time: string;
+  mime_type: string;
+}
+
+export async function listManagedDocumentFilesForOrphanScan(
+  maxFiles = 400,
+): Promise<DriveListedCandidate[]> {
+  if (!isDriveOAuthConfigured()) {
+    return [];
+  }
+  const accessToken = await getDriveAccessToken();
+  const explicitRootId = (Deno.env.get("DRIVE_ROOT_FOLDER_ID") ?? "").trim();
+  const rootFolderId = explicitRootId || (await findDriveFolder(accessToken, "MATHERRAM"));
+  if (!rootFolderId) {
+    return [];
+  }
+
+  // Only inspect managed reception subfolders (Facturas & Evidencias), never Respaldos/Reportes or external folders
+  const queue: Array<{ id: string; name: string; depth: number }> = [];
+  for (const topName of ["Facturas", "Evidencias"]) {
+    const topId = await findDriveFolder(accessToken, topName, rootFolderId);
+    if (topId) {
+      queue.push({ id: topId, name: topName, depth: 0 });
+    }
+  }
+
+  const visitedFolders = new Set<string>();
+  const results: DriveListedCandidate[] = [];
+
+  while (queue.length > 0 && results.length < maxFiles) {
+    const current = queue.shift()!;
+    if (visitedFolders.has(current.id) || current.depth > 8) {
+      continue;
+    }
+    visitedFolders.add(current.id);
+
+    let pageToken = "";
+    do {
+      const q = `'${current.id}' in parents and trashed = false`;
+      const params = new URLSearchParams({
+        q,
+        fields: "nextPageToken,files(id,name,mimeType,createdTime)",
+        pageSize: "100",
+      });
+      if (pageToken) {
+        params.set("pageToken", pageToken);
+      }
+      const res = await fetch(`${DRIVE_API_BASE}/files?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!res.ok) {
+        const t = await res.text();
+        throw new Error(`Drive list failed (${res.status}): ${t.slice(0, 180)}`);
+      }
+      const json = await res.json();
+      const files = Array.isArray(json.files) ? json.files : [];
+      for (const f of files) {
+        const fId = typeof f.id === "string" ? f.id : "";
+        const fName = typeof f.name === "string" ? f.name : "";
+        const fMime = typeof f.mimeType === "string" ? f.mimeType : "";
+        const fCreated = typeof f.createdTime === "string" ? f.createdTime : "";
+        if (!fId) continue;
+
+        if (fMime === "application/vnd.google-apps.folder") {
+          if (!visitedFolders.has(fId) && current.depth < 8) {
+            queue.push({ id: fId, name: fName, depth: current.depth + 1 });
+          }
+        } else if (results.length < maxFiles) {
+          results.push({
+            drive_file_id: fId,
+            name: fName,
+            parent_names: current.name ? [current.name] : [],
+            created_time: fCreated,
+            mime_type: fMime,
+          });
+        }
+      }
+      pageToken = typeof json.nextPageToken === "string" ? json.nextPageToken : "";
+    } while (pageToken && results.length < maxFiles);
+  }
+
+  return results;
+}
+
 export async function getDriveStorageQuota(): Promise<{
   configured: boolean;
   limitBytes: number;

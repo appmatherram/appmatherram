@@ -518,6 +518,7 @@ data class EvidencePhotoRecord(
     val legibilityExceptionUsed: Boolean = false,
     val reusedFromPhotoId: String? = null,
     val driveFileId: String? = null,
+    val sha256Hash: String? = null,
     val status: String = "CONFIRMED", // PENDING_UPLOAD | CONFIRMED
     val organizationId: String = MATHERRAM_ORG_ID,
     @ServerTimestamp val createdAt: Timestamp? = null,
@@ -561,6 +562,8 @@ data class Invoice(
     val localPdfPath: String? = null,
     val storagePdfPath: String? = null,
     val storageXmlPath: String? = null,
+    val drivePdfFileId: String? = null,
+    val driveXmlFileId: String? = null,
     val importAuditSummary: String? = null,
     val pageCount: Long = 1L,
     val status: String = InvoiceStatus.PENDING_RECEPTION.name,

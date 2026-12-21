@@ -1467,11 +1467,18 @@ class UserRepository(
             val locks = pruned?.optInt("count_locks_deleted", 0) ?: 0
             val notifs = pruned?.optInt("notifications_deleted", 0) ?: 0
             val driveMeta = pruned?.optInt("orphan_drive_files_deleted", 0) ?: 0
+            val driveQueued = pruned?.optInt("orphan_drive_files_queued", 0) ?: 0
             val total = opIds + locks + notifs + driveMeta
-            if (total == 0) {
+            if (total == 0 && driveQueued == 0) {
                 "Base optimizada: sin registros temporales caducados por depurar."
             } else {
-                "Depurados $total registros temporales ($opIds operaciones, $locks candados, $notifs notif., $driveMeta refs Drive)."
+                buildString {
+                    append("Depurados $total registros temporales ($opIds operaciones, $locks candados, $notifs notif., $driveMeta refs Drive)")
+                    if (driveQueued > 0) {
+                        append(" · $driveQueued archivo(s) huérfano(s) de Drive en cola segura")
+                    }
+                    append(".")
+                }
             }
         }
     }

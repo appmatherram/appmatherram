@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.R
 import com.example.data.local.CatalogLocalCache
 import com.example.data.media.EvidencePhotoManager
+import com.example.data.remote.GoogleDriveEdgeClient
 import com.example.data.remote.SupabaseConfig
 import com.example.data.remote.SupabaseException
 import com.example.data.remote.SupabaseHttpClient
@@ -956,14 +957,14 @@ class ReceptionRepository(
             val totalCodes = activeItems.size.toLong()
             val totalExpectedPieces = activeItems.sumOf { it.expectedQuantity.toLong() }
 
-            var storagePdfPath: String? = null
-            var storageXmlPath: String? = null
+            var uploadedPdf: EvidencePhotoManager.UploadedInvoiceDocument? = null
+            var uploadedXml: EvidencePhotoManager.UploadedInvoiceDocument? = null
             val invoiceLabel = "${draft.folio.trim()}_$invoiceId"
             if (draft.localPdfPath.isNotBlank()) {
                 val pdfFile = File(draft.localPdfPath)
                 if (pdfFile.exists() && pdfFile.length() > 0L) {
                     val rawPdf = withContext(Dispatchers.IO) { pdfFile.readBytes() }
-                    EvidencePhotoManager.uploadInvoiceDocumentToStorage(
+                    val upRes = EvidencePhotoManager.uploadInvoiceDocumentDetailed(
                         invoiceId = invoiceId,
                         fileName = draft.pdfFileName.ifBlank { "factura_$invoiceId.pdf" },
                         rawBytes = rawPdf,
@@ -972,14 +973,28 @@ class ReceptionRepository(
                         context = appContext,
                         supplierName = draft.supplierName.trim(),
                         invoiceLabel = invoiceLabel,
-                    ).onSuccess { storagePdfPath = it }
+                    )
+                    if (useSupabase) {
+                        val doc = upRes.getOrThrow()
+                        check(!doc.googleDriveFileId.isNullOrBlank() && !doc.driveRowId.isNullOrBlank()) {
+                            "El PDF no quedó vinculado con su ID real de Google Drive."
+                        }
+                        uploadedPdf = doc
+                    } else {
+                        upRes.onSuccess { uploadedPdf = it }
+                    }
+                } else if (useSupabase && (draft.sourceType == InvoiceSourceType.PDF || draft.sourceType == InvoiceSourceType.PDF_AND_XML)) {
+                    error("No se encontró el archivo PDF local para subirlo y vincularlo en Google Drive.")
                 }
+            } else if (useSupabase && (draft.sourceType == InvoiceSourceType.PDF || draft.sourceType == InvoiceSourceType.PDF_AND_XML)) {
+                error("Falta el archivo PDF para vincular la factura en Google Drive.")
             }
+
             if (!draft.localXmlPath.isNullOrBlank()) {
                 val xmlFile = File(draft.localXmlPath)
                 if (xmlFile.exists() && xmlFile.length() > 0L) {
                     val rawXml = withContext(Dispatchers.IO) { xmlFile.readBytes() }
-                    EvidencePhotoManager.uploadInvoiceDocumentToStorage(
+                    val upRes = EvidencePhotoManager.uploadInvoiceDocumentDetailed(
                         invoiceId = invoiceId,
                         fileName = draft.xmlFileName?.ifBlank { "factura_$invoiceId.xml" } ?: "factura_$invoiceId.xml",
                         rawBytes = rawXml,
@@ -988,9 +1003,23 @@ class ReceptionRepository(
                         context = appContext,
                         supplierName = draft.supplierName.trim(),
                         invoiceLabel = invoiceLabel,
-                    ).onSuccess { storageXmlPath = it }
+                    )
+                    if (useSupabase) {
+                        val doc = upRes.getOrThrow()
+                        check(!doc.googleDriveFileId.isNullOrBlank() && !doc.driveRowId.isNullOrBlank()) {
+                            "El XML no quedó vinculado con su ID real de Google Drive."
+                        }
+                        uploadedXml = doc
+                    } else {
+                        upRes.onSuccess { uploadedXml = it }
+                    }
+                } else if (useSupabase && draft.sourceType == InvoiceSourceType.XML_CFDI) {
+                    error("No se encontró el archivo XML local para subirlo y vincularlo en Google Drive.")
                 }
             }
+
+            val storagePdfPath = uploadedPdf?.storagePath
+            val storageXmlPath = uploadedXml?.storagePath
 
             val importAuditSummary = buildList {
                 if (!draft.appliedTemplateId.isNullOrBlank()) add("Plantilla: ${draft.appliedTemplateId}")
@@ -1019,6 +1048,8 @@ class ReceptionRepository(
                     put("local_pdf_path", draft.localPdfPath.take(400))
                     put("storage_pdf_path", storagePdfPath ?: JSONObject.NULL)
                     put("storage_xml_path", storageXmlPath ?: JSONObject.NULL)
+                    put("drive_pdf_file_id", uploadedPdf?.googleDriveFileId ?: JSONObject.NULL)
+                    put("drive_xml_file_id", uploadedXml?.googleDriveFileId ?: JSONObject.NULL)
                     put("import_audit_summary", importAuditSummary ?: JSONObject.NULL)
                     put("page_count", draft.pageCount.coerceIn(1, 200).toLong())
                     put("status", initialStatus.name)
@@ -1028,9 +1059,44 @@ class ReceptionRepository(
                     put("created_by_uid", uid)
                     put("created_by_name", actor.displayName.take(120))
                 }
-                http.restUpsert("invoices", JSONArray().put(invObj).toString(), onConflict = "id")
-
                 try {
+                    http.restUpsert("invoices", JSONArray().put(invObj).toString(), onConflict = "id")
+
+                    val docsArr = JSONArray()
+                    uploadedPdf?.let { pdfDoc ->
+                        docsArr.put(
+                            JSONObject().apply {
+                                put("id", "doc_${invoiceId}_pdf")
+                                put("invoice_id", invoiceId)
+                                put("doc_kind", "PDF")
+                                put("drive_file_id", pdfDoc.driveRowId ?: JSONObject.NULL)
+                                put("storage_path", pdfDoc.storagePath)
+                                put("sha256_hash", pdfDoc.sha256Hex.ifBlank { draft.fileSha256.take(128) })
+                                put("file_name", pdfDoc.fileName.ifBlank { draft.pdfFileName.take(200) })
+                                put("byte_size", pdfDoc.byteSize)
+                                put("organization_id", MATHERRAM_ORG_ID)
+                            },
+                        )
+                    }
+                    uploadedXml?.let { xmlDoc ->
+                        docsArr.put(
+                            JSONObject().apply {
+                                put("id", "doc_${invoiceId}_xml")
+                                put("invoice_id", invoiceId)
+                                put("doc_kind", "XML")
+                                put("drive_file_id", xmlDoc.driveRowId ?: JSONObject.NULL)
+                                put("storage_path", xmlDoc.storagePath)
+                                put("sha256_hash", xmlDoc.sha256Hex.ifBlank { draft.fileSha256.take(128) })
+                                put("file_name", xmlDoc.fileName.ifBlank { draft.xmlFileName?.take(200) ?: "factura.xml" })
+                                put("byte_size", xmlDoc.byteSize)
+                                put("organization_id", MATHERRAM_ORG_ID)
+                            },
+                        )
+                    }
+                    if (docsArr.length() > 0) {
+                        http.restUpsert("invoice_documents", docsArr.toString(), onConflict = "id")
+                    }
+
                     draft.items.chunked(400).forEach { chunk ->
                         val itemsArr = JSONArray()
                         chunk.forEach { item ->
@@ -1078,6 +1144,10 @@ class ReceptionRepository(
                     }
                 } catch (itemsErr: Exception) {
                     runCatching { http.restDelete("invoices", mapOf("id" to "eq.$invoiceId")) }
+                    val uploadedDriveIds = listOfNotNull(uploadedPdf?.googleDriveFileId, uploadedXml?.googleDriveFileId).distinct()
+                    if (uploadedDriveIds.isNotEmpty()) {
+                        runCatching { GoogleDriveEdgeClient(http).deleteDriveFiles(uploadedDriveIds) }
+                    }
                     throw itemsErr
                 }
 
@@ -1229,12 +1299,12 @@ class ReceptionRepository(
                 val inv = arr.optJSONObject(0)?.toInvoice()
                     ?: return Result.failure(IllegalStateException("Factura no encontrada."))
                 require(!inv.statusEnum.isTerminal()) { "La factura ya está cerrada." }
-                var storagePdfPath: String? = null
+                var uploadedPdf: EvidencePhotoManager.UploadedInvoiceDocument? = null
                 if (localPdfPath.isNotBlank()) {
                     val pdfFile = File(localPdfPath)
                     if (pdfFile.exists() && pdfFile.length() > 0L) {
                         val rawPdf = withContext(Dispatchers.IO) { pdfFile.readBytes() }
-                        EvidencePhotoManager.uploadInvoiceDocumentToStorage(
+                        val doc = EvidencePhotoManager.uploadInvoiceDocumentDetailed(
                             invoiceId = invoiceId,
                             fileName = pdfFileName.ifBlank { "complemento_$invoiceId.pdf" },
                             rawBytes = rawPdf,
@@ -1243,17 +1313,46 @@ class ReceptionRepository(
                             context = appContext,
                             supplierName = inv.supplierName,
                             invoiceLabel = "${inv.folio}_$invoiceId",
-                        ).onSuccess { storagePdfPath = it }
+                        ).getOrThrow()
+                        check(!doc.googleDriveFileId.isNullOrBlank() && !doc.driveRowId.isNullOrBlank()) {
+                            "El PDF complementario no devolvió su ID real de Google Drive."
+                        }
+                        uploadedPdf = doc
+                    } else {
+                        error("No se encontró el archivo PDF complementario en el dispositivo.")
                     }
                 }
                 val patch = JSONObject().apply {
                     put("source_type", InvoiceSourceType.PDF_AND_XML.name)
                     put("pdf_file_name", pdfFileName.take(200))
                     put("local_pdf_path", localPdfPath.take(400))
-                    if (storagePdfPath != null) put("storage_pdf_path", storagePdfPath)
+                    if (uploadedPdf != null) {
+                        put("storage_pdf_path", uploadedPdf.storagePath)
+                        put("drive_pdf_file_id", uploadedPdf.googleDriveFileId)
+                    }
                     put("page_count", pageCount.coerceIn(1, 200).toLong())
                 }
-                supabaseHttp().restPatch("invoices", mapOf("id" to "eq.$invoiceId"), patch.toString())
+                val http = supabaseHttp()
+                http.restPatch("invoices", mapOf("id" to "eq.$invoiceId"), patch.toString())
+                if (uploadedPdf != null) {
+                    http.restUpsert(
+                        "invoice_documents",
+                        JSONArray().put(
+                            JSONObject().apply {
+                                put("id", "doc_${invoiceId}_pdf")
+                                put("invoice_id", invoiceId)
+                                put("doc_kind", "PDF")
+                                put("drive_file_id", uploadedPdf.driveRowId)
+                                put("storage_path", uploadedPdf.storagePath)
+                                put("sha256_hash", uploadedPdf.sha256Hex)
+                                put("file_name", uploadedPdf.fileName.ifBlank { pdfFileName.take(200) })
+                                put("byte_size", uploadedPdf.byteSize)
+                                put("organization_id", MATHERRAM_ORG_ID)
+                            },
+                        ).toString(),
+                        onConflict = "id",
+                    )
+                }
                 writeAuditLog(
                     actor,
                     "PDF_ATTACHED_TO_XML",
@@ -2366,6 +2465,7 @@ class ReceptionRepository(
                         put("storage_path", photo.storagePath)
                         if (!photo.thumbnailStoragePath.isNullOrBlank()) put("thumbnail_storage_path", photo.thumbnailStoragePath)
                         if (!photo.driveFileId.isNullOrBlank()) put("drive_file_id", photo.driveFileId)
+                        if (!photo.sha256Hash.isNullOrBlank()) put("sha256_hash", photo.sha256Hash)
                         put("compressed_bytes", photo.compressedBytes)
                         put("width_px", photo.widthPx)
                         put("height_px", photo.heightPx)

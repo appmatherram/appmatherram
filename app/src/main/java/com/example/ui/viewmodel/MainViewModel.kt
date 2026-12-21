@@ -19,6 +19,7 @@ import com.example.data.local.NetworkMonitor
 import com.example.data.local.PreviewSeedData
 import com.example.data.local.UserLocalPreferences
 import com.example.data.media.EvidencePhotoManager
+import com.example.data.remote.OrphanRecoveryResult
 import com.example.data.remote.ServerDriveDeletionItem
 import com.example.data.remote.SupabaseConfig
 import com.example.data.remote.SupabaseRealtimeClient
@@ -148,6 +149,18 @@ data class ActiveCountLockState(
     val lockErrorMessage: String? = null,
 )
 
+data class DeletionFeedbackSummary(
+    val folio: String,
+    val driveFilesDeleted: Int,
+    val pendingQueueCount: Int,
+    val expectedDocumentsCount: Int = 0,
+    val linkedDriveFilesFound: Int = 0,
+    val unlinkedDocuments: List<String> = emptyList(),
+    val physicalDeletionComplete: Boolean = true,
+    val queuedOffline: Boolean = false,
+    val warningMessage: String? = null,
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel(
     private val currentUserId: String,
@@ -253,6 +266,18 @@ class MainViewModel(
 
     private val _lastDeletionError = MutableStateFlow<String?>(null)
     val lastDeletionError: StateFlow<String?> = _lastDeletionError.asStateFlow()
+
+    private val _lastDeletionSummary = MutableStateFlow<DeletionFeedbackSummary?>(null)
+    val lastDeletionSummary: StateFlow<DeletionFeedbackSummary?> = _lastDeletionSummary.asStateFlow()
+
+    private val _isRecoveringOrphans = MutableStateFlow(false)
+    val isRecoveringOrphans: StateFlow<Boolean> = _isRecoveringOrphans.asStateFlow()
+
+    private val _orphanScanPreview = MutableStateFlow<OrphanRecoveryResult?>(null)
+    val orphanScanPreview: StateFlow<OrphanRecoveryResult?> = _orphanScanPreview.asStateFlow()
+
+    private val _lastOrphanRecoveryResult = MutableStateFlow<OrphanRecoveryResult?>(null)
+    val lastOrphanRecoveryResult: StateFlow<OrphanRecoveryResult?> = _lastOrphanRecoveryResult.asStateFlow()
 
     val pendingSyncOpsForActiveInvoice: StateFlow<Int> = combine(
         _activeInvoiceId,
@@ -667,11 +692,18 @@ class MainViewModel(
                     onSuccess = { res ->
                         val firstErr = res.driveErrors.firstOrNull()
                         _lastDeletionError.value = firstErr
+                        _lastDeletionSummary.value = DeletionFeedbackSummary(
+                            folio = "Reintento Drive",
+                            driveFilesDeleted = res.driveFilesDeleted,
+                            pendingQueueCount = res.pendingCount,
+                            physicalDeletionComplete = res.pendingCount == 0 && res.driveErrors.isEmpty(),
+                            warningMessage = firstErr,
+                        )
                         val msg = when {
                             res.driveFilesDeleted > 0 && res.pendingCount == 0 ->
-                                "Se eliminaron ${res.driveFilesDeleted} archivo(s) pendientes de Google Drive."
+                                "Eliminados de Drive: ${res.driveFilesDeleted} · Pendientes: 0."
                             res.pendingCount > 0 ->
-                                "Quedan ${res.pendingCount} archivo(s) pendientes en Drive${if (firstErr != null) ": $firstErr" else ""}."
+                                "Eliminados de Drive: ${res.driveFilesDeleted} · Pendientes: ${res.pendingCount}${if (firstErr != null) " ($firstErr)" else ""}."
                             localOps.isNotEmpty() ->
                                 "Reintento de eliminaciones en cola iniciado."
                             else -> "No hay archivos pendientes por eliminar."
@@ -688,6 +720,98 @@ class MainViewModel(
                 )
             } finally {
                 _isRetryingDeletions.value = false
+            }
+        }
+    }
+
+    fun dismissDeletionSummary() {
+        _lastDeletionSummary.value = null
+    }
+
+    fun dismissOrphanScanPreview() {
+        _orphanScanPreview.value = null
+    }
+
+    fun clearOrphanRecoveryResult() {
+        _lastOrphanRecoveryResult.value = null
+    }
+
+    fun scanDriveOrphans() {
+        if (isPreviewMode || _isRecoveringOrphans.value) return
+        val actor = currentAccount.value ?: return
+        if (!actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
+            showMessage("Solo el Administrador puede analizar archivos huérfanos en Google Drive.")
+            return
+        }
+        if (!isOnline.value) {
+            showMessage("Se requiere conexión con el servidor para analizar Google Drive.")
+            return
+        }
+        viewModelScope.launch {
+            _isRecoveringOrphans.value = true
+            try {
+                operationsRepository.recoverOrphanDriveFiles(
+                    actor = actor,
+                    dryRun = true,
+                    reason = "Auditoría previa de archivos huérfanos en Drive",
+                ).fold(
+                    onSuccess = { preview ->
+                        _orphanScanPreview.value = preview
+                        if (!preview.driveConfigured) {
+                            showMessage("Google Drive no está configurado en el servidor.")
+                        } else if (preview.orphansFound == 0) {
+                            _lastOrphanRecoveryResult.value = preview
+                            _orphanScanPreview.value = null
+                            showMessage("Sin archivos huérfanos (${preview.protectedCount} archivos activos protegidos).")
+                        }
+                    },
+                    onFailure = { err ->
+                        showMessage(toUserFacingErrorMessage(err, "No se pudo analizar Google Drive en busca de huérfanos."))
+                    },
+                )
+            } finally {
+                _isRecoveringOrphans.value = false
+            }
+        }
+    }
+
+    fun executeOrphanRecovery(reason: String = "Limpieza segura de archivos huérfanos verificados") {
+        if (isPreviewMode || _isRecoveringOrphans.value) return
+        val actor = currentAccount.value ?: return
+        if (!actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
+            showMessage("Solo el Administrador puede eliminar archivos huérfanos en Google Drive.")
+            return
+        }
+        if (!isOnline.value) {
+            showMessage("Se requiere conexión con el servidor para limpiar archivos huérfanos.")
+            return
+        }
+        viewModelScope.launch {
+            _isRecoveringOrphans.value = true
+            try {
+                operationsRepository.recoverOrphanDriveFiles(
+                    actor = actor,
+                    dryRun = false,
+                    reason = reason.trim().ifBlank { "Limpieza segura de archivos huérfanos verificados" },
+                ).fold(
+                    onSuccess = { res ->
+                        _orphanScanPreview.value = null
+                        _lastOrphanRecoveryResult.value = res
+                        val msg = if (res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                            "Huérfanos procesados · Eliminados de Drive: ${res.driveFilesDeleted} · Pendientes: ${res.pendingQueueCount}."
+                        } else {
+                            "Limpieza completada · Eliminados de Drive: ${res.driveFilesDeleted} · Protegidos: ${res.protectedCount} · Pendientes: 0."
+                        }
+                        showMessage(msg)
+                        refreshPendingServerDriveDeletions()
+                        loadSystemHealthMetrics(force = true)
+                    },
+                    onFailure = { err ->
+                        showMessage(toUserFacingErrorMessage(err, "No se pudo completar la recuperación de huérfanos."))
+                    },
+                )
+            } finally {
+                _isRecoveringOrphans.value = false
             }
         }
     }
@@ -2237,6 +2361,7 @@ class MainViewModel(
                 var storagePath = alloc.uploadedStoragePath
                 var thumbPath: String? = null
                 var driveFileId: String? = null
+                var sha256Hex: String? = null
 
                 if (storagePath.isNullOrBlank() && !alloc.compressedPhotoPath.isNullOrBlank()) {
                     val compFile = File(alloc.compressedPhotoPath)
@@ -2264,6 +2389,7 @@ class MainViewModel(
                                 storagePath = uploaded.storagePath
                                 thumbPath = null
                                 driveFileId = uploaded.driveFileId
+                                sha256Hex = uploaded.sha256Hex
                                 uploadedTempFilesToCleanup.add(compFile.absolutePath)
                                 uploadedTempFilesToCleanup.add(alloc.localRawPhotoPath)
                                 val draftIdx = updatedDraftAllocs.indexOfFirst { it.id == alloc.id }
@@ -2296,6 +2422,7 @@ class MainViewModel(
                         storagePath = resolvedPath
                         thumbPath = reusedSource?.thumbnailStoragePath
                         driveFileId = reusedSource?.driveFileId
+                        sha256Hex = reusedSource?.sha256Hash
                     }
                 } else if (storagePath.isNullOrBlank()) {
                     Log.w(TAG, "Warehouse allocation ${loc.id} is missing evidence photo path")
@@ -2341,6 +2468,7 @@ class MainViewModel(
                             legibilityExceptionUsed = alloc.legibilityExceptionUsed,
                             reusedFromPhotoId = alloc.reusedFromPhotoId,
                             driveFileId = finalDriveFileId,
+                            sha256Hash = sha256Hex,
                             status = "CONFIRMED",
                         ),
                     )
@@ -2970,26 +3098,50 @@ class MainViewModel(
                     folioHint = folioHint,
                 ).fold(
                     onSuccess = { res ->
+                        val folioLabel = res.folio.ifBlank { folioHint.ifBlank { "seleccionada" } }
                         if (res.queuedOffline) {
                             _lastDeletionError.value = res.driveErrors.firstOrNull()
-                            val label = res.folio.ifBlank { folioHint.ifBlank { "seleccionada" } }
-                            showMessage("Factura $label en cola para eliminarse al recuperar conexión.")
+                            _lastDeletionSummary.value = DeletionFeedbackSummary(
+                                folio = folioLabel,
+                                driveFilesDeleted = 0,
+                                pendingQueueCount = 1,
+                                physicalDeletionComplete = false,
+                                queuedOffline = true,
+                                warningMessage = res.driveErrors.firstOrNull()
+                                    ?: "En cola local para eliminarse al recuperar red.",
+                            )
+                            showMessage("Factura $folioLabel en cola para eliminarse al recuperar conexión.")
                             onResult(true)
                         } else {
                             if (_activeInvoiceId.value == invoiceId) _activeInvoiceId.value = null
-                            val fileNote = when {
-                                res.driveFilesDeleted > 0 -> " y ${res.driveFilesDeleted} archivo(s) de Drive eliminados"
-                                res.driveRowsDeleted > 0 -> " y ${res.driveRowsDeleted} referencia(s) limpiadas"
-                                else -> ""
+                            val firstErr = res.driveErrors.firstOrNull()
+                            val hasUnlinked = res.unlinkedDocuments.isNotEmpty()
+                            val complete = res.physicalDeletionComplete && !hasUnlinked && res.pendingQueueCount == 0 && res.driveErrors.isEmpty()
+                            val warnMsg = when {
+                                hasUnlinked -> "Sin vínculo real en Drive: ${res.unlinkedDocuments.joinToString("; ")}"
+                                firstErr != null -> firstErr
+                                else -> null
                             }
-                            val pendingNote = if (res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
-                                val firstErr = res.driveErrors.firstOrNull()
-                                _lastDeletionError.value = firstErr
-                                " (${res.pendingQueueCount.coerceAtLeast(1)} archivo(s) en cola de reintento${if (firstErr != null) ": $firstErr" else ""})"
-                            } else {
-                                ""
+                            _lastDeletionError.value = warnMsg
+                            _lastDeletionSummary.value = DeletionFeedbackSummary(
+                                folio = folioLabel,
+                                driveFilesDeleted = res.driveFilesDeleted,
+                                pendingQueueCount = res.pendingQueueCount,
+                                expectedDocumentsCount = res.expectedDocumentsCount,
+                                linkedDriveFilesFound = res.linkedDriveFilesFound,
+                                unlinkedDocuments = res.unlinkedDocuments,
+                                physicalDeletionComplete = complete,
+                                warningMessage = warnMsg,
+                            )
+                            val msg = buildString {
+                                append("Factura $folioLabel eliminada de Supabase · Drive eliminados: ${res.driveFilesDeleted} · Pendientes: ${res.pendingQueueCount}")
+                                if (hasUnlinked) {
+                                    append(" · AVISO: faltó vínculo con Drive (${res.unlinkedDocuments.size})")
+                                } else if (!complete && firstErr != null) {
+                                    append(" ($firstErr)")
+                                }
                             }
-                            showMessage("Factura ${res.folio.ifBlank { folioHint }} eliminada$fileNote$pendingNote.")
+                            showMessage(msg)
                             refreshPendingServerDriveDeletions()
                             loadSystemHealthMetrics(force = true)
                             onResult(true)
@@ -3050,27 +3202,52 @@ class MainViewModel(
                     folioHint = invoice.folio,
                 ).fold(
                     onSuccess = { res ->
+                        val folioLabel = res.folio.ifBlank { invoice.folio }
                         if (res.queuedOffline) {
                             _lastDeletionError.value = res.driveErrors.firstOrNull()
-                            showMessage("Eliminación de ${invoice.folio} en cola persistente para reintentar automáticamente.")
+                            _lastDeletionSummary.value = DeletionFeedbackSummary(
+                                folio = folioLabel,
+                                driveFilesDeleted = 0,
+                                pendingQueueCount = 1,
+                                physicalDeletionComplete = false,
+                                queuedOffline = true,
+                                warningMessage = res.driveErrors.firstOrNull()
+                                    ?: "En cola local para eliminarse al recuperar red.",
+                            )
+                            showMessage("Eliminación de $folioLabel en cola persistente para reintentar automáticamente.")
                             onResult(true)
                         } else {
                             if (_activeInvoiceId.value == invoice.id) {
                                 _activeInvoiceId.value = null
                             }
-                            val fileNote = when {
-                                res.driveFilesDeleted > 0 -> " y ${res.driveFilesDeleted} archivo(s) de Drive eliminados"
-                                res.driveRowsDeleted > 0 -> " y ${res.driveRowsDeleted} referencia(s) de archivo limpiadas"
-                                else -> ""
+                            val firstErr = res.driveErrors.firstOrNull()
+                            val hasUnlinked = res.unlinkedDocuments.isNotEmpty()
+                            val complete = res.physicalDeletionComplete && !hasUnlinked && res.pendingQueueCount == 0 && res.driveErrors.isEmpty()
+                            val warnMsg = when {
+                                hasUnlinked -> "Sin vínculo real en Drive: ${res.unlinkedDocuments.joinToString("; ")}"
+                                firstErr != null -> firstErr
+                                else -> null
                             }
-                            val warnNote = if (res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
-                                val firstErr = res.driveErrors.firstOrNull()
-                                _lastDeletionError.value = firstErr
-                                " (${res.pendingQueueCount.coerceAtLeast(1)} archivo(s) de Drive en cola de reintento${if (firstErr != null) ": $firstErr" else ""})"
-                            } else {
-                                ""
+                            _lastDeletionError.value = warnMsg
+                            _lastDeletionSummary.value = DeletionFeedbackSummary(
+                                folio = folioLabel,
+                                driveFilesDeleted = res.driveFilesDeleted,
+                                pendingQueueCount = res.pendingQueueCount,
+                                expectedDocumentsCount = res.expectedDocumentsCount,
+                                linkedDriveFilesFound = res.linkedDriveFilesFound,
+                                unlinkedDocuments = res.unlinkedDocuments,
+                                physicalDeletionComplete = complete,
+                                warningMessage = warnMsg,
+                            )
+                            val msg = buildString {
+                                append("Recepción $folioLabel eliminada de Supabase · Drive eliminados: ${res.driveFilesDeleted} · Pendientes: ${res.pendingQueueCount}")
+                                if (hasUnlinked) {
+                                    append(" · AVISO: faltó vínculo con Drive (${res.unlinkedDocuments.size})")
+                                } else if (!complete && firstErr != null) {
+                                    append(" ($firstErr)")
+                                }
                             }
-                            showMessage("Recepción ${invoice.folio} eliminada$fileNote$warnNote.")
+                            showMessage(msg)
                             refreshPendingServerDriveDeletions()
                             loadSystemHealthMetrics(force = true)
                             onResult(true)

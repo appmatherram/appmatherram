@@ -98,6 +98,7 @@ class OfflineSyncWorker(
                                     put("sha256_hash", uploadRes.sha256)
                                     put("compressed_bytes", uploadRes.byteSize)
                                     put("status", "CONFIRMED")
+                                    put("organization_id", com.example.domain.model.MATHERRAM_ORG_ID)
                                 },
                             ).toString(),
                             onConflict = "id",

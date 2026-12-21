@@ -46,6 +46,26 @@ data class DeleteReceptionResult(
     val pendingQueueCount: Int = 0,
     val queuedOffline: Boolean = false,
     val operationId: String? = null,
+    val expectedDocumentsCount: Int = 0,
+    val linkedDriveFilesFound: Int = 0,
+    val unlinkedDocuments: List<String> = emptyList(),
+    val physicalDeletionComplete: Boolean = true,
+)
+
+data class OrphanRecoveryResult(
+    val dryRun: Boolean = true,
+    val driveConfigured: Boolean = true,
+    val scannedDriveFiles: Int = 0,
+    val dbOrphansFound: Int = 0,
+    val driveOrphansFound: Int = 0,
+    val orphansFound: Int = 0,
+    val protectedCount: Int = 0,
+    val queuedForDeletion: Int = 0,
+    val driveFilesDeleted: Int = 0,
+    val pendingDriveDeletions: Int = 0,
+    val pendingQueueCount: Int = 0,
+    val driveErrors: List<String> = emptyList(),
+    val orphanNames: List<String> = emptyList(),
 )
 
 data class ServerDriveDeletionItem(
@@ -285,6 +305,12 @@ class GoogleDriveEdgeClient(
         val paths = if (pathsArr != null) {
             List(pathsArr.length()) { idx -> pathsArr.optString(idx, "") }.filter { it.isNotBlank() }
         } else emptyList()
+        val unlinkedArr = json.optJSONArray("unlinkedDocuments") ?: json.optJSONArray("linkingWarnings")
+        val unlinked = if (unlinkedArr != null) {
+            List(unlinkedArr.length()) { idx -> unlinkedArr.optString(idx, "") }.filter { it.isNotBlank() }
+        } else emptyList()
+        val pendingCount = json.optInt("pendingQueueCount", 0)
+        val defaultComplete = unlinked.isEmpty() && pendingCount == 0 && errors.isEmpty()
         return DeleteReceptionResult(
             invoiceId = json.optString("invoiceId", invoiceId),
             folio = json.optString("folio", ""),
@@ -294,9 +320,55 @@ class GoogleDriveEdgeClient(
             storagePathsDeleted = paths,
             idempotentReplay = json.optBoolean("idempotentReplay", false),
             pendingDriveDeletions = json.optInt("pendingDriveDeletions", 0),
-            pendingQueueCount = json.optInt("pendingQueueCount", 0),
+            pendingQueueCount = pendingCount,
             queuedOffline = false,
             operationId = operationId,
+            expectedDocumentsCount = json.optInt("expectedDocumentsCount", 0),
+            linkedDriveFilesFound = json.optInt("linkedDriveFilesFound", 0),
+            unlinkedDocuments = unlinked,
+            physicalDeletionComplete = json.optBoolean("physicalDeletionComplete", defaultComplete) && unlinked.isEmpty(),
+        )
+    }
+
+    suspend fun recoverOrphanDriveFiles(
+        dryRun: Boolean = true,
+        reason: String = "Recuperación segura de archivos huérfanos en Google Drive",
+        minAgeMinutes: Int = 15,
+    ): Result<OrphanRecoveryResult> = runCatching {
+        val payload = JSONObject().apply {
+            put("dryRun", dryRun)
+            put("reason", reason)
+            put("minAgeMinutes", minAgeMinutes.coerceAtLeast(5))
+        }.toString()
+        val raw = httpClient.callEdgeFunctionRaw(
+            functionName = "drive-proxy",
+            queryParams = mapOf("action" to "recover_orphans"),
+            method = "POST",
+            body = payload.toRequestBody(JSON_MEDIA),
+        ).decodeToString()
+        val json = JSONObject(raw)
+        val errArr = json.optJSONArray("driveErrors")
+        val errors = if (errArr != null) {
+            List(errArr.length()) { idx -> errArr.optString(idx, "") }.filter { it.isNotBlank() }
+        } else emptyList()
+        val namesArr = json.optJSONArray("orphanNames")
+        val names = if (namesArr != null) {
+            List(namesArr.length()) { idx -> namesArr.optString(idx, "") }.filter { it.isNotBlank() }
+        } else emptyList()
+        OrphanRecoveryResult(
+            dryRun = json.optBoolean("dryRun", dryRun),
+            driveConfigured = json.optBoolean("driveConfigured", true),
+            scannedDriveFiles = json.optInt("scannedDriveFiles", 0),
+            dbOrphansFound = json.optInt("dbOrphansFound", 0),
+            driveOrphansFound = json.optInt("driveOrphansFound", 0),
+            orphansFound = json.optInt("orphansFound", 0),
+            protectedCount = json.optInt("protectedCount", 0),
+            queuedForDeletion = json.optInt("queuedForDeletion", 0),
+            driveFilesDeleted = json.optInt("driveFilesDeleted", 0),
+            pendingDriveDeletions = json.optInt("pendingDriveDeletions", 0),
+            pendingQueueCount = json.optInt("pendingQueueCount", 0),
+            driveErrors = errors,
+            orphanNames = names,
         )
     }
 

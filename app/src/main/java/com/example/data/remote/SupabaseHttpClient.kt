@@ -2,6 +2,7 @@ package com.example.data.remote
 
 import android.content.Context
 import android.util.Log
+import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,17 +44,25 @@ data class NetworkTransferMetrics(
     val serverPausedDetected: Boolean = false,
 )
 
-class SupabaseHttpClient private constructor(context: Context) {
+class SupabaseHttpClient private constructor(
+    context: Context,
+    customOkHttpClient: OkHttpClient? = null,
+    private val baseUrlOverride: String? = null,
+    private val anonKeyOverride: String? = null,
+) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val refreshMutex = Mutex()
 
-    val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+    val okHttpClient: OkHttpClient = customOkHttpClient ?: OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(45, TimeUnit.SECONDS)
         .build()
+
+    private fun effectiveBaseUrl(): String = baseUrlOverride?.trimEnd('/') ?: SupabaseConfig.baseUrl
+    private fun effectiveAnonKey(): String = anonKeyOverride ?: SupabaseConfig.anonKey
 
     private val _session = MutableStateFlow<SupabaseAuthSession?>(loadPersistedSession())
     val session: StateFlow<SupabaseAuthSession?> = _session.asStateFlow()
@@ -215,9 +224,9 @@ class SupabaseHttpClient private constructor(context: Context) {
             val token = requireValidAccessToken()
             val raw = params.toString()
             val req = Request.Builder()
-                .url("${SupabaseConfig.baseUrl}/rest/v1/rpc/$functionName")
+                .url("${effectiveBaseUrl()}/rest/v1/rpc/$functionName")
                 .post(raw.toRequestBody(JSON_MEDIA))
-                .header("apikey", SupabaseConfig.anonKey)
+                .header("apikey", effectiveAnonKey())
                 .header("Authorization", "Bearer $token")
                 .header("Content-Type", "application/json")
                 .build()
@@ -231,7 +240,7 @@ class SupabaseHttpClient private constructor(context: Context) {
             val req = Request.Builder()
                 .url(url)
                 .get()
-                .header("apikey", SupabaseConfig.anonKey)
+                .header("apikey", effectiveAnonKey())
                 .header("Authorization", "Bearer $token")
                 .build()
             val raw = executeRawRequest(req, 0L)
@@ -253,7 +262,7 @@ class SupabaseHttpClient private constructor(context: Context) {
         val req = Request.Builder()
             .url(buildRestUrl(table, query))
             .post(bodyJson.toRequestBody(JSON_MEDIA))
-            .header("apikey", SupabaseConfig.anonKey)
+            .header("apikey", effectiveAnonKey())
             .header("Authorization", "Bearer $token")
             .header("Prefer", prefer)
             .build()
@@ -270,7 +279,7 @@ class SupabaseHttpClient private constructor(context: Context) {
         val req = Request.Builder()
             .url(buildRestUrl(table, queryParams))
             .patch(bodyJson.toRequestBody(JSON_MEDIA))
-            .header("apikey", SupabaseConfig.anonKey)
+            .header("apikey", effectiveAnonKey())
             .header("Authorization", "Bearer $token")
             .header("Prefer", if (preferRepresentation) "return=representation" else "return=minimal")
             .build()
@@ -283,7 +292,7 @@ class SupabaseHttpClient private constructor(context: Context) {
             val req = Request.Builder()
                 .url(buildRestUrl(table, queryParams))
                 .delete()
-                .header("apikey", SupabaseConfig.anonKey)
+                .header("apikey", effectiveAnonKey())
                 .header("Authorization", "Bearer $token")
                 .build()
             executeRawRequest(req, 0L)
@@ -303,8 +312,8 @@ class SupabaseHttpClient private constructor(context: Context) {
             }
         }
         val builder = Request.Builder()
-            .url("${SupabaseConfig.baseUrl}/functions/v1/$functionName$qs")
-            .header("apikey", SupabaseConfig.anonKey)
+            .url("${effectiveBaseUrl()}/functions/v1/$functionName$qs")
+            .header("apikey", effectiveAnonKey())
             .header("Authorization", "Bearer $token")
         extraHeaders.forEach { (k, v) -> builder.header(k, v) }
         when (method.uppercase()) {
@@ -326,18 +335,19 @@ class SupabaseHttpClient private constructor(context: Context) {
     }
 
     private fun buildRestUrl(table: String, queryParams: Map<String, String>): String {
-        if (queryParams.isEmpty()) return "${SupabaseConfig.baseUrl}/rest/v1/$table"
+        val base = effectiveBaseUrl()
+        if (queryParams.isEmpty()) return "$base/rest/v1/$table"
         val qs = queryParams.entries.joinToString("&") { (k, v) ->
             "$k=${URLEncoder.encode(v, "UTF-8").replace("+", "%20")}"
         }
-        return "${SupabaseConfig.baseUrl}/rest/v1/$table?$qs"
+        return "$base/rest/v1/$table?$qs"
     }
 
     private fun executeAuthRequest(path: String, bodyJson: String): JSONObject {
         val req = Request.Builder()
-            .url("${SupabaseConfig.baseUrl}$path")
+            .url("${effectiveBaseUrl()}$path")
             .post(bodyJson.toRequestBody(JSON_MEDIA))
-            .header("apikey", SupabaseConfig.anonKey)
+            .header("apikey", effectiveAnonKey())
             .header("Content-Type", "application/json")
             .build()
         return executeJsonRequest(req, bodyJson.length.toLong())
@@ -391,7 +401,7 @@ class SupabaseHttpClient private constructor(context: Context) {
     }
 
     private fun ensureConfigured() {
-        if (!SupabaseConfig.isConfigured) {
+        if (baseUrlOverride == null && !SupabaseConfig.isConfigured) {
             throw SupabaseException(0, "Supabase no está configurado todavía en este compilado.")
         }
     }
@@ -406,6 +416,22 @@ class SupabaseHttpClient private constructor(context: Context) {
             instance ?: synchronized(this) {
                 instance ?: SupabaseHttpClient(context.applicationContext).also { instance = it }
             }
+
+        @VisibleForTesting
+        internal fun createForTesting(
+            context: Context,
+            customOkHttpClient: OkHttpClient,
+            session: SupabaseAuthSession,
+            baseUrl: String = "https://mock.supabase.local",
+            anonKey: String = "mock-anon-key",
+        ): SupabaseHttpClient = SupabaseHttpClient(
+            context = context.applicationContext,
+            customOkHttpClient = customOkHttpClient,
+            baseUrlOverride = baseUrl,
+            anonKeyOverride = anonKey,
+        ).also { client ->
+            client._session.value = session
+        }
 
         fun mapHttpError(statusCode: Int, rawBody: String): SupabaseException {
             Log.e(TAG, "Supabase HTTP $statusCode error: ${rawBody.take(500)}")

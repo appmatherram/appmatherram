@@ -7,7 +7,9 @@ import {
   getDriveAccessToken,
   getDriveStorageQuota,
   isDriveOAuthConfigured,
+  listManagedDocumentFilesForOrphanScan,
   uploadPrivateFileToDrive,
+  verifyPrivateFileExistsInDrive,
 } from "../_shared/driveClient.ts";
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -191,24 +193,87 @@ Deno.serve(async (req: Request) => {
       }
 
       const digestHex = await sha256Hex(fileBytes);
+      const cleanInvoiceId = invoiceId.trim();
       const { data: existingDup } = await adminClient
         .from("drive_files")
-        .select("id, drive_file_id, folder_path, file_name, byte_size, sha256_hash")
+        .select("id, drive_file_id, folder_path, file_name, byte_size, sha256_hash, invoice_id, reception_label")
         .eq("organization_id", staff.organizationId)
         .eq("sha256_hash", digestHex)
         .limit(1)
         .maybeSingle();
 
       if (existingDup) {
-        return jsonResponse({
-          fileId: existingDup.id,
-          driveFileId: existingDup.drive_file_id,
-          storagePath: `drive://${existingDup.id}/${existingDup.file_name}`,
-          folderPath: existingDup.folder_path,
-          sha256: existingDup.sha256_hash,
-          byteSize: existingDup.byte_size,
-          deduplicated: true,
-        }, 200);
+        let canReuseExisting = Boolean(existingDup.drive_file_id);
+
+        if (canReuseExisting) {
+          const { data: activeQueue } = await adminClient
+            .from("drive_deletion_queue")
+            .select("id, status")
+            .eq("organization_id", staff.organizationId)
+            .eq("drive_file_id", existingDup.drive_file_id)
+            .in("status", ["PENDING", "IN_PROGRESS", "FAILED"])
+            .limit(1)
+            .maybeSingle();
+
+          if (activeQueue?.status === "IN_PROGRESS") {
+            canReuseExisting = false;
+          } else {
+            const driveCheck = isDriveOAuthConfigured()
+              ? await verifyPrivateFileExistsInDrive(existingDup.drive_file_id).catch(() => ({
+                exists: true,
+                trashed: false,
+              }))
+              : { exists: true, trashed: false };
+
+            if (!driveCheck.exists || driveCheck.trashed) {
+              canReuseExisting = false;
+              if (activeQueue?.id) {
+                await adminClient.rpc("fn_complete_drive_deletion_item", {
+                  p_queue_id: activeQueue.id,
+                  p_success: true,
+                  p_error: null,
+                  p_actor_uid: staff.userId,
+                });
+              }
+              await adminClient
+                .from("drive_files")
+                .delete()
+                .eq("id", existingDup.id)
+                .eq("organization_id", staff.organizationId);
+            } else if (activeQueue?.id) {
+              // Cancel pending/failed queued deletion because an active upload just reused this file
+              await adminClient.rpc("fn_complete_drive_deletion_item", {
+                p_queue_id: activeQueue.id,
+                p_success: true,
+                p_error: null,
+                p_actor_uid: staff.userId,
+              });
+            }
+          }
+        }
+
+        if (canReuseExisting) {
+          if (cleanInvoiceId && (!existingDup.invoice_id || existingDup.invoice_id === cleanInvoiceId)) {
+            await adminClient
+              .from("drive_files")
+              .update({
+                invoice_id: cleanInvoiceId,
+                reception_label: receptionLabel || invoiceLabel || existingDup.reception_label || null,
+              })
+              .eq("id", existingDup.id)
+              .eq("organization_id", staff.organizationId);
+          }
+
+          return jsonResponse({
+            fileId: existingDup.id,
+            driveFileId: existingDup.drive_file_id,
+            storagePath: `drive://${existingDup.id}/${existingDup.file_name}`,
+            folderPath: existingDup.folder_path,
+            sha256: existingDup.sha256_hash,
+            byteSize: existingDup.byte_size,
+            deduplicated: true,
+          }, 200);
+        }
       }
 
       const segments = buildCanonicalFolderSegments({
@@ -232,6 +297,9 @@ Deno.serve(async (req: Request) => {
         mimeType,
         bytes: fileBytes,
       });
+      if (!uploaded.driveFileId || !uploaded.driveFileId.trim()) {
+        throw new Error("Google Drive no devolvió un ID de archivo válido.");
+      }
 
       const localRowId = `drv_${crypto.randomUUID().replace(/-/g, "")}`;
       const { error: insertErr } = await adminClient.from("drive_files").insert({
@@ -244,12 +312,27 @@ Deno.serve(async (req: Request) => {
         byte_size: uploaded.byteSize,
         sha256_hash: digestHex,
         category,
-        invoice_id: invoiceId || null,
+        invoice_id: cleanInvoiceId || null,
         reception_label: receptionLabel || invoiceLabel || null,
         uploaded_by_uid: staff.userId,
         organization_id: staff.organizationId,
       });
       if (insertErr) {
+        // Compensate immediately so failed metadata registration never leaves an orphan in Google Drive
+        await deletePrivateFileFromDrive(uploaded.driveFileId).catch(async () => {
+          await adminClient.from("drive_deletion_queue").insert({
+            id: `ddq_${crypto.randomUUID().replace(/-/g, "")}`,
+            drive_file_id: uploaded.driveFileId,
+            drive_row_id: null,
+            organization_id: staff.organizationId,
+            source_invoice_id: cleanInvoiceId || null,
+            source_folio: receptionLabel || invoiceLabel || "COMPENSACION",
+            reason: `Compensación por fallo al registrar drive_files: ${insertErr.message}`.slice(0, 240),
+            requested_by_uid: staff.userId,
+            requested_by_name: staff.displayName,
+            status: "PENDING",
+          }).catch(() => {});
+        });
         throw new Error(`No se pudo registrar drive_files: ${insertErr.message}`);
       }
 
@@ -288,6 +371,7 @@ Deno.serve(async (req: Request) => {
         p_drive_file_ids: targetDriveFileIds && targetDriveFileIds.length > 0 ? targetDriveFileIds : null,
         p_limit: 50,
         p_force: force,
+        p_actor_uid: staff.userId,
       });
       if (claimErr) {
         throw new Error(`No se pudo consultar la cola de eliminación: ${claimErr.message}`);
@@ -309,6 +393,7 @@ Deno.serve(async (req: Request) => {
             p_queue_id: item.id,
             p_success: false,
             p_error: msg,
+            p_actor_uid: staff.userId,
           });
           pendingDriveDeletions++;
           if (!driveErrors.includes(msg)) driveErrors.push(msg);
@@ -321,6 +406,7 @@ Deno.serve(async (req: Request) => {
               p_queue_id: item.id,
               p_success: true,
               p_error: null,
+              p_actor_uid: staff.userId,
             });
             driveFilesDeleted++;
           } else {
@@ -329,6 +415,7 @@ Deno.serve(async (req: Request) => {
               p_queue_id: item.id,
               p_success: false,
               p_error: msg,
+              p_actor_uid: staff.userId,
             });
             pendingDriveDeletions++;
             driveErrors.push(msg);
@@ -339,6 +426,7 @@ Deno.serve(async (req: Request) => {
             p_queue_id: item.id,
             p_success: false,
             p_error: msg,
+            p_actor_uid: staff.userId,
           });
           pendingDriveDeletions++;
           driveErrors.push(msg);
@@ -394,16 +482,35 @@ Deno.serve(async (req: Request) => {
       const storagePathsDeleted = Array.isArray(rpcRes?.storage_paths_deleted)
         ? (rpcRes.storage_paths_deleted as string[])
         : [];
+      const unlinkedDocuments = Array.isArray(rpcRes?.unlinked_files)
+        ? (rpcRes.unlinked_files as string[])
+        : [];
+      const linkingWarnings = Array.isArray(rpcRes?.linking_warnings)
+        ? (rpcRes.linking_warnings as string[])
+        : unlinkedDocuments;
+      const expectedDocumentsCount = Number(rpcRes?.expected_documents_count ?? 0);
+      const linkedDriveFilesFound = Number(rpcRes?.linked_drive_files_found ?? 0);
+      const rpcPhysicalVerified = Boolean(rpcRes?.physical_deletion_verified ?? (unlinkedDocuments.length === 0));
 
       const queueResult = driveFileIds.length > 0
         ? await processDriveDeletionQueue(driveFileIds, true)
         : { processed: 0, driveFilesDeleted: 0, pendingDriveDeletions: 0, pendingQueueCount: 0, driveErrors: [] };
+
+      const physicalDeletionComplete = rpcPhysicalVerified &&
+        unlinkedDocuments.length === 0 &&
+        queueResult.pendingDriveDeletions === 0 &&
+        queueResult.driveErrors.length === 0;
 
       return jsonResponse({
         deleted: true,
         idempotentReplay: Boolean(rpcRes?.idempotent_replay ?? false),
         invoiceId,
         folio: String(rpcRes?.folio ?? ""),
+        expectedDocumentsCount,
+        linkedDriveFilesFound,
+        unlinkedDocuments,
+        linkingWarnings,
+        physicalDeletionComplete,
         driveRowsDeleted: Number(rpcRes?.drive_rows_deleted ?? 0),
         driveFilesDeleted: queueResult.driveFilesDeleted,
         pendingDriveDeletions: queueResult.pendingDriveDeletions,
@@ -447,16 +554,35 @@ Deno.serve(async (req: Request) => {
       const storagePathsDeleted = Array.isArray(rpcRes?.storage_paths_deleted)
         ? (rpcRes.storage_paths_deleted as string[])
         : [];
+      const unlinkedDocuments = Array.isArray(rpcRes?.unlinked_files)
+        ? (rpcRes.unlinked_files as string[])
+        : [];
+      const linkingWarnings = Array.isArray(rpcRes?.linking_warnings)
+        ? (rpcRes.linking_warnings as string[])
+        : unlinkedDocuments;
+      const expectedDocumentsCount = Number(rpcRes?.expected_documents_count ?? 0);
+      const linkedDriveFilesFound = Number(rpcRes?.linked_drive_files_found ?? 0);
+      const rpcPhysicalVerified = Boolean(rpcRes?.physical_deletion_verified ?? (unlinkedDocuments.length === 0));
 
       const queueResult = driveFileIds.length > 0
         ? await processDriveDeletionQueue(driveFileIds, true)
         : { processed: 0, driveFilesDeleted: 0, pendingDriveDeletions: 0, pendingQueueCount: 0, driveErrors: [] };
+
+      const physicalDeletionComplete = rpcPhysicalVerified &&
+        unlinkedDocuments.length === 0 &&
+        queueResult.pendingDriveDeletions === 0 &&
+        queueResult.driveErrors.length === 0;
 
       return jsonResponse({
         deleted: true,
         idempotentReplay: Boolean(rpcRes?.idempotent_replay ?? false),
         invoiceId,
         folio: String(rpcRes?.folio ?? ""),
+        expectedDocumentsCount,
+        linkedDriveFilesFound,
+        unlinkedDocuments,
+        linkingWarnings,
+        physicalDeletionComplete,
         driveRowsDeleted: Number(rpcRes?.drive_rows_deleted ?? 0),
         driveFilesDeleted: queueResult.driveFilesDeleted,
         pendingDriveDeletions: queueResult.pendingDriveDeletions,
@@ -558,6 +684,94 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({
         pendingCount: pendingRows?.length ?? 0,
         items: pendingRows ?? [],
+      }, 200);
+    }
+
+    if (action === "recover_orphans") {
+      if (req.method !== "POST") {
+        return jsonResponse({ error: "Método no permitido." }, 405);
+      }
+      if (staff.role !== "ADMIN") {
+        return jsonResponse({ error: "Solo el Administrador puede recuperar archivos huérfanos en Google Drive." }, 403);
+      }
+      const payload = await req.json().catch(() => ({}));
+      const dryRun = payload.dryRun !== false;
+      const minAgeMinutes = Math.max(5, Math.min(1440, Number(payload.minAgeMinutes ?? 15) || 15));
+      const reason = String(payload.reason ?? "Recuperación segura de archivos huérfanos en Google Drive").trim();
+
+      const oauthReady = isDriveOAuthConfigured();
+      const rawCandidates = oauthReady ? await listManagedDocumentFilesForOrphanScan(400) : [];
+      const cutoffMs = Date.now() - minAgeMinutes * 60_000;
+      const agedCandidates = rawCandidates.filter((c) => {
+        if (!c.created_time) return true;
+        const ts = Date.parse(c.created_time);
+        return Number.isNaN(ts) || ts <= cutoffMs;
+      });
+
+      const { data: classifyRes, error: classifyErr } = await adminClient.rpc("fn_classify_and_recover_orphans", {
+        p_org_id: staff.organizationId,
+        p_candidates: agedCandidates,
+        p_actor_uid: staff.userId,
+        p_dry_run: dryRun,
+        p_reason: reason,
+      });
+      if (classifyErr) {
+        return jsonResponse({ error: classifyErr.message }, 400);
+      }
+
+      const orphanDriveIds = Array.isArray(classifyRes?.orphan_drive_ids)
+        ? (classifyRes.orphan_drive_ids as string[])
+        : [];
+      const orphanNames = Array.isArray(classifyRes?.orphan_names)
+        ? (classifyRes.orphan_names as string[])
+        : [];
+      const dbOrphansFound = Number(classifyRes?.db_orphans_found ?? 0);
+      const driveOrphansFound = Number(classifyRes?.drive_orphans_found ?? 0);
+      const protectedCount = Number(classifyRes?.protected_count ?? 0);
+      const totalOrphansFound = Number(classifyRes?.total_orphans_found ?? orphanDriveIds.length);
+
+      if (dryRun) {
+        const { count } = await adminClient
+          .from("drive_deletion_queue")
+          .select("id", { count: "exact", head: true })
+          .eq("organization_id", staff.organizationId)
+          .in("status", ["PENDING", "IN_PROGRESS", "FAILED"]);
+
+        return jsonResponse({
+          dryRun: true,
+          driveConfigured: oauthReady,
+          scannedDriveFiles: rawCandidates.length,
+          agedCandidatesChecked: agedCandidates.length,
+          dbOrphansFound,
+          driveOrphansFound,
+          orphansFound: totalOrphansFound,
+          protectedCount,
+          driveFilesDeleted: 0,
+          pendingDriveDeletions: 0,
+          pendingQueueCount: Number(count ?? 0),
+          driveErrors: oauthReady ? [] : ["Google Drive OAuth no está configurado en el servidor; solo se revisaron metadatos de BD."],
+          orphanNames,
+        }, 200);
+      }
+
+      const queueResult = orphanDriveIds.length > 0
+        ? await processDriveDeletionQueue(orphanDriveIds, true)
+        : { processed: 0, driveFilesDeleted: 0, pendingDriveDeletions: 0, pendingQueueCount: 0, driveErrors: [] };
+
+      return jsonResponse({
+        dryRun: false,
+        driveConfigured: oauthReady,
+        scannedDriveFiles: rawCandidates.length,
+        agedCandidatesChecked: agedCandidates.length,
+        dbOrphansFound,
+        driveOrphansFound,
+        orphansFound: totalOrphansFound,
+        protectedCount,
+        driveFilesDeleted: queueResult.driveFilesDeleted,
+        pendingDriveDeletions: queueResult.pendingDriveDeletions,
+        pendingQueueCount: queueResult.pendingQueueCount,
+        driveErrors: queueResult.driveErrors,
+        orphanNames,
       }, 200);
     }
 

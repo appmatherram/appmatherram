@@ -60,6 +60,15 @@ object EvidencePhotoManager {
         val sha256Hex: String? = null,
     )
 
+    data class UploadedInvoiceDocument(
+        val storagePath: String,
+        val driveRowId: String? = null,
+        val googleDriveFileId: String? = null,
+        val sha256Hex: String = "",
+        val fileName: String = "",
+        val byteSize: Long = 0L,
+    )
+
     fun computeSha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256")
             .digest(bytes)
@@ -246,7 +255,27 @@ object EvidencePhotoManager {
         context: Context? = null,
         supplierName: String = "",
         invoiceLabel: String = "",
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<String> = uploadInvoiceDocumentDetailed(
+        invoiceId = invoiceId,
+        fileName = fileName,
+        rawBytes = rawBytes,
+        contentType = contentType,
+        uploaderUid = uploaderUid,
+        context = context,
+        supplierName = supplierName,
+        invoiceLabel = invoiceLabel,
+    ).map { it.storagePath }
+
+    suspend fun uploadInvoiceDocumentDetailed(
+        invoiceId: String,
+        fileName: String,
+        rawBytes: ByteArray,
+        contentType: String,
+        uploaderUid: String,
+        context: Context? = null,
+        supplierName: String = "",
+        invoiceLabel: String = "",
+    ): Result<UploadedInvoiceDocument> = withContext(Dispatchers.IO) {
         try {
             require(rawBytes.isNotEmpty()) { "El archivo de factura está vacío." }
             val isXml = contentType.contains("xml", ignoreCase = true)
@@ -258,6 +287,7 @@ object EvidencePhotoManager {
                 .replace(Regex("[^a-zA-Z0-9._\\-]"), "_")
                 .take(120)
                 .ifBlank { if (isXml) "factura.xml" else "factura.pdf" }
+            val shaHex = computeSha256Hex(rawBytes)
 
             if (SupabaseConfig.isConfigured && context != null) {
                 val httpClient = SupabaseHttpClient.getInstance(context)
@@ -272,15 +302,29 @@ object EvidencePhotoManager {
                     invoiceId = invoiceId,
                 ).getOrThrow()
 
+                check(uploadRes.fileId.isNotBlank() && uploadRes.driveFileId.isNotBlank()) {
+                    "Google Drive no devolvió el identificador real del archivo $safeFileName."
+                }
+
+                val resolvedSha = uploadRes.sha256.ifBlank { shaHex }
                 cacheFileLocally(
                     context = context,
                     fileKey = uploadRes.storagePath,
                     driveFileId = uploadRes.fileId,
-                    sha256 = uploadRes.sha256,
+                    sha256 = resolvedSha,
                     bytes = rawBytes,
                     mimeType = contentType,
                 )
-                return@withContext Result.success(uploadRes.storagePath)
+                return@withContext Result.success(
+                    UploadedInvoiceDocument(
+                        storagePath = uploadRes.storagePath,
+                        driveRowId = uploadRes.fileId,
+                        googleDriveFileId = uploadRes.driveFileId,
+                        sha256Hex = resolvedSha,
+                        fileName = safeFileName,
+                        byteSize = uploadRes.byteSize.coerceAtLeast(rawBytes.size.toLong()),
+                    ),
+                )
             }
 
             val storagePath = "matherram/invoices/$invoiceId/$safeFileName"
@@ -290,7 +334,16 @@ object EvidencePhotoManager {
                 .setCustomMetadata("invoiceId", invoiceId)
                 .build()
             Firebase.storage.reference.child(storagePath).putBytes(rawBytes, metadata).await()
-            Result.success(storagePath)
+            Result.success(
+                UploadedInvoiceDocument(
+                    storagePath = storagePath,
+                    driveRowId = null,
+                    googleDriveFileId = null,
+                    sha256Hex = shaHex,
+                    fileName = safeFileName,
+                    byteSize = rawBytes.size.toLong(),
+                ),
+            )
         } catch (e: Exception) {
             Result.failure(e)
         }

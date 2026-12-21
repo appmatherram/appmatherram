@@ -457,6 +457,7 @@ internal fun OperationalWorkspaceScaffold(
     val serverPendingDriveDeletions by viewModel.serverPendingDriveDeletions.collectAsStateWithLifecycle()
     val deletingInvoiceIds by viewModel.deletingInvoiceIds.collectAsStateWithLifecycle()
     val isRetryingDeletions by viewModel.isRetryingDeletions.collectAsStateWithLifecycle()
+    val lastDeletionSummary by viewModel.lastDeletionSummary.collectAsStateWithLifecycle()
 
     LaunchedEffect(snackbarMessage) {
         val msg = snackbarMessage
@@ -649,6 +650,8 @@ internal fun OperationalWorkspaceScaffold(
                             deletingInvoiceIds = deletingInvoiceIds,
                             isRetryingDeletions = isRetryingDeletions,
                             onRetryPendingDeletions = { viewModel.retryPendingDeletionsNow(context) },
+                            lastDeletionSummary = lastDeletionSummary,
+                            onDismissDeletionSummary = { viewModel.dismissDeletionSummary() },
                         )
                     }
 
