@@ -54,22 +54,31 @@ DROP POLICY IF EXISTS p_drive_deletion_queue_select ON public.drive_deletion_que
 CREATE POLICY p_drive_deletion_queue_select ON public.drive_deletion_queue
     FOR SELECT USING (
         public.current_staff_is_supervisor_or_admin()
-        AND organization_id = (SELECT u.organization_id FROM public.users u WHERE u.id = auth.uid())
+        AND organization_id = (
+            SELECT u.organization_id
+            FROM public.users u
+            WHERE u.id = auth.uid()
+              AND u.active = TRUE
+              AND u.status = 'ACTIVE'
+            LIMIT 1
+        )
     );
 
 DROP POLICY IF EXISTS p_drive_deletion_queue_admin ON public.drive_deletion_queue;
-CREATE POLICY p_drive_deletion_queue_admin ON public.drive_deletion_queue
-    FOR ALL
-    USING (
-        public.current_staff_is_admin()
-        AND organization_id = (SELECT u.organization_id FROM public.users u WHERE u.id = auth.uid())
-    )
-    WITH CHECK (
-        public.current_staff_is_admin()
-        AND organization_id = (SELECT u.organization_id FROM public.users u WHERE u.id = auth.uid())
-    );
+DROP POLICY IF EXISTS p_drive_deletion_queue_no_direct_insert ON public.drive_deletion_queue;
+DROP POLICY IF EXISTS p_drive_deletion_queue_no_direct_update ON public.drive_deletion_queue;
+DROP POLICY IF EXISTS p_drive_deletion_queue_no_direct_delete ON public.drive_deletion_queue;
 
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.drive_deletion_queue TO authenticated, service_role;
+CREATE POLICY p_drive_deletion_queue_no_direct_insert ON public.drive_deletion_queue
+    FOR INSERT WITH CHECK (FALSE);
+CREATE POLICY p_drive_deletion_queue_no_direct_update ON public.drive_deletion_queue
+    FOR UPDATE USING (FALSE) WITH CHECK (FALSE);
+CREATE POLICY p_drive_deletion_queue_no_direct_delete ON public.drive_deletion_queue
+    FOR DELETE USING (FALSE);
+
+REVOKE ALL ON public.drive_deletion_queue FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON public.drive_deletion_queue TO authenticated;
+GRANT ALL PRIVILEGES ON public.drive_deletion_queue TO service_role;
 
 -- ============================================================================
 -- 3. REFERENCE CHECK HELPER FOR GOOGLE DRIVE FILES
@@ -243,19 +252,29 @@ BEGIN
         IF NOT public.current_staff_is_admin() THEN
             RAISE EXCEPTION 'Solo el Administrador puede eliminar recepciones completas.';
         END IF;
-        SELECT * INTO v_actor FROM public.users WHERE id = auth.uid();
+        IF p_actor_uid IS NOT NULL AND p_actor_uid IS DISTINCT FROM auth.uid() THEN
+            RAISE EXCEPTION 'Suplantación detectada: p_actor_uid no coincide con el usuario autenticado.';
+        END IF;
+        SELECT * INTO v_actor
+        FROM public.users
+        WHERE id = auth.uid() AND active = TRUE AND status = 'ACTIVE' AND role = 'ADMIN';
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Solo un Administrador activo puede eliminar recepciones completas.';
+        END IF;
     END IF;
 
     IF LENGTH(v_clean_reason) < 4 THEN
         RAISE EXCEPTION 'El motivo de eliminación es obligatorio (mínimo 4 caracteres).';
     END IF;
 
-    -- Idempotency replay check for retry safety (prevents duplicate deletes & false not-found errors)
+    -- Idempotency replay check scoped to the actor's organization
     IF v_clean_op_id IS NOT NULL THEN
-        SELECT result_json INTO v_existing_op
-        FROM public.operation_ids
-        WHERE operation_id = v_clean_op_id
-          AND op_type = 'DELETE_RECEPTION';
+        SELECT o.result_json INTO v_existing_op
+        FROM public.operation_ids o
+        JOIN public.users u ON u.id = o.actor_uid
+        WHERE o.operation_id = v_clean_op_id
+          AND o.op_type = 'DELETE_RECEPTION'
+          AND u.organization_id = v_actor.organization_id;
         IF FOUND THEN
             SELECT COALESCE(array_agg(q.drive_file_id ORDER BY q.created_at), ARRAY[]::TEXT[])
             INTO v_pending_drive_ids
@@ -276,7 +295,7 @@ BEGIN
         RAISE EXCEPTION 'Recepción/factura no encontrada.';
     END IF;
 
-    IF v_inv.organization_id <> v_actor.organization_id THEN
+    IF v_inv.organization_id IS DISTINCT FROM v_actor.organization_id THEN
         RAISE EXCEPTION 'La recepción no pertenece a la organización del usuario.';
     END IF;
 
@@ -321,13 +340,20 @@ BEGIN
     WHERE row_id IS NOT NULL AND row_id <> '';
 
     -- Atomic delete of invoice (cascades items, documents, locks, participants, movements, allocations, lots, evidence_photos, incidents)
-    DELETE FROM public.invoices WHERE id = p_invoice_id;
+    DELETE FROM public.invoices
+    WHERE id = p_invoice_id
+      AND organization_id = v_actor.organization_id;
 
-    -- Clean up notifications & historical operation_ids linked to this reception
-    DELETE FROM public.notifications WHERE reference_id = p_invoice_id;
-    DELETE FROM public.operation_ids
-    WHERE invoice_id = p_invoice_id
-      AND (v_clean_op_id IS NULL OR operation_id <> v_clean_op_id);
+    -- Clean up notifications & historical operation_ids linked to this reception & organization
+    DELETE FROM public.notifications
+    WHERE reference_id = p_invoice_id
+      AND organization_id = v_inv.organization_id;
+    DELETE FROM public.operation_ids o
+    USING public.users u
+    WHERE o.actor_uid = u.id
+      AND u.organization_id = v_inv.organization_id
+      AND o.invoice_id = p_invoice_id
+      AND (v_clean_op_id IS NULL OR o.operation_id <> v_clean_op_id);
 
     -- Remove unreferenced drive_files metadata rows and durably queue physical Drive IDs not used by any other record
     IF array_length(v_candidate_row_ids, 1) IS NOT NULL THEN
@@ -341,7 +367,9 @@ BEGIN
             SELECT public.fn_is_drive_file_referenced(v_row.id, NULL) INTO v_still_referenced;
 
             IF NOT v_still_referenced THEN
-                DELETE FROM public.drive_files WHERE id = v_row.id;
+                DELETE FROM public.drive_files
+                WHERE id = v_row.id
+                  AND organization_id = v_inv.organization_id;
                 v_drive_rows_deleted := v_drive_rows_deleted + 1;
 
                 IF v_row.drive_file_id IS NOT NULL AND v_row.drive_file_id <> '' THEN
@@ -481,7 +509,18 @@ BEGIN
         IF NOT public.current_staff_is_supervisor_or_admin() THEN
             RAISE EXCEPTION 'Solo Supervisor o Administrador pueden eliminar facturas sin recepción iniciada.';
         END IF;
-        SELECT * INTO v_actor FROM public.users WHERE id = auth.uid();
+        IF p_actor_uid IS NOT NULL AND p_actor_uid IS DISTINCT FROM auth.uid() THEN
+            RAISE EXCEPTION 'Suplantación detectada: p_actor_uid no coincide con el usuario autenticado.';
+        END IF;
+        SELECT * INTO v_actor
+        FROM public.users
+        WHERE id = auth.uid()
+          AND active = TRUE
+          AND status = 'ACTIVE'
+          AND role IN ('ADMIN', 'SUPERVISOR');
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Solo Supervisor o Administrador activos pueden eliminar facturas sin recepción iniciada.';
+        END IF;
     END IF;
 
     IF LENGTH(v_clean_reason) < 4 THEN
@@ -489,10 +528,12 @@ BEGIN
     END IF;
 
     IF v_clean_op_id IS NOT NULL THEN
-        SELECT result_json INTO v_existing_op
-        FROM public.operation_ids
-        WHERE operation_id = v_clean_op_id
-          AND op_type = 'DELETE_UNSTARTED_INVOICE';
+        SELECT o.result_json INTO v_existing_op
+        FROM public.operation_ids o
+        JOIN public.users u ON u.id = o.actor_uid
+        WHERE o.operation_id = v_clean_op_id
+          AND o.op_type = 'DELETE_UNSTARTED_INVOICE'
+          AND u.organization_id = v_actor.organization_id;
         IF FOUND THEN
             SELECT COALESCE(array_agg(q.drive_file_id ORDER BY q.created_at), ARRAY[]::TEXT[])
             INTO v_pending_drive_ids
@@ -513,7 +554,7 @@ BEGIN
         RAISE EXCEPTION 'Factura no encontrada.';
     END IF;
 
-    IF v_inv.organization_id <> v_actor.organization_id THEN
+    IF v_inv.organization_id IS DISTINCT FROM v_actor.organization_id THEN
         RAISE EXCEPTION 'La factura no pertenece a la organización del usuario.';
     END IF;
 
@@ -554,11 +595,18 @@ BEGIN
     ) q
     WHERE row_id IS NOT NULL AND row_id <> '';
 
-    DELETE FROM public.invoices WHERE id = p_invoice_id;
-    DELETE FROM public.notifications WHERE reference_id = p_invoice_id;
-    DELETE FROM public.operation_ids
-    WHERE invoice_id = p_invoice_id
-      AND (v_clean_op_id IS NULL OR operation_id <> v_clean_op_id);
+    DELETE FROM public.invoices
+    WHERE id = p_invoice_id
+      AND organization_id = v_actor.organization_id;
+    DELETE FROM public.notifications
+    WHERE reference_id = p_invoice_id
+      AND organization_id = v_inv.organization_id;
+    DELETE FROM public.operation_ids o
+    USING public.users u
+    WHERE o.actor_uid = u.id
+      AND u.organization_id = v_inv.organization_id
+      AND o.invoice_id = p_invoice_id
+      AND (v_clean_op_id IS NULL OR o.operation_id <> v_clean_op_id);
 
     IF array_length(v_candidate_row_ids, 1) IS NOT NULL THEN
         FOR v_row IN
@@ -570,7 +618,9 @@ BEGIN
         LOOP
             SELECT public.fn_is_drive_file_referenced(v_row.id, NULL) INTO v_still_referenced;
             IF NOT v_still_referenced THEN
-                DELETE FROM public.drive_files WHERE id = v_row.id;
+                DELETE FROM public.drive_files
+                WHERE id = v_row.id
+                  AND organization_id = v_inv.organization_id;
                 v_drive_rows_deleted := v_drive_rows_deleted + 1;
 
                 IF v_row.drive_file_id IS NOT NULL AND v_row.drive_file_id <> '' THEN
@@ -656,14 +706,18 @@ END;
 $$;
 
 -- ============================================================================
--- 6. PERSISTENT DRIVE DELETION QUEUE RPCS (LOCKING, OWNERSHIP & RETRY BACKOFF)
+-- 6. SERVER-ONLY PERSISTENT DRIVE DELETION QUEUE RPCS (STRICT TENANT ISOLATION)
 -- ============================================================================
+
+DROP FUNCTION IF EXISTS public.fn_claim_drive_deletion_batch(TEXT, TEXT[], INT, BOOLEAN);
+DROP FUNCTION IF EXISTS public.fn_claim_drive_deletion_batch(TEXT, TEXT[], INT, BOOLEAN, UUID);
 
 CREATE OR REPLACE FUNCTION public.fn_claim_drive_deletion_batch(
     p_org_id TEXT,
     p_drive_file_ids TEXT[] DEFAULT NULL,
     p_limit INT DEFAULT 25,
-    p_force BOOLEAN DEFAULT FALSE
+    p_force BOOLEAN DEFAULT FALSE,
+    p_actor_uid UUID DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -671,12 +725,47 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
+    v_actor public.users%ROWTYPE;
+    v_clean_org_id TEXT := NULLIF(TRIM(COALESCE(p_org_id, '')), '');
     v_items JSONB := '[]'::jsonb;
     v_row RECORD;
     v_can_delete BOOLEAN;
 BEGIN
-    IF COALESCE(auth.role(), '') <> 'service_role' AND NOT public.current_staff_is_supervisor_or_admin() THEN
-        RAISE EXCEPTION 'Solo Administrador o Supervisor pueden procesar la cola de eliminación en Drive.';
+    IF v_clean_org_id IS NULL THEN
+        RAISE EXCEPTION 'Se requiere p_org_id para procesar la cola de eliminación.';
+    END IF;
+
+    IF COALESCE(auth.role(), '') = 'service_role' THEN
+        IF p_actor_uid IS NOT NULL THEN
+            SELECT * INTO v_actor
+            FROM public.users
+            WHERE id = p_actor_uid
+              AND active = TRUE
+              AND status = 'ACTIVE'
+              AND role IN ('ADMIN', 'SUPERVISOR');
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Solo Administrador o Supervisor activos pueden procesar la cola de eliminación en Drive.';
+            END IF;
+            IF v_actor.organization_id IS DISTINCT FROM v_clean_org_id THEN
+                RAISE EXCEPTION 'Acceso denegado: el usuario no pertenece a la organización de la cola.';
+            END IF;
+        END IF;
+    ELSE
+        SELECT * INTO v_actor
+        FROM public.users
+        WHERE id = auth.uid()
+          AND active = TRUE
+          AND status = 'ACTIVE'
+          AND role IN ('ADMIN', 'SUPERVISOR');
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Solo Administrador o Supervisor activos pueden procesar la cola de eliminación en Drive.';
+        END IF;
+        IF p_actor_uid IS NOT NULL AND p_actor_uid IS DISTINCT FROM v_actor.id THEN
+            RAISE EXCEPTION 'Suplantación detectada: p_actor_uid no coincide con el usuario autenticado.';
+        END IF;
+        IF v_actor.organization_id IS DISTINCT FROM v_clean_org_id THEN
+            RAISE EXCEPTION 'Acceso denegado: no puedes reclamar elementos de otra organización.';
+        END IF;
     END IF;
 
     -- Recover stale IN_PROGRESS leases older than 5 minutes after crashed Edge calls
@@ -685,14 +774,14 @@ BEGIN
         last_error = COALESCE(last_error, 'Tiempo de espera agotado en proceso previo'),
         next_retry_at = NOW(),
         updated_at = NOW()
-    WHERE organization_id = p_org_id
+    WHERE organization_id = v_clean_org_id
       AND status = 'IN_PROGRESS'
       AND updated_at < NOW() - INTERVAL '5 minutes';
 
     FOR v_row IN
         SELECT q.*
         FROM public.drive_deletion_queue q
-        WHERE q.organization_id = p_org_id
+        WHERE q.organization_id = v_clean_org_id
           AND (
               q.status = 'PENDING'
               OR (q.status = 'FAILED' AND (p_force OR q.next_retry_at <= NOW()))
@@ -714,12 +803,14 @@ BEGIN
                 last_error = 'Omitido: archivo aún utilizado por otro registro',
                 completed_at = NOW(),
                 updated_at = NOW()
-            WHERE id = v_row.id;
+            WHERE id = v_row.id
+              AND organization_id = v_clean_org_id;
         ELSE
             UPDATE public.drive_deletion_queue
             SET status = 'IN_PROGRESS',
                 updated_at = NOW()
-            WHERE id = v_row.id;
+            WHERE id = v_row.id
+              AND organization_id = v_clean_org_id;
         END IF;
 
         v_items := v_items || jsonb_build_array(
@@ -738,10 +829,14 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.fn_complete_drive_deletion_item(TEXT, BOOLEAN, TEXT);
+DROP FUNCTION IF EXISTS public.fn_complete_drive_deletion_item(TEXT, BOOLEAN, TEXT, UUID);
+
 CREATE OR REPLACE FUNCTION public.fn_complete_drive_deletion_item(
     p_queue_id TEXT,
     p_success BOOLEAN,
-    p_error TEXT DEFAULT NULL
+    p_error TEXT DEFAULT NULL,
+    p_actor_uid UUID DEFAULT NULL
 )
 RETURNS VOID
 LANGUAGE plpgsql
@@ -749,11 +844,57 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-    v_current_retries INT := 0;
+    v_actor public.users%ROWTYPE;
+    v_has_actor_scope BOOLEAN := FALSE;
+    v_item public.drive_deletion_queue%ROWTYPE;
     v_delay_secs INT;
 BEGIN
-    IF COALESCE(auth.role(), '') <> 'service_role' AND NOT public.current_staff_is_supervisor_or_admin() THEN
-        RAISE EXCEPTION 'Permiso denegado para actualizar la cola de eliminación.';
+    IF COALESCE(auth.role(), '') = 'service_role' THEN
+        IF p_actor_uid IS NOT NULL THEN
+            SELECT * INTO v_actor
+            FROM public.users
+            WHERE id = p_actor_uid
+              AND active = TRUE
+              AND status = 'ACTIVE'
+              AND role IN ('ADMIN', 'SUPERVISOR');
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Solo Administrador o Supervisor activos pueden actualizar la cola de eliminación.';
+            END IF;
+            v_has_actor_scope := TRUE;
+        END IF;
+    ELSE
+        SELECT * INTO v_actor
+        FROM public.users
+        WHERE id = auth.uid()
+          AND active = TRUE
+          AND status = 'ACTIVE'
+          AND role IN ('ADMIN', 'SUPERVISOR');
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Permiso denegado para actualizar la cola de eliminación.';
+        END IF;
+        IF p_actor_uid IS NOT NULL AND p_actor_uid IS DISTINCT FROM v_actor.id THEN
+            RAISE EXCEPTION 'Suplantación detectada: p_actor_uid no coincide con el usuario autenticado.';
+        END IF;
+        v_has_actor_scope := TRUE;
+    END IF;
+
+    IF v_has_actor_scope THEN
+        SELECT * INTO v_item
+        FROM public.drive_deletion_queue
+        WHERE id = p_queue_id
+          AND organization_id = v_actor.organization_id
+        FOR UPDATE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Elemento de cola de eliminación no encontrado o acceso denegado para tu organización.';
+        END IF;
+    ELSE
+        SELECT * INTO v_item
+        FROM public.drive_deletion_queue
+        WHERE id = p_queue_id
+        FOR UPDATE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Elemento de cola de eliminación no encontrado.';
+        END IF;
     END IF;
 
     IF p_success THEN
@@ -762,21 +903,19 @@ BEGIN
             last_error = NULL,
             completed_at = NOW(),
             updated_at = NOW()
-        WHERE id = p_queue_id;
+        WHERE id = v_item.id
+          AND organization_id = v_item.organization_id;
     ELSE
-        SELECT retry_count INTO v_current_retries
-        FROM public.drive_deletion_queue
-        WHERE id = p_queue_id;
-
-        v_delay_secs := LEAST(3600, (15 * power(2, LEAST(COALESCE(v_current_retries, 0), 8)))::INT);
+        v_delay_secs := LEAST(3600, (15 * power(2, LEAST(COALESCE(v_item.retry_count, 0), 8)))::INT);
 
         UPDATE public.drive_deletion_queue
         SET status = 'FAILED',
-            retry_count = COALESCE(retry_count, 0) + 1,
+            retry_count = COALESCE(v_item.retry_count, 0) + 1,
             last_error = LEFT(COALESCE(NULLIF(TRIM(p_error), ''), 'Error al eliminar archivo en Google Drive'), 500),
             next_retry_at = NOW() + make_interval(secs => v_delay_secs),
             updated_at = NOW()
-        WHERE id = p_queue_id;
+        WHERE id = v_item.id
+          AND organization_id = v_item.organization_id;
     END IF;
 END;
 $$;
@@ -794,14 +933,48 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
+    v_actor public.users%ROWTYPE;
+    v_clean_org_id TEXT := NULLIF(TRIM(COALESCE(p_org_id, '')), '');
     v_id TEXT;
     v_df public.drive_files%ROWTYPE;
     v_allowed_ids TEXT[] := ARRAY[]::TEXT[];
     v_rejected_ids TEXT[] := ARRAY[]::TEXT[];
     v_in_queue BOOLEAN;
 BEGIN
-    IF COALESCE(auth.role(), '') <> 'service_role' AND NOT public.current_staff_is_supervisor_or_admin() THEN
-        RAISE EXCEPTION 'Solo Administrador o Supervisor pueden depurar archivos.';
+    IF v_clean_org_id IS NULL THEN
+        RAISE EXCEPTION 'Se requiere p_org_id para verificar archivos.';
+    END IF;
+
+    IF COALESCE(auth.role(), '') = 'service_role' THEN
+        IF p_actor_uid IS NULL THEN
+            RAISE EXCEPTION 'Se requiere p_actor_uid cuando se invoca con service_role.';
+        END IF;
+        SELECT * INTO v_actor
+        FROM public.users
+        WHERE id = p_actor_uid
+          AND active = TRUE
+          AND status = 'ACTIVE'
+          AND role IN ('ADMIN', 'SUPERVISOR');
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Solo Administrador o Supervisor activos pueden depurar archivos.';
+        END IF;
+    ELSE
+        SELECT * INTO v_actor
+        FROM public.users
+        WHERE id = auth.uid()
+          AND active = TRUE
+          AND status = 'ACTIVE'
+          AND role IN ('ADMIN', 'SUPERVISOR');
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Solo Administrador o Supervisor activos pueden depurar archivos.';
+        END IF;
+        IF p_actor_uid IS NOT NULL AND p_actor_uid IS DISTINCT FROM v_actor.id THEN
+            RAISE EXCEPTION 'Suplantación detectada: p_actor_uid no coincide con el usuario autenticado.';
+        END IF;
+    END IF;
+
+    IF v_actor.organization_id IS DISTINCT FROM v_clean_org_id THEN
+        RAISE EXCEPTION 'Acceso denegado: no puedes manipular archivos ni cola de otra organización.';
     END IF;
 
     IF p_drive_file_ids IS NULL OR array_length(p_drive_file_ids, 1) IS NULL THEN
@@ -817,7 +990,7 @@ BEGIN
 
         SELECT EXISTS (
             SELECT 1 FROM public.drive_deletion_queue q
-            WHERE q.organization_id = p_org_id
+            WHERE q.organization_id = v_actor.organization_id
               AND q.drive_file_id = v_id
               AND q.status IN ('PENDING', 'FAILED')
         ) INTO v_in_queue;
@@ -834,7 +1007,7 @@ BEGIN
         SELECT * INTO v_df
         FROM public.drive_files
         WHERE drive_file_id = v_id
-          AND organization_id = p_org_id
+          AND organization_id = v_actor.organization_id
         LIMIT 1
         FOR UPDATE;
 
@@ -848,7 +1021,9 @@ BEGIN
             CONTINUE;
         END IF;
 
-        DELETE FROM public.drive_files WHERE id = v_df.id;
+        DELETE FROM public.drive_files
+        WHERE id = v_df.id
+          AND organization_id = v_actor.organization_id;
 
         IF NOT public.fn_is_drive_file_referenced(NULL, v_df.drive_file_id) THEN
             INSERT INTO public.drive_deletion_queue (
@@ -859,12 +1034,12 @@ BEGIN
                 'ddq_' || replace(gen_random_uuid()::text, '-', ''),
                 v_df.drive_file_id,
                 v_df.id,
-                p_org_id,
+                v_actor.organization_id,
                 v_df.invoice_id,
                 COALESCE(v_df.reception_label, ''),
                 LEFT(COALESCE(NULLIF(TRIM(p_reason), ''), 'Depuración de archivos'), 240),
-                p_actor_uid,
-                p_actor_name,
+                v_actor.id,
+                COALESCE(NULLIF(TRIM(v_actor.display_name), ''), p_actor_name),
                 'PENDING',
                 NOW()
             )
@@ -885,9 +1060,24 @@ BEGIN
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.fn_is_drive_file_referenced(TEXT, TEXT) TO authenticated, service_role;
+-- Restrict internal server-only functions strictly to service_role (override schema default privileges)
+REVOKE ALL ON FUNCTION public.fn_is_drive_file_referenced(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.fn_is_drive_file_referenced(TEXT, TEXT) TO service_role;
+
+REVOKE ALL ON FUNCTION public.fn_claim_drive_deletion_batch(TEXT, TEXT[], INT, BOOLEAN, UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.fn_claim_drive_deletion_batch(TEXT, TEXT[], INT, BOOLEAN, UUID) TO service_role;
+
+REVOKE ALL ON FUNCTION public.fn_complete_drive_deletion_item(TEXT, BOOLEAN, TEXT, UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.fn_complete_drive_deletion_item(TEXT, BOOLEAN, TEXT, UUID) TO service_role;
+
+REVOKE ALL ON FUNCTION public.fn_verify_and_enqueue_drive_files(TEXT, TEXT[], UUID, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.fn_verify_and_enqueue_drive_files(TEXT, TEXT[], UUID, TEXT, TEXT) TO service_role;
+
+-- Deletion RPCs remain gated by active staff, role, and same-organization checks (typically called via drive-proxy)
+REVOKE ALL ON FUNCTION public.fn_delete_reception_complete(TEXT, TEXT, UUID, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.fn_delete_reception_complete(TEXT, TEXT, UUID, TEXT) TO authenticated, service_role;
+
+REVOKE ALL ON FUNCTION public.fn_delete_unstarted_invoice(TEXT, TEXT, UUID, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.fn_delete_unstarted_invoice(TEXT, TEXT, UUID, TEXT) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.fn_claim_drive_deletion_batch(TEXT, TEXT[], INT, BOOLEAN) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.fn_complete_drive_deletion_item(TEXT, BOOLEAN, TEXT) TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.fn_verify_and_enqueue_drive_files(TEXT, TEXT[], UUID, TEXT, TEXT) TO authenticated, service_role;
+
+NOTIFY pgrst, 'reload schema';

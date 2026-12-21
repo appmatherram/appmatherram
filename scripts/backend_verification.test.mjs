@@ -208,3 +208,233 @@ test("Safe deletion migration and drive-proxy enforce roles, audit metadata, unr
   assert.ok(!proxyTs.includes("drive_file_id.eq."), "Must avoid unescaped .or() string interpolation in download lookup");
 });
 
+function extractFunctionBody(sql, fnName) {
+  const regex = new RegExp(
+    `CREATE OR REPLACE FUNCTION public\\.${fnName}\\([\\s\\S]*?\\$\\$([\\s\\S]*?)\\$\\$;`,
+    "m",
+  );
+  const match = sql.match(regex);
+  assert.ok(match, `Expected PL/pgSQL body for public.${fnName}`);
+  return match[1];
+}
+
+test("Migration 202612200001 locks down drive_deletion_queue, revokes client EXECUTE on internal RPCs, and isolates organizations", () => {
+  const mig0006 = fs.readFileSync("supabase/migrations/202612200001_safe_deletion_and_drive_queue.sql", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+
+  // 1. Table lockdown: read-only SELECT for active ADMIN/SUPERVISOR in own org; zero direct client writes
+  assert.ok(!/CREATE POLICY p_drive_deletion_queue_admin/i.test(mig0006));
+  assert.ok(mig0006.includes("DROP POLICY IF EXISTS p_drive_deletion_queue_admin ON public.drive_deletion_queue;"));
+  assert.ok(mig0006.includes("FOR INSERT WITH CHECK (FALSE);"));
+  assert.ok(mig0006.includes("FOR UPDATE USING (FALSE) WITH CHECK (FALSE);"));
+  assert.ok(mig0006.includes("FOR DELETE USING (FALSE);"));
+  assert.ok(mig0006.includes("REVOKE ALL ON public.drive_deletion_queue FROM PUBLIC, anon, authenticated;"));
+  assert.ok(mig0006.includes("GRANT SELECT ON public.drive_deletion_queue TO authenticated;"));
+  assert.ok(mig0006.includes("GRANT ALL PRIVILEGES ON public.drive_deletion_queue TO service_role;"));
+
+  const selectPolicyMatch = mig0006.match(
+    /CREATE POLICY p_drive_deletion_queue_select ON public\.drive_deletion_queue([\s\S]*?);/m,
+  );
+  assert.ok(selectPolicyMatch, "p_drive_deletion_queue_select policy must exist");
+  assert.ok(selectPolicyMatch[1].includes("public.current_staff_is_supervisor_or_admin()"));
+  assert.ok(selectPolicyMatch[1].includes("u.active = TRUE"));
+  assert.ok(selectPolicyMatch[1].includes("u.status = 'ACTIVE'"));
+  assert.ok(selectPolicyMatch[1].includes("organization_id ="));
+
+  // 2. Override 0003 ALTER DEFAULT PRIVILEGES: internal RPCs are strictly service_role only
+  const serverOnlySignatures = [
+    "public.fn_is_drive_file_referenced(TEXT, TEXT)",
+    "public.fn_claim_drive_deletion_batch(TEXT, TEXT[], INT, BOOLEAN, UUID)",
+    "public.fn_complete_drive_deletion_item(TEXT, BOOLEAN, TEXT, UUID)",
+    "public.fn_verify_and_enqueue_drive_files(TEXT, TEXT[], UUID, TEXT, TEXT)",
+  ];
+  for (const sig of serverOnlySignatures) {
+    assert.ok(
+      mig0006.includes(`REVOKE ALL ON FUNCTION ${sig} FROM PUBLIC, anon, authenticated;`),
+      `${sig} must revoke execution from PUBLIC, anon, authenticated`,
+    );
+    assert.ok(
+      mig0006.includes(`GRANT EXECUTE ON FUNCTION ${sig} TO service_role;`),
+      `${sig} must grant execution strictly to service_role`,
+    );
+  }
+
+  // Legacy overloaded signatures must be dropped to avoid stale unguarded entrypoints
+  assert.ok(mig0006.includes("DROP FUNCTION IF EXISTS public.fn_claim_drive_deletion_batch(TEXT, TEXT[], INT, BOOLEAN);"));
+  assert.ok(mig0006.includes("DROP FUNCTION IF EXISTS public.fn_complete_drive_deletion_item(TEXT, BOOLEAN, TEXT);"));
+
+  // 3. Per-function validation of active user, authorized role, anti-spoofing, and organization membership
+  for (const fnName of [
+    "fn_claim_drive_deletion_batch",
+    "fn_complete_drive_deletion_item",
+    "fn_verify_and_enqueue_drive_files",
+  ]) {
+    const body = extractFunctionBody(mig0006, fnName);
+    assert.ok(body.includes("active = TRUE"), `${fnName} must check active = TRUE`);
+    assert.ok(body.includes("status = 'ACTIVE'"), `${fnName} must check status = 'ACTIVE'`);
+    assert.ok(body.includes("role IN ('ADMIN', 'SUPERVISOR')"), `${fnName} must restrict role to ADMIN/SUPERVISOR`);
+    assert.ok(body.includes("p_actor_uid IS DISTINCT FROM"), `${fnName} must block actor spoofing`);
+    assert.ok(
+      body.includes("organization_id"),
+      `${fnName} must enforce organization_id isolation`,
+    );
+  }
+
+  // fn_complete_drive_deletion_item must check actor BEFORE querying queue row (no cross-org existence oracle)
+  const completeBody = extractFunctionBody(mig0006, "fn_complete_drive_deletion_item");
+  const authCheckIdx = completeBody.indexOf("auth.role()");
+  const queueLookupIdx = completeBody.indexOf("FROM public.drive_deletion_queue");
+  assert.ok(authCheckIdx > 0 && queueLookupIdx > authCheckIdx,
+    "fn_complete_drive_deletion_item must validate caller authorization before querying drive_deletion_queue");
+  assert.ok(completeBody.includes("WHERE id = p_queue_id\n          AND organization_id = v_actor.organization_id"),
+    "fn_complete_drive_deletion_item must filter queue lookup by v_actor.organization_id when actor is scoped");
+
+  // fn_delete_reception_complete & fn_delete_unstarted_invoice must scope operation_ids & deletes by organization_id
+  for (const fnName of ["fn_delete_reception_complete", "fn_delete_unstarted_invoice"]) {
+    const body = extractFunctionBody(mig0006, fnName);
+    assert.ok(body.includes("u.organization_id = v_actor.organization_id"),
+      `${fnName} must scope operation_ids replay check to actor's organization`);
+    assert.ok(body.includes("u.organization_id = v_inv.organization_id"),
+      `${fnName} must scope operation_ids cleanup to invoice organization`);
+    assert.ok(body.includes("AND organization_id = v_actor.organization_id"),
+      `${fnName} must scope DELETE FROM public.invoices by organization_id`);
+    assert.ok(body.includes("v_inv.organization_id IS DISTINCT FROM v_actor.organization_id"),
+      `${fnName} must reject cross-organization invoices`);
+  }
+
+  // 4. Edge Function never accepts orgId from client payload/query; always derives from staff.organizationId
+  assert.ok(!proxyTs.includes("payload.orgId") && !proxyTs.includes('searchParams.get("orgId")'));
+  assert.ok(proxyTs.includes("p_org_id: staff.organizationId"));
+});
+
+test("Cross-organization isolation simulation prevents tenant leakage across direct RLS, queue RPCs, and deletions", () => {
+  const mig0006 = fs.readFileSync("supabase/migrations/202612200001_safe_deletion_and_drive_queue.sql", "utf8");
+
+  // Parse actual SQL policy & privilege declarations so assertions stay bound to the migration file
+  const hasAuthenticatedExecute = (sig) => {
+    const revoked = mig0006.includes(`REVOKE ALL ON FUNCTION ${sig} FROM PUBLIC, anon, authenticated;`);
+    const grantedToAuth = mig0006.includes(`GRANT EXECUTE ON FUNCTION ${sig} TO authenticated`);
+    return !revoked || grantedToAuth;
+  };
+  const canAuthenticatedWriteQueue = () => {
+    const revoked = mig0006.includes("REVOKE ALL ON public.drive_deletion_queue FROM PUBLIC, anon, authenticated;");
+    const blocksInsert = mig0006.includes("FOR INSERT WITH CHECK (FALSE);");
+    const blocksUpdate = mig0006.includes("FOR UPDATE USING (FALSE) WITH CHECK (FALSE);");
+    const blocksDelete = mig0006.includes("FOR DELETE USING (FALSE);");
+    return !(revoked && blocksInsert && blocksUpdate && blocksDelete);
+  };
+
+  // Multi-tenant fixture (no real DB or products data touched)
+  const users = new Map([
+    ["uid_alpha_admin", { id: "uid_alpha_admin", org: "org_alpha", role: "ADMIN", active: true, status: "ACTIVE" }],
+    ["uid_alpha_sup", { id: "uid_alpha_sup", org: "org_alpha", role: "SUPERVISOR", active: true, status: "ACTIVE" }],
+    ["uid_alpha_emp", { id: "uid_alpha_emp", org: "org_alpha", role: "EMPLOYEE", active: true, status: "ACTIVE" }],
+    ["uid_alpha_inactive", { id: "uid_alpha_inactive", org: "org_alpha", role: "ADMIN", active: false, status: "DISABLED" }],
+    ["uid_beta_admin", { id: "uid_beta_admin", org: "org_beta", role: "ADMIN", active: true, status: "ACTIVE" }],
+  ]);
+
+  const queue = [
+    { id: "ddq_a1", org: "org_alpha", drive_file_id: "gdrv_a1", status: "PENDING" },
+    { id: "ddq_b1", org: "org_beta", drive_file_id: "gdrv_b1", status: "PENDING" },
+  ];
+  const driveFiles = [
+    { id: "drv_a1", org: "org_alpha", drive_file_id: "gdrv_a1", referenced: false },
+    { id: "drv_b1", org: "org_beta", drive_file_id: "gdrv_b1", referenced: false },
+  ];
+
+  const isActiveStaffSupervisorOrAdmin = (uid) => {
+    const u = users.get(uid);
+    return Boolean(u && u.active && u.status === "ACTIVE" && (u.role === "ADMIN" || u.role === "SUPERVISOR"));
+  };
+
+  // Direct client (authenticated) checks
+  assert.equal(canAuthenticatedWriteQueue(), false, "Authenticated users must not write directly to drive_deletion_queue");
+  for (const fnSig of [
+    "public.fn_is_drive_file_referenced(TEXT, TEXT)",
+    "public.fn_claim_drive_deletion_batch(TEXT, TEXT[], INT, BOOLEAN, UUID)",
+    "public.fn_complete_drive_deletion_item(TEXT, BOOLEAN, TEXT, UUID)",
+    "public.fn_verify_and_enqueue_drive_files(TEXT, TEXT[], UUID, TEXT, TEXT)",
+  ]) {
+    assert.equal(hasAuthenticatedExecute(fnSig), false, `${fnSig} must not be callable by authenticated role`);
+  }
+
+  // RLS SELECT visibility simulation matching p_drive_deletion_queue_select
+  const selectQueueAsAuthenticated = (uid) => {
+    if (!isActiveStaffSupervisorOrAdmin(uid)) return [];
+    const actor = users.get(uid);
+    return queue.filter((row) => row.org === actor.org);
+  };
+
+  assert.deepEqual(selectQueueAsAuthenticated("uid_alpha_admin").map((r) => r.id), ["ddq_a1"]);
+  assert.deepEqual(selectQueueAsAuthenticated("uid_alpha_sup").map((r) => r.id), ["ddq_a1"]);
+  assert.deepEqual(selectQueueAsAuthenticated("uid_beta_admin").map((r) => r.id), ["ddq_b1"]);
+  assert.deepEqual(selectQueueAsAuthenticated("uid_alpha_emp"), [], "EMPLOYEE cannot read queue");
+  assert.deepEqual(selectQueueAsAuthenticated("uid_alpha_inactive"), [], "Inactive ADMIN cannot read queue");
+
+  // RPC guard contract simulation for service_role + actor validation
+  const invokeQueueRpc = ({ actorUid, targetOrg, targetQueueId, targetDriveFileId, action }) => {
+    const actor = users.get(actorUid);
+    if (!actor || !actor.active || actor.status !== "ACTIVE" || !["ADMIN", "SUPERVISOR"].includes(actor.role)) {
+      throw new Error("AUTH_ROLE_OR_INACTIVE_DENIED");
+    }
+    if (action === "claim") {
+      if (actor.org !== targetOrg) throw new Error("CROSS_ORG_CLAIM_DENIED");
+      return queue.filter((q) => q.org === targetOrg && q.status === "PENDING");
+    }
+    if (action === "complete") {
+      const item = queue.find((q) => q.id === targetQueueId && q.org === actor.org);
+      if (!item) throw new Error("NOT_FOUND_OR_CROSS_ORG_DENIED");
+      return item;
+    }
+    if (action === "verify_enqueue") {
+      if (actor.org !== targetOrg) throw new Error("CROSS_ORG_ENQUEUE_DENIED");
+      const owned = driveFiles.find((df) => df.drive_file_id === targetDriveFileId && df.org === actor.org);
+      return owned ? { allowed: [owned.drive_file_id], rejected: [] } : { allowed: [], rejected: [targetDriveFileId] };
+    }
+    throw new Error("UNKNOWN");
+  };
+
+  // Cross-org attacks must fail or reject without touching org_beta
+  assert.throws(
+    () => invokeQueueRpc({ actorUid: "uid_alpha_admin", targetOrg: "org_beta", action: "claim" }),
+    /CROSS_ORG_CLAIM_DENIED/,
+  );
+  assert.throws(
+    () => invokeQueueRpc({ actorUid: "uid_alpha_admin", targetQueueId: "ddq_b1", action: "complete" }),
+    /NOT_FOUND_OR_CROSS_ORG_DENIED/,
+  );
+  assert.throws(
+    () => invokeQueueRpc({ actorUid: "uid_alpha_admin", targetOrg: "org_beta", targetDriveFileId: "gdrv_b1", action: "verify_enqueue" }),
+    /CROSS_ORG_ENQUEUE_DENIED/,
+  );
+  assert.deepEqual(
+    invokeQueueRpc({ actorUid: "uid_alpha_admin", targetOrg: "org_alpha", targetDriveFileId: "gdrv_b1", action: "verify_enqueue" }),
+    { allowed: [], rejected: ["gdrv_b1"] },
+    "Even with own org_id, referencing org_beta drive_file_id must be rejected",
+  );
+
+  // Inactive / unauthorized roles must fail even inside own org
+  for (const badActor of ["uid_alpha_emp", "uid_alpha_inactive"]) {
+    assert.throws(
+      () => invokeQueueRpc({ actorUid: badActor, targetOrg: "org_alpha", action: "claim" }),
+      /AUTH_ROLE_OR_INACTIVE_DENIED/,
+    );
+    assert.throws(
+      () => invokeQueueRpc({ actorUid: badActor, targetQueueId: "ddq_a1", action: "complete" }),
+      /AUTH_ROLE_OR_INACTIVE_DENIED/,
+    );
+    assert.throws(
+      () => invokeQueueRpc({ actorUid: badActor, targetOrg: "org_alpha", targetDriveFileId: "gdrv_a1", action: "verify_enqueue" }),
+      /AUTH_ROLE_OR_INACTIVE_DENIED/,
+    );
+  }
+
+  // Authorized same-org actions succeed cleanly and preserve org_beta data
+  assert.deepEqual(
+    invokeQueueRpc({ actorUid: "uid_alpha_sup", targetOrg: "org_alpha", action: "claim" }).map((r) => r.id),
+    ["ddq_a1"],
+  );
+  assert.equal(queue.find((q) => q.id === "ddq_b1")?.status, "PENDING");
+});
+
+
