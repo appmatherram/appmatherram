@@ -594,6 +594,35 @@ class SafeDeletionQueueRobolectricTest {
     }
 
     @Test
+    fun googleDriveEdgeClient_mapsLegacyEvidenceStoragePathSqlErrorToActionableDeployMessage() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val interceptor = Interceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(400)
+                .message("Bad Request")
+                .body("""{"error":"column rm.evidence_storage_path does not exist"}""".toResponseBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+        }
+        val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val session = SupabaseAuthSession(
+            userId = "uid_admin_test",
+            email = "admin@matherram.local",
+            accessToken = "mock-jwt",
+            refreshToken = "mock-refresh",
+            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 3600L,
+        )
+        val edgeClient = GoogleDriveEdgeClient(SupabaseHttpClient.createForTesting(ctx, okHttp, session))
+
+        val res = edgeClient.deleteReceptionAndDriveFiles("inv_test", "Prueba error SQL")
+        assertTrue(res.isFailure)
+        val msg = res.exceptionOrNull()?.message.orEmpty()
+        assertTrue(msg.contains("202612200002_orphan_drive_recovery_and_strict_linking.sql"))
+        assertTrue(msg.contains("drive-proxy"))
+    }
+
+    @Test
     fun receptionsScreen_displaysDeletedVsPendingCountsAndUnlinkedDocumentWarningBanner() {
         val summary = DeletionFeedbackSummary(
             folio = "F-909",

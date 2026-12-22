@@ -254,13 +254,10 @@ class GoogleDriveEdgeClient(
                 body = payload.toRequestBody(JSON_MEDIA),
             ).decodeToString()
         } catch (err: SupabaseException) {
-            if (err.httpStatus == 400 && err.message.contains("Acción no soportada", ignoreCase = true)) {
-                throw SupabaseException(
-                    httpStatus = 400,
-                    message = "Despliega la Edge Function actualizada 'drive-proxy' en Supabase para eliminar facturas y sus archivos de Google Drive.",
-                )
-            }
-            throw err
+            throw mapDriveProxyError(
+                err,
+                "Despliega la Edge Function actualizada 'drive-proxy' en Supabase para eliminar facturas y sus archivos de Google Drive.",
+            )
         }
         parseDeleteResult(raw, invoiceId, operationId)
     }
@@ -283,15 +280,31 @@ class GoogleDriveEdgeClient(
                 body = payload.toRequestBody(JSON_MEDIA),
             ).decodeToString()
         } catch (err: SupabaseException) {
-            if (err.httpStatus == 400 && err.message.contains("Acción no soportada", ignoreCase = true)) {
-                throw SupabaseException(
-                    httpStatus = 400,
-                    message = "Despliega la Edge Function actualizada 'drive-proxy' en Supabase para eliminar la recepción junto con sus archivos de Google Drive.",
-                )
-            }
-            throw err
+            throw mapDriveProxyError(
+                err,
+                "Despliega la Edge Function actualizada 'drive-proxy' en Supabase para eliminar la recepción junto con sus archivos de Google Drive.",
+            )
         }
         parseDeleteResult(raw, invoiceId, operationId)
+    }
+
+    private fun mapDriveProxyError(
+        err: SupabaseException,
+        unsupportedActionMsg: String,
+    ): SupabaseException {
+        if (err.httpStatus == 400 && err.message.contains("evidence_storage_path", ignoreCase = true)) {
+            return SupabaseException(
+                httpStatus = 400,
+                message = "Falta desplegar en Supabase la migración '202612200002_orphan_drive_recovery_and_strict_linking.sql' (corrige evidence_storage_path en reception_allocations) y la Edge Function 'drive-proxy'.",
+            )
+        }
+        if (err.httpStatus == 400 && err.message.contains("Acción no soportada", ignoreCase = true)) {
+            return SupabaseException(
+                httpStatus = 400,
+                message = unsupportedActionMsg,
+            )
+        }
+        return err
     }
 
     private fun parseDeleteResult(
@@ -348,12 +361,19 @@ class GoogleDriveEdgeClient(
             put("reason", reason)
             put("minAgeMinutes", minAgeMinutes.coerceAtLeast(5))
         }.toString()
-        val raw = httpClient.callEdgeFunctionRaw(
-            functionName = "drive-proxy",
-            queryParams = mapOf("action" to "recover_orphans"),
-            method = "POST",
-            body = payload.toRequestBody(JSON_MEDIA),
-        ).decodeToString()
+        val raw = try {
+            httpClient.callEdgeFunctionRaw(
+                functionName = "drive-proxy",
+                queryParams = mapOf("action" to "recover_orphans"),
+                method = "POST",
+                body = payload.toRequestBody(JSON_MEDIA),
+            ).decodeToString()
+        } catch (err: SupabaseException) {
+            throw mapDriveProxyError(
+                err,
+                "Despliega la Edge Function actualizada 'drive-proxy' en Supabase para ejecutar recuperación de huérfanos.",
+            )
+        }
         val json = JSONObject(raw)
         val errArr = json.optJSONArray("driveErrors")
         val errors = if (errArr != null) {
@@ -392,12 +412,19 @@ class GoogleDriveEdgeClient(
         val payload = JSONObject().apply {
             put("driveFileIds", JSONArray(driveFileIds))
         }.toString()
-        val raw = httpClient.callEdgeFunctionRaw(
-            functionName = "drive-proxy",
-            queryParams = mapOf("action" to "delete_files"),
-            method = "POST",
-            body = payload.toRequestBody(JSON_MEDIA),
-        ).decodeToString()
+        val raw = try {
+            httpClient.callEdgeFunctionRaw(
+                functionName = "drive-proxy",
+                queryParams = mapOf("action" to "delete_files"),
+                method = "POST",
+                body = payload.toRequestBody(JSON_MEDIA),
+            ).decodeToString()
+        } catch (err: SupabaseException) {
+            throw mapDriveProxyError(
+                err,
+                "Despliega la Edge Function actualizada 'drive-proxy' en Supabase para eliminar archivos en Google Drive.",
+            )
+        }
         JSONObject(raw).optInt("driveFilesDeleted", 0)
     }
 
@@ -409,12 +436,19 @@ class GoogleDriveEdgeClient(
             put("force", force)
             if (driveFileIds.isNotEmpty()) put("driveFileIds", JSONArray(driveFileIds))
         }.toString()
-        val raw = httpClient.callEdgeFunctionRaw(
-            functionName = "drive-proxy",
-            queryParams = mapOf("action" to "retry_deletions"),
-            method = "POST",
-            body = payload.toRequestBody(JSON_MEDIA),
-        ).decodeToString()
+        val raw = try {
+            httpClient.callEdgeFunctionRaw(
+                functionName = "drive-proxy",
+                queryParams = mapOf("action" to "retry_deletions"),
+                method = "POST",
+                body = payload.toRequestBody(JSON_MEDIA),
+            ).decodeToString()
+        } catch (err: SupabaseException) {
+            throw mapDriveProxyError(
+                err,
+                "Despliega la Edge Function actualizada 'drive-proxy' en Supabase para reintentar eliminaciones en Google Drive.",
+            )
+        }
         val json = JSONObject(raw)
         val errArr = json.optJSONArray("driveErrors")
         val errors = if (errArr != null) {

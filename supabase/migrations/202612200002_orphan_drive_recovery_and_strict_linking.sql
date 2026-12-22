@@ -122,9 +122,9 @@ BEGIN
         END IF;
 
         IF EXISTS (
-            SELECT 1 FROM public.reception_movements rm
-            WHERE rm.evidence_storage_path = ('drive://' || v_row_id)
-               OR rm.evidence_storage_path LIKE v_row_prefix
+            SELECT 1 FROM public.reception_allocations ra
+            WHERE ra.evidence_storage_path = ('drive://' || v_row_id)
+               OR ra.evidence_storage_path LIKE v_row_prefix
         ) THEN
             RETURN TRUE;
         END IF;
@@ -293,9 +293,9 @@ BEGIN
         END IF;
 
         IF EXISTS (
-            SELECT 1 FROM public.reception_movements rm
-            WHERE rm.evidence_storage_path = ('drive://' || v_file_id)
-               OR rm.evidence_storage_path LIKE v_file_prefix
+            SELECT 1 FROM public.reception_allocations ra
+            WHERE ra.evidence_storage_path = ('drive://' || v_file_id)
+               OR ra.evidence_storage_path LIKE v_file_prefix
         ) THEN
             RETURN TRUE;
         END IF;
@@ -427,7 +427,7 @@ BEGIN
         UNION ALL
         SELECT NULLIF(inc.evidence_photo_uri, '') FROM public.incidents inc WHERE inc.invoice_id = p_invoice_id
         UNION ALL
-        SELECT NULLIF(rm.evidence_storage_path, '') FROM public.reception_movements rm WHERE rm.invoice_id = p_invoice_id
+        SELECT NULLIF(ra.evidence_storage_path, '') FROM public.reception_allocations ra WHERE ra.invoice_id = p_invoice_id
     ) s
     WHERE path_val IS NOT NULL;
 

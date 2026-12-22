@@ -447,6 +447,12 @@ test("Migration 202612200002, drive-proxy, and Android enforce real Drive ID lin
   // Previous migrations & products catalog remain untouched
   assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0007));
 
+  // Column regression guard: evidence_storage_path lives on reception_allocations, NOT reception_movements
+  assert.ok(!/rm\.evidence_storage_path/i.test(mig0007));
+  assert.ok(!/reception_movements\s+\w+\s+WHERE\s+\w+\.evidence_storage_path/i.test(mig0007));
+  assert.ok(mig0007.includes("public.reception_allocations ra"));
+  assert.ok(mig0007.includes("ra.evidence_storage_path"));
+
   // invoice_documents RLS + server-only fn_classify_and_recover_orphans & fn_reverify_drive_file_before_delete
   assert.ok(mig0007.includes("CREATE POLICY p_inv_docs_write ON public.invoice_documents"));
   assert.ok(mig0007.includes("CREATE POLICY p_inv_docs_update ON public.invoice_documents"));
