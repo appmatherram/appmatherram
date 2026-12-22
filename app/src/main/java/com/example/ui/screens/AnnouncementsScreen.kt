@@ -88,6 +88,7 @@ fun AnnouncementsScreen(
     val announcements by tasksViewModel.announcements.collectAsStateWithLifecycle()
     val isLoading by tasksViewModel.isLoadingAnnouncements.collectAsStateWithLifecycle()
     val isSaving by tasksViewModel.isSaving.collectAsStateWithLifecycle()
+    val backendMigrationPending by tasksViewModel.backendMigrationPending.collectAsStateWithLifecycle()
 
     var filterTab by remember { mutableStateOf("ALL") }
     var selectedAnnouncement by remember { mutableStateOf<AnnouncementItem?>(null) }
@@ -133,7 +134,7 @@ fun AnnouncementsScreen(
             onNavigateBack = onNavigateBack,
             actions = {
                 IconButton(
-                    onClick = { tasksViewModel.refreshAnnouncements(account) },
+                    onClick = { tasksViewModel.refreshAnnouncements(account, forceProbe = true) },
                     modifier = Modifier.testTag("announcements_refresh_button"),
                 ) {
                     Icon(
@@ -157,6 +158,23 @@ fun AnnouncementsScreen(
             },
         )
         ConnectivityBanner(isOnline = isOnline)
+        if (backendMigrationPending) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ext.statusReviewSurface)
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                    .testTag("announcements_migration_pending_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Text(
+                    text = "Modo local activo: falta aplicar la migración 202612220001 en Supabase para sincronizar comunicados en la nube.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.statusReview,
+                )
+            }
+        }
 
         if (!isAdmin && unreadCount > 0) {
             Row(

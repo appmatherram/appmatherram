@@ -42,8 +42,10 @@ sealed interface TaskActionOutcome {
 class TasksAnnouncementsRepository(
     private val appContext: Context,
     private val localCache: CatalogLocalCache = CatalogLocalCache.getInstance(appContext),
+    private val httpClientOverride: SupabaseHttpClient? = null,
 ) {
-    private fun http(): SupabaseHttpClient = SupabaseHttpClient.getInstance(appContext)
+    private fun http(): SupabaseHttpClient = httpClientOverride ?: SupabaseHttpClient.getInstance(appContext)
+    private fun isRemoteConfigured(): Boolean = httpClientOverride != null || SupabaseConfig.isConfigured
 
     private val _tasks = MutableStateFlow<List<TaskItem>>(emptyList())
     val tasks: StateFlow<List<TaskItem>> = _tasks.asStateFlow()
@@ -53,6 +55,19 @@ class TasksAnnouncementsRepository(
 
     private val _badges = MutableStateFlow(InternalInboxBadges())
     val badges: StateFlow<InternalInboxBadges> = _badges.asStateFlow()
+
+    private val _backendMigrationPending = MutableStateFlow(false)
+    val backendMigrationPending: StateFlow<Boolean> = _backendMigrationPending.asStateFlow()
+
+    private fun isMissingSchemaError(err: Throwable): Boolean =
+        err is SupabaseException && (
+            err.isSchemaMissing ||
+                (err.httpStatus == 404 && (
+                    err.message.contains("PGRST202", ignoreCase = true) ||
+                        err.message.contains("schema cache", ignoreCase = true) ||
+                        err.message.contains("Could not find the function", ignoreCase = true)
+                    ))
+            )
 
     suspend fun loadLocalSnapshot(account: UserAccount) = withContext(Dispatchers.IO) {
         val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
@@ -64,16 +79,24 @@ class TasksAnnouncementsRepository(
         _badges.value = cachedBadges
     }
 
-    suspend fun refreshInboxBadges(account: UserAccount): Result<InternalInboxBadges> =
+    suspend fun refreshInboxBadges(
+        account: UserAccount,
+        forceProbe: Boolean = false,
+    ): Result<InternalInboxBadges> =
         withContext(Dispatchers.IO) {
-            if (!SupabaseConfig.isConfigured) {
+            if (!isRemoteConfigured() || (_backendMigrationPending.value && !forceProbe)) {
                 val cached = localCache.getCachedInboxBadges(account.uid)
                 _badges.value = cached
                 return@withContext Result.success(cached)
             }
             try {
-                val raw = http().rpc("fn_get_internal_inbox_badges", JSONObject())
+                val raw = http().rpc(
+                    functionName = "fn_get_internal_inbox_badges",
+                    params = JSONObject(),
+                    suppressMissingSchemaErrorLog = true,
+                )
                 val parsed = TasksAnnouncementsMappers.parseBadges(raw)
+                _backendMigrationPending.value = false
                 localCache.saveInboxBadges(account.uid, parsed)
                 _badges.value = parsed
                 Result.success(parsed)
@@ -82,7 +105,12 @@ class TasksAnnouncementsRepository(
             } catch (e: Exception) {
                 val cached = localCache.getCachedInboxBadges(account.uid)
                 _badges.value = cached
-                Result.failure(e)
+                if (isMissingSchemaError(e)) {
+                    _backendMigrationPending.value = true
+                    Result.success(cached)
+                } else {
+                    Result.failure(e)
+                }
             }
         }
 
@@ -93,9 +121,10 @@ class TasksAnnouncementsRepository(
         dueFilter: TaskDueFilter = TaskDueFilter.ALL,
         limit: Int = 35,
         offset: Int = 0,
+        forceProbe: Boolean = false,
     ): Result<List<TaskItem>> = withContext(Dispatchers.IO) {
         val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
-        if (!SupabaseConfig.isConfigured) {
+        if (!isRemoteConfigured() || (_backendMigrationPending.value && !forceProbe)) {
             val cached = localCache.getCachedTasks(orgId, limit, offset)
             _tasks.value = cached
             return@withContext Result.success(cached)
@@ -108,7 +137,12 @@ class TasksAnnouncementsRepository(
                 put("p_limit", limit)
                 put("p_offset", offset)
             }
-            val raw = http().rpc("fn_list_tasks_page", params)
+            val raw = http().rpc(
+                functionName = "fn_list_tasks_page",
+                params = params,
+                suppressMissingSchemaErrorLog = true,
+            )
+            _backendMigrationPending.value = false
             val root = JSONObject(raw)
             val arr = root.optJSONArray("items") ?: JSONArray()
             val shouldReplace = offset == 0 &&
@@ -129,7 +163,12 @@ class TasksAnnouncementsRepository(
         } catch (e: Exception) {
             val cached = localCache.getCachedTasks(orgId, limit, offset)
             _tasks.value = cached
-            Result.failure(e)
+            if (isMissingSchemaError(e)) {
+                _backendMigrationPending.value = true
+                Result.success(cached)
+            } else {
+                Result.failure(e)
+            }
         }
     }
 
@@ -162,7 +201,8 @@ class TasksAnnouncementsRepository(
                 put("p_assignee_uids", JSONArray(assigneeUids.distinct()))
                 put("p_operation_id", opId)
             }
-            val raw = http().rpc("fn_create_task", params)
+            val raw = http().rpc("fn_create_task", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
             val taskId = JSONObject(raw).optString("task_id", opId)
             refreshTasks(actor)
             refreshInboxBadges(actor)
@@ -200,7 +240,8 @@ class TasksAnnouncementsRepository(
                 put("p_audit_reason", auditReason.trim())
                 put("p_expected_version", expectedVersion)
             }
-            http().rpc("fn_update_task", params)
+            http().rpc("fn_update_task", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
             refreshTasks(actor)
             refreshInboxBadges(actor)
             Unit
@@ -223,7 +264,8 @@ class TasksAnnouncementsRepository(
                 put("p_task_id", taskId)
                 put("p_reason", reason.trim())
             }
-            http().rpc("fn_cancel_task", params)
+            http().rpc("fn_cancel_task", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
             refreshTasks(actor)
             refreshInboxBadges(actor)
             Unit
@@ -257,7 +299,8 @@ class TasksAnnouncementsRepository(
                 put("p_comment", comment.trim())
                 put("p_expected_version", expectedVersion)
             }
-            http().rpc("fn_review_task_assignment", params)
+            http().rpc("fn_review_task_assignment", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
             refreshTasks(actor)
             refreshInboxBadges(actor)
             Unit
@@ -308,7 +351,7 @@ class TasksAnnouncementsRepository(
                 (it.opType == SyncOpType.TASK_UPLOAD_EVIDENCE || it.opType == SyncOpType.TASK_START)
         }
 
-        if (!SupabaseConfig.isConfigured || (targetStatus == TaskAssignmentStatus.SUBMITTED && hasPendingUploadsForAssignment)) {
+        if (!isRemoteConfigured() || _backendMigrationPending.value || (targetStatus == TaskAssignmentStatus.SUBMITTED && hasPendingUploadsForAssignment)) {
             localCache.enqueuePendingSyncOp(
                 PendingSyncOp(
                     operationId = opId,
@@ -320,20 +363,24 @@ class TasksAnnouncementsRepository(
                 ),
             )
             _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
-            OfflineSyncWorker.schedule(appContext, immediate = true)
+            if (!_backendMigrationPending.value) {
+                OfflineSyncWorker.schedule(appContext, immediate = true)
+            }
             return@withContext Result.success(
                 TaskActionOutcome.QueuedOffline("Operación guardada sin conexión. Se enviará al sincronizar."),
             )
         }
 
         try {
-            http().rpc("fn_employee_update_task_assignment", params)
+            http().rpc("fn_employee_update_task_assignment", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
             refreshTasks(actor)
             refreshInboxBadges(actor)
             val label = if (targetStatus == TaskAssignmentStatus.IN_PROGRESS) "Tarea iniciada." else "Entrega enviada a revisión."
             Result.success(TaskActionOutcome.Synced(label))
         } catch (e: SupabaseException) {
-            if (isTransientNetworkOrPause(e)) {
+            if (isMissingSchemaError(e)) _backendMigrationPending.value = true
+            if (isTransientNetworkOrPause(e) || isMissingSchemaError(e)) {
                 localCache.enqueuePendingSyncOp(
                     PendingSyncOp(
                         operationId = opId,
@@ -410,7 +457,7 @@ class TasksAnnouncementsRepository(
             put("operationId", opId)
         }
 
-        if (!SupabaseConfig.isConfigured) {
+        if (!isRemoteConfigured() || _backendMigrationPending.value) {
             localCache.enqueuePendingSyncOp(
                 PendingSyncOp(
                     operationId = opId,
@@ -449,7 +496,8 @@ class TasksAnnouncementsRepository(
                 if (!caption.isNullOrBlank()) put("p_caption", caption.trim()) else put("p_caption", JSONObject.NULL)
                 put("p_operation_id", opId)
             }
-            http().rpc("fn_attach_task_evidence", rpcParams)
+            http().rpc("fn_attach_task_evidence", rpcParams, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
             EvidencePhotoManager.cleanupLocalFiles(compressed.compressedFile)
             refreshTasks(actor)
             val savedKb = ((compressed.originalBytes - compressed.compressedBytes).coerceAtLeast(0L) / 1024L)
@@ -521,9 +569,10 @@ class TasksAnnouncementsRepository(
         account: UserAccount,
         limit: Int = 35,
         offset: Int = 0,
+        forceProbe: Boolean = false,
     ): Result<List<AnnouncementItem>> = withContext(Dispatchers.IO) {
         val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
-        if (!SupabaseConfig.isConfigured) {
+        if (!isRemoteConfigured() || (_backendMigrationPending.value && !forceProbe)) {
             val cached = localCache.getCachedAnnouncements(orgId, limit, offset)
             _announcements.value = cached
             return@withContext Result.success(cached)
@@ -533,7 +582,12 @@ class TasksAnnouncementsRepository(
                 put("p_limit", limit)
                 put("p_offset", offset)
             }
-            val raw = http().rpc("fn_list_announcements_page", params)
+            val raw = http().rpc(
+                functionName = "fn_list_announcements_page",
+                params = params,
+                suppressMissingSchemaErrorLog = true,
+            )
+            _backendMigrationPending.value = false
             val root = JSONObject(raw)
             val arr = root.optJSONArray("items") ?: JSONArray()
             localCache.saveAnnouncementsPageCache(arr, orgId, replaceExistingForOrg = (offset == 0))
@@ -545,7 +599,12 @@ class TasksAnnouncementsRepository(
         } catch (e: Exception) {
             val cached = localCache.getCachedAnnouncements(orgId, limit, offset)
             _announcements.value = cached
-            Result.failure(e)
+            if (isMissingSchemaError(e)) {
+                _backendMigrationPending.value = true
+                Result.success(cached)
+            } else {
+                Result.failure(e)
+            }
         }
     }
 
@@ -580,7 +639,8 @@ class TasksAnnouncementsRepository(
                 put("p_target_uids", JSONArray(targetUids.distinct()))
                 put("p_operation_id", opId)
             }
-            val raw = http().rpc("fn_create_announcement", params)
+            val raw = http().rpc("fn_create_announcement", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
             val annId = JSONObject(raw).optString("announcement_id", opId)
             refreshAnnouncements(actor)
             refreshInboxBadges(actor)
@@ -610,7 +670,8 @@ class TasksAnnouncementsRepository(
                 put("p_priority", priority.name)
                 put("p_requires_confirmation", requiresReadConfirmation)
             }
-            http().rpc("fn_update_announcement", params)
+            http().rpc("fn_update_announcement", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
             refreshAnnouncements(actor)
             Unit
         }
@@ -632,7 +693,7 @@ class TasksAnnouncementsRepository(
             put("rpcParams", params)
         }
 
-        if (!SupabaseConfig.isConfigured) {
+        if (!isRemoteConfigured() || _backendMigrationPending.value) {
             localCache.enqueuePendingSyncOp(
                 PendingSyncOp(
                     operationId = opId,
@@ -648,7 +709,8 @@ class TasksAnnouncementsRepository(
         }
 
         try {
-            http().rpc("fn_mark_announcement_read", params)
+            http().rpc("fn_mark_announcement_read", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
             refreshAnnouncements(actor)
             refreshInboxBadges(actor)
             val msg = if (confirm) "Lectura confirmada." else "Comunicado marcado como leído."
@@ -656,6 +718,7 @@ class TasksAnnouncementsRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (isMissingSchemaError(e)) _backendMigrationPending.value = true
             localCache.enqueuePendingSyncOp(
                 PendingSyncOp(
                     operationId = opId,
@@ -668,7 +731,9 @@ class TasksAnnouncementsRepository(
                 ),
             )
             _announcements.value = localCache.getCachedAnnouncements(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
-            OfflineSyncWorker.schedule(appContext)
+            if (!_backendMigrationPending.value) {
+                OfflineSyncWorker.schedule(appContext)
+            }
             Result.success(
                 TaskActionOutcome.QueuedOffline("Confirmación guardada sin conexión; se sincronizará al reconectar."),
             )

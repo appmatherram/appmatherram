@@ -251,14 +251,14 @@ class OfflineSyncWorker(
                             if (cap.isNotBlank()) put("p_caption", cap) else put("p_caption", JSONObject.NULL)
                             put("p_operation_id", payload.optString("operationId", op.operationId))
                         }
-                        httpClient.rpc("fn_attach_task_evidence", rpcParams)
+                        httpClient.rpc("fn_attach_task_evidence", rpcParams, suppressMissingSchemaErrorLog = true)
                         EvidencePhotoManager.cleanupLocalPath(localPath)
                         cache.markPendingSyncSuccess(op.operationId)
                     }
 
                     SyncOpType.TASK_START, SyncOpType.TASK_SUBMIT -> {
                         val payload = JSONObject(op.payloadJson)
-                        httpClient.rpc("fn_employee_update_task_assignment", payload)
+                        httpClient.rpc("fn_employee_update_task_assignment", payload, suppressMissingSchemaErrorLog = true)
                         cache.markPendingSyncSuccess(op.operationId)
                     }
 
@@ -268,7 +268,7 @@ class OfflineSyncWorker(
                             put("p_announcement_id", payload.optString("announcementId", op.invoiceId))
                             put("p_confirm", payload.optBoolean("confirm", false))
                         }
-                        httpClient.rpc("fn_mark_announcement_read", rpcParams)
+                        httpClient.rpc("fn_mark_announcement_read", rpcParams, suppressMissingSchemaErrorLog = true)
                         cache.markPendingSyncSuccess(op.operationId)
                     }
                 }
@@ -279,6 +279,7 @@ class OfflineSyncWorker(
                     SyncOpType.DELETE_RECEPTION,
                 ) && e.httpStatus == 400 && e.message.contains("no encontrada", ignoreCase = true)
                 val isPermanentConflictOrPermission = op.opType.isTaskOrAnnouncementOp &&
+                    !e.isSchemaMissing &&
                     e.httpStatus in setOf(400, 403, 404, 409)
                 if (alreadyRemoved) {
                     cache.clearInvoiceLocalArtifacts(op.invoiceId, emptyList())
@@ -286,7 +287,7 @@ class OfflineSyncWorker(
                 } else {
                     val backoffMs = if (isPermanentConflictOrPermission) Long.MAX_VALUE / 4 else computeBackoffMs(op.retryCount)
                     cache.markPendingSyncRetry(op.operationId, e.message, System.currentTimeMillis() + backoffMs)
-                    if (!isPermanentConflictOrPermission && (e.isServerPaused || e.isRateLimited || e.httpStatus == 0 || e.httpStatus >= 500)) {
+                    if (!isPermanentConflictOrPermission && !e.isSchemaMissing && (e.isServerPaused || e.isRateLimited || e.httpStatus == 0 || e.httpStatus >= 500)) {
                         shouldRetry = true
                         if (e.isServerPaused) break
                     }

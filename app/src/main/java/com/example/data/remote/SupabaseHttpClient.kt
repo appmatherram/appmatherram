@@ -219,7 +219,11 @@ class SupabaseHttpClient private constructor(
         }
     }
 
-    suspend fun rpc(functionName: String, params: JSONObject = JSONObject()): String =
+    suspend fun rpc(
+        functionName: String,
+        params: JSONObject = JSONObject(),
+        suppressMissingSchemaErrorLog: Boolean = false,
+    ): String =
         withContext(Dispatchers.IO) {
             val token = requireValidAccessToken()
             val raw = params.toString()
@@ -230,7 +234,7 @@ class SupabaseHttpClient private constructor(
                 .header("Authorization", "Bearer $token")
                 .header("Content-Type", "application/json")
                 .build()
-            executeRawRequest(req, raw.length.toLong())
+            executeRawRequest(req, raw.length.toLong(), suppressMissingSchemaErrorLog)
         }
 
     suspend fun restGet(table: String, queryParams: Map<String, String> = emptyMap()): JSONArray =
@@ -358,14 +362,18 @@ class SupabaseHttpClient private constructor(
         return if (raw.isBlank()) JSONObject() else JSONObject(raw)
     }
 
-    private fun executeRawRequest(req: Request, upBytes: Long): String {
+    private fun executeRawRequest(
+        req: Request,
+        upBytes: Long,
+        suppressMissingSchemaErrorLog: Boolean = false,
+    ): String {
         try {
             okHttpClient.newCall(req).execute().use { res ->
                 val raw = res.body?.string().orEmpty()
                 val paused = res.code == 540 || res.code == 503
                 recordTransfer(upBytes, raw.toByteArray().size.toLong(), paused = paused)
                 if (!res.isSuccessful) {
-                    throw mapHttpError(res.code, raw)
+                    throw mapHttpError(res.code, raw, suppressMissingSchemaErrorLog)
                 }
                 return raw
             }
@@ -433,8 +441,22 @@ class SupabaseHttpClient private constructor(
             client._session.value = session
         }
 
-        fun mapHttpError(statusCode: Int, rawBody: String): SupabaseException {
-            Log.e(TAG, "Supabase HTTP $statusCode error: ${rawBody.take(500)}")
+        fun mapHttpError(
+            statusCode: Int,
+            rawBody: String,
+            suppressMissingSchemaErrorLog: Boolean = false,
+        ): SupabaseException {
+            val isSchemaMissing = (statusCode == 404 && (
+                rawBody.contains("PGRST202", ignoreCase = true) ||
+                    rawBody.contains("schema cache", ignoreCase = true) ||
+                    rawBody.contains("Could not find the function", ignoreCase = true)
+                )) || (statusCode == 400 && rawBody.contains("42703", ignoreCase = true))
+
+            if (isSchemaMissing && suppressMissingSchemaErrorLog) {
+                Log.w(TAG, "Supabase schema/RPC pendiente de migración ($statusCode): ${rawBody.take(300)}")
+            } else {
+                Log.e(TAG, "Supabase HTTP $statusCode error: ${rawBody.take(500)}")
+            }
             var isEmailRateLimit = false
             val extractedMsg = runCatching {
                 val obj = JSONObject(rawBody)
@@ -491,11 +513,17 @@ class SupabaseHttpClient private constructor(
                 )
                 404 -> SupabaseException(
                     httpStatus = statusCode,
-                    message = extractedMsg.ifBlank { "Servicio o función no encontrada en Supabase (404). Verifica el despliegue de Edge Functions." },
+                    message = if (isSchemaMissing) {
+                        "Falta desplegar en Supabase la migración '202612220001_tasks_announcements_and_drive_protection.sql' para sincronizar en la nube."
+                    } else {
+                        extractedMsg.ifBlank { "Servicio o función no encontrada en Supabase (404). Verifica el despliegue de Edge Functions." }
+                    },
+                    isSchemaMissing = isSchemaMissing,
                 )
                 else -> SupabaseException(
                     httpStatus = statusCode,
                     message = extractedMsg.ifBlank { "Error del servidor ($statusCode)." },
+                    isSchemaMissing = isSchemaMissing,
                 )
             }
         }

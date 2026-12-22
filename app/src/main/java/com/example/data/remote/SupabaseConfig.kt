@@ -8,6 +8,7 @@ class SupabaseException(
     val isServerPaused: Boolean = false,
     val isRateLimited: Boolean = false,
     val isAuthExpired: Boolean = false,
+    val isSchemaMissing: Boolean = false,
 ) : IllegalStateException(message)
 
 object SupabaseConfig {

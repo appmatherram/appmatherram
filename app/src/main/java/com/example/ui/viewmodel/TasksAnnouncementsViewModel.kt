@@ -31,6 +31,7 @@ class TasksAnnouncementsViewModel(
     val tasks: StateFlow<List<TaskItem>> = repository.tasks
     val announcements: StateFlow<List<AnnouncementItem>> = repository.announcements
     val badges: StateFlow<InternalInboxBadges> = repository.badges
+    val backendMigrationPending: StateFlow<Boolean> = repository.backendMigrationPending
 
     private val _isLoadingTasks = MutableStateFlow(false)
     val isLoadingTasks: StateFlow<Boolean> = _isLoadingTasks.asStateFlow()
@@ -57,13 +58,36 @@ class TasksAnnouncementsViewModel(
         _feedbackMessage.value = null
     }
 
-    fun syncOnLoginOrManualRefresh(account: UserAccount? = currentAccountProvider()) {
+    fun syncOnLoginOrManualRefresh(
+        account: UserAccount? = currentAccountProvider(),
+        userInitiated: Boolean = false,
+    ) {
         val actor = account ?: return
         viewModelScope.launch {
             repository.loadLocalSnapshot(actor)
-            repository.refreshInboxBadges(actor)
-            refreshTasks(actor)
-            refreshAnnouncements(actor)
+            repository.refreshInboxBadges(actor, forceProbe = userInitiated)
+            if (repository.backendMigrationPending.value) {
+                repository.refreshTasks(
+                    account = actor,
+                    statusFilter = _statusFilter.value,
+                    assigneeUid = _assigneeFilterUid.value,
+                    dueFilter = _dueFilter.value,
+                    forceProbe = false,
+                )
+                repository.refreshAnnouncements(actor, forceProbe = false)
+                if (userInitiated) {
+                    _feedbackMessage.value = "Mostrando caché local; despliega '202612220001' en Supabase para sincronizar en la nube."
+                }
+                return@launch
+            }
+            repository.refreshTasks(
+                account = actor,
+                statusFilter = _statusFilter.value,
+                assigneeUid = _assigneeFilterUid.value,
+                dueFilter = _dueFilter.value,
+                forceProbe = false,
+            )
+            repository.refreshAnnouncements(actor, forceProbe = false)
         }
     }
 
@@ -85,7 +109,10 @@ class TasksAnnouncementsViewModel(
         refreshTasks()
     }
 
-    fun refreshTasks(account: UserAccount? = currentAccountProvider()) {
+    fun refreshTasks(
+        account: UserAccount? = currentAccountProvider(),
+        forceProbe: Boolean = false,
+    ) {
         val actor = account ?: return
         viewModelScope.launch {
             _isLoadingTasks.value = true
@@ -94,26 +121,34 @@ class TasksAnnouncementsViewModel(
                 statusFilter = _statusFilter.value,
                 assigneeUid = _assigneeFilterUid.value,
                 dueFilter = _dueFilter.value,
+                forceProbe = forceProbe,
             ).onFailure { err ->
                 if (tasks.value.isEmpty()) {
                     _feedbackMessage.value = err.message ?: "No se pudieron cargar las tareas."
                 }
             }
-            repository.refreshInboxBadges(actor)
+            if (!repository.backendMigrationPending.value) {
+                repository.refreshInboxBadges(actor)
+            }
             _isLoadingTasks.value = false
         }
     }
 
-    fun refreshAnnouncements(account: UserAccount? = currentAccountProvider()) {
+    fun refreshAnnouncements(
+        account: UserAccount? = currentAccountProvider(),
+        forceProbe: Boolean = false,
+    ) {
         val actor = account ?: return
         viewModelScope.launch {
             _isLoadingAnnouncements.value = true
-            repository.refreshAnnouncements(actor).onFailure { err ->
+            repository.refreshAnnouncements(actor, forceProbe = forceProbe).onFailure { err ->
                 if (announcements.value.isEmpty()) {
                     _feedbackMessage.value = err.message ?: "No se pudieron cargar los comunicados."
                 }
             }
-            repository.refreshInboxBadges(actor)
+            if (!repository.backendMigrationPending.value) {
+                repository.refreshInboxBadges(actor)
+            }
             _isLoadingAnnouncements.value = false
         }
     }

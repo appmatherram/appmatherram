@@ -7,6 +7,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.CatalogLocalCache
+import com.example.data.remote.SupabaseAuthSession
+import com.example.data.remote.SupabaseHttpClient
 import com.example.data.repository.TasksAnnouncementsRepository
 import com.example.data.sync.PendingSyncOp
 import com.example.data.sync.SyncOpStatus
@@ -275,6 +277,87 @@ class TasksAnnouncementsRobolectricTest {
 
         cache.close()
         context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun repositoryHandlesMissingPgrst202SchemaGracefullyAndRecoversOnForceProbe() {
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val dbName = "test_pgrst202_${UUID.randomUUID().toString().take(8)}.db"
+            val cache = CatalogLocalCache(context, dbName)
+            seedTasksAndAnnouncements(cache)
+
+            var callCount = 0
+            var serveDeployedSchema = false
+            val mockOkHttp = okhttp3.OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    callCount += 1
+                    val media = okhttp3.MediaType.Companion.run { "application/json".toMediaType() }
+                    val req = chain.request()
+                    val (code, msg, jsonBody) = if (!serveDeployedSchema) {
+                        Triple(
+                            404,
+                            "Not Found",
+                            """{"code":"PGRST202","details":"Searched for the function public.fn_get_internal_inbox_badges","message":"Could not find the function public.fn_get_internal_inbox_badges without parameters in the schema cache"}""",
+                        )
+                    } else {
+                        Triple(
+                            200,
+                            "OK",
+                            """{"pending_tasks":3,"review_tasks":1,"unread_announcements":2}""",
+                        )
+                    }
+                    val rb = okhttp3.ResponseBody.Companion.run { jsonBody.toResponseBody(media) }
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(code)
+                        .message(msg)
+                        .body(rb)
+                        .build()
+                }
+                .build()
+
+            val http = SupabaseHttpClient.createForTesting(
+                context = context,
+                customOkHttpClient = mockOkHttp,
+                session = SupabaseAuthSession(
+                    userId = emp1.uid,
+                    email = "ana@matherram.mx",
+                    accessToken = "test-jwt",
+                    refreshToken = "test-refresh",
+                    expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 3600L,
+                ),
+            )
+            val repo = TasksAnnouncementsRepository(context, cache, httpClientOverride = http)
+
+            // 1. Primera consulta detecta PGRST202 -> activa modo local sin fallar
+            val badgesRes = repo.refreshInboxBadges(emp1)
+            assertTrue(badgesRes.isSuccess)
+            assertTrue(repo.backendMigrationPending.value)
+            assertEquals(1, callCount)
+
+            // 2. Consultas automáticas subsecuentes no saturan PostgREST (circuit-breaker activo)
+            val tasksRes = repo.refreshTasks(emp1)
+            val annRes = repo.refreshAnnouncements(emp1)
+            assertTrue(tasksRes.isSuccess)
+            assertTrue(annRes.isSuccess)
+            assertEquals(1, tasksRes.getOrThrow().size)
+            assertEquals(2, annRes.getOrThrow().size)
+            assertEquals("No debe repetir llamadas HTTP mientras backendMigrationPending = true", 1, callCount)
+
+            // 3. Cuando el backend ya tiene la migración y el usuario fuerza recarga, se recupera limpio
+            serveDeployedSchema = true
+            val recovered = repo.refreshInboxBadges(emp1, forceProbe = true)
+            assertTrue(recovered.isSuccess)
+            assertFalse(repo.backendMigrationPending.value)
+            assertEquals(3, recovered.getOrThrow().pendingTasks)
+            assertEquals(2, recovered.getOrThrow().unreadAnnouncements)
+            assertEquals(2, callCount)
+
+            cache.close()
+            context.deleteDatabase(dbName)
         }
     }
 

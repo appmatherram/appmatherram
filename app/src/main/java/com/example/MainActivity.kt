@@ -646,7 +646,7 @@ internal fun OperationalWorkspaceScaffold(
                             inboxBadges = inboxBadges,
                             onOpenTasks = { navController.navigate(Routes.TASKS) },
                             onOpenAnnouncements = { navController.navigate(Routes.ANNOUNCEMENTS) },
-                            onRefreshInbox = { resolvedTasksViewModel.syncOnLoginOrManualRefresh(account) },
+                            onRefreshInbox = { resolvedTasksViewModel.syncOnLoginOrManualRefresh(account, userInitiated = true) },
                         )
                     }
 

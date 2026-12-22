@@ -114,6 +114,7 @@ fun TasksScreen(
     val statusFilter by tasksViewModel.statusFilter.collectAsStateWithLifecycle()
     val dueFilter by tasksViewModel.dueFilter.collectAsStateWithLifecycle()
     val assigneeFilterUid by tasksViewModel.assigneeFilterUid.collectAsStateWithLifecycle()
+    val backendMigrationPending by tasksViewModel.backendMigrationPending.collectAsStateWithLifecycle()
 
     var selectedTask by remember { mutableStateOf<TaskItem?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -192,7 +193,7 @@ fun TasksScreen(
             onNavigateBack = onNavigateBack,
             actions = {
                 IconButton(
-                    onClick = { tasksViewModel.refreshTasks(account) },
+                    onClick = { tasksViewModel.refreshTasks(account, forceProbe = true) },
                     modifier = Modifier.testTag("tasks_refresh_button"),
                 ) {
                     Icon(
@@ -216,6 +217,23 @@ fun TasksScreen(
             },
         )
         ConnectivityBanner(isOnline = isOnline)
+        if (backendMigrationPending) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ext.statusReviewSurface)
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                    .testTag("tasks_migration_pending_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Text(
+                    text = "Modo local activo: falta aplicar la migración 202612220001 en Supabase para sincronizar tareas en la nube.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.statusReview,
+                )
+            }
+        }
 
         // Barra de filtros por estado
         Row(
