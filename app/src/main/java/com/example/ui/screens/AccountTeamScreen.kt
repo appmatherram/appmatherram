@@ -122,6 +122,9 @@ fun AccountTeamScreen(
     val isRecoveringOrphans by viewModel.isRecoveringOrphans.collectAsStateWithLifecycle()
     val orphanScanPreview by viewModel.orphanScanPreview.collectAsStateWithLifecycle()
     val lastOrphanRecoveryResult by viewModel.lastOrphanRecoveryResult.collectAsStateWithLifecycle()
+    val isCleaningEmptyFolders by viewModel.isCleaningEmptyFolders.collectAsStateWithLifecycle()
+    val emptyFolderScanPreview by viewModel.emptyFolderScanPreview.collectAsStateWithLifecycle()
+    val lastEmptyFolderCleanupResult by viewModel.lastEmptyFolderCleanupResult.collectAsStateWithLifecycle()
     val syncStatus by catalogViewModel?.catalogSyncStatus?.collectAsStateWithLifecycle()
         ?: remember { mutableStateOf(com.example.domain.model.CatalogSyncStatus()) }
     val migrationInspection by catalogViewModel?.migrationInspection?.collectAsStateWithLifecycle()
@@ -827,6 +830,30 @@ fun AccountTeamScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (orphanRes.pendingQueueCount > 0 || orphanRes.manualReviewCount > 0 || orphanRes.driveErrors.isNotEmpty()) ext.statusReview else ext.statusCorrect,
                                         modifier = Modifier.testTag("admin_orphan_recovery_status"),
+                                    )
+                                }
+                                MatherramSecondaryButton(
+                                    text = if (isCleaningEmptyFolders) "Analizando carpetas…" else "Limpiar carpetas vacías en Drive",
+                                    icon = Icons.Default.DeleteSweep,
+                                    enabled = isOnline && !isCleaningEmptyFolders,
+                                    onClick = { viewModel.scanEmptyDriveFolders() },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "admin_recover_empty_folders_button",
+                                )
+                                val folderRes = lastEmptyFolderCleanupResult
+                                if (folderRes != null) {
+                                    val manualFolderSuffix = if (folderRes.manualReviewCount > 0) {
+                                        " · Revisión manual: ${folderRes.manualReviewCount}"
+                                    } else ""
+                                    Text(
+                                        text = if (folderRes.dryRun) {
+                                            "Carpetas auditadas: 0 vacías eliminables · ${folderRes.occupiedOrTrashedCount} con contenido · ${folderRes.protectedCount} protegidas$manualFolderSuffix."
+                                        } else {
+                                            "Carpetas Drive: ${folderRes.foldersDeleted} eliminadas · ${folderRes.pendingFolderCount} pendientes · ${folderRes.foldersSkipped} omitidas$manualFolderSuffix."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (folderRes.pendingFolderCount > 0 || folderRes.manualReviewCount > 0 || folderRes.folderErrors.isNotEmpty()) ext.statusReview else ext.statusCorrect,
+                                        modifier = Modifier.testTag("admin_empty_folder_cleanup_status"),
                                     )
                                 }
                             }
@@ -1691,6 +1718,112 @@ fun AccountTeamScreen(
                 TextButton(
                     enabled = !isRecoveringOrphans,
                     onClick = { viewModel.dismissOrphanScanPreview() },
+                ) { Text("Cerrar") }
+            },
+        )
+    }
+
+    val folderPreview = emptyFolderScanPreview
+    if (folderPreview != null) {
+        var confirmEmptyFolderDelete by remember(folderPreview) { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!isCleaningEmptyFolders) viewModel.dismissEmptyFolderScanPreview() },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Vista previa · Carpetas vacías en Drive", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "Subcarpetas revisadas en Drive: ${folderPreview.scannedFolders}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Con archivos, subcarpetas o papelera (conservadas): ${folderPreview.occupiedOrTrashedCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.statusCorrect,
+                    )
+                    Text(
+                        text = "Protegidas (raíz MATHERRAM, principales u otra organización): ${folderPreview.protectedCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.statusCorrect,
+                    )
+                    Text(
+                        text = "Carpetas vacías verificadas de MATHERRAM: ${folderPreview.emptyFoldersFound}",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = ext.statusIncident,
+                    )
+                    if (folderPreview.emptyFolderPaths.isNotEmpty()) {
+                        Text(
+                            text = folderPreview.emptyFolderPaths.take(6).joinToString("\n") { "• $it" },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.textSecondary,
+                        )
+                    }
+                    if (folderPreview.manualReviewCount > 0) {
+                        HorizontalDivider(color = ext.divider)
+                        Text(
+                            text = "Revisión manual (compartidas o sin propiedad verificable): ${folderPreview.manualReviewCount}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ext.statusReview,
+                        )
+                        if (folderPreview.manualReviewPaths.isNotEmpty()) {
+                            Text(
+                                text = folderPreview.manualReviewPaths.take(6).joinToString("\n") { "• $it" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.textSecondary,
+                            )
+                        }
+                    }
+                    if (folderPreview.emptyFoldersFound > 0) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .clickable(enabled = !isCleaningEmptyFolders) {
+                                    confirmEmptyFolderDelete = !confirmEmptyFolderDelete
+                                }
+                                .padding(vertical = MatherramSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = confirmEmptyFolderDelete,
+                                onCheckedChange = if (!isCleaningEmptyFolders) {
+                                    { confirmEmptyFolderDelete = it }
+                                } else null,
+                                modifier = Modifier.testTag("empty_folder_delete_confirm_checkbox"),
+                            )
+                            Text(
+                                text = "Confirmo eliminar de abajo hacia arriba ${folderPreview.emptyFoldersFound} carpeta(s) vacía(s) tras reverificar contenido y papelera en Drive.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "No se eliminarán carpetas automáticamente. Las carpetas principales siempre se conservan.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.textSecondary,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isOnline && !isCleaningEmptyFolders && folderPreview.emptyFoldersFound > 0 && confirmEmptyFolderDelete,
+                    onClick = { viewModel.executeEmptyFolderCleanup(confirmedByAdmin = confirmEmptyFolderDelete) },
+                    modifier = Modifier.testTag("confirm_recover_empty_folders_button"),
+                ) {
+                    Text(
+                        text = if (isCleaningEmptyFolders) "Limpiando…" else "Eliminar carpetas vacías",
+                        color = ext.statusIncident,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isCleaningEmptyFolders,
+                    onClick = { viewModel.dismissEmptyFolderScanPreview() },
                 ) { Text("Cerrar") }
             },
         )

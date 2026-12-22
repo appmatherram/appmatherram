@@ -940,5 +940,333 @@ test("recover_orphans security: enforces verifiable ownership, manual review for
   assert.deepEqual(rollbackDeletions, ["gdrv_active_01"], "Only newly created non-deduplicated Drive uploads may be rolled back on failure");
 });
 
+test("Migration 202612210001, driveClient, drive-proxy, and Android enforce safe bottom-up empty folder cleanup and root preservation", () => {
+  const mig0008 = fs.readFileSync("supabase/migrations/202612210001_empty_drive_folder_cleanup.sql", "utf8");
+  const driveTs = fs.readFileSync("supabase/functions/_shared/driveClient.ts", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+  const edgeKt = fs.readFileSync("app/src/main/java/com/example/data/remote/GoogleDriveEdgeClient.kt", "utf8");
+  const teamKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/AccountTeamScreen.kt", "utf8");
+  const workerKt = fs.readFileSync("app/src/main/java/com/example/data/sync/OfflineSyncWorker.kt", "utf8");
+
+  // 1. Product catalog untouched and forward-only SQL migration
+  assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0008));
+  assert.ok(!/rm\.evidence_storage_path/i.test(mig0008));
+
+  // 2. Persistent queue table, deduplication index, and zero-trust RLS
+  assert.ok(mig0008.includes("CREATE TABLE IF NOT EXISTS public.drive_folder_deletion_queue"));
+  assert.ok(mig0008.includes("ALTER TABLE public.drive_folder_deletion_queue ENABLE ROW LEVEL SECURITY;"));
+  assert.ok(mig0008.includes("uq_drive_folder_queue_org_folder_active"));
+  assert.ok(mig0008.includes("FOR INSERT WITH CHECK (FALSE);"));
+  assert.ok(mig0008.includes("FOR UPDATE USING (FALSE) WITH CHECK (FALSE);"));
+  assert.ok(mig0008.includes("FOR DELETE USING (FALSE);"));
+  assert.ok(mig0008.includes("REVOKE ALL ON public.drive_folder_deletion_queue FROM PUBLIC, anon, authenticated;"));
+
+  // 3. Server-only RPC execution grants (service_role exclusively)
+  const serverOnlyFolderFns = [
+    "public.fn_is_drive_folder_referenced_in_db(TEXT, TEXT, TEXT)",
+    "public.fn_enqueue_drive_folder_cleanup(TEXT, JSONB, TEXT, TEXT, TEXT, UUID)",
+    "public.fn_claim_drive_folder_cleanup_batch(TEXT, TEXT[], INT, BOOLEAN, UUID)",
+    "public.fn_reverify_drive_folder_before_delete(TEXT, TEXT, TEXT, UUID)",
+    "public.fn_complete_drive_folder_cleanup_item(TEXT, BOOLEAN, TEXT, BOOLEAN, UUID)",
+    "public.fn_record_drive_folder_cleanup_audit(TEXT, UUID, TEXT, TEXT, TEXT, INT, INT, INT, JSONB)",
+    "public.fn_classify_empty_drive_folders(TEXT, JSONB, UUID, BOOLEAN, BOOLEAN, TEXT)",
+    "public.fn_collect_invoice_candidate_folders(TEXT, JSONB)",
+  ];
+  for (const sig of serverOnlyFolderFns) {
+    assert.ok(
+      mig0008.includes(`REVOKE ALL ON FUNCTION ${sig} FROM PUBLIC, anon, authenticated;`),
+      `${sig} must revoke execution from PUBLIC, anon, authenticated`,
+    );
+    assert.ok(
+      mig0008.includes(`GRANT EXECUTE ON FUNCTION ${sig} TO service_role;`),
+      `${sig} must restrict execution strictly to service_role`,
+    );
+  }
+
+  // 4. Protected root & main folders always preserved
+  for (const protectedPath of [
+    "MATHERRAM",
+    "MATHERRAM/Facturas",
+    "MATHERRAM/Evidencias",
+    "MATHERRAM/Reportes",
+    "MATHERRAM/Respaldos",
+  ]) {
+    assert.ok(mig0008.includes(`'${protectedPath}'`), `SQL must protect ${protectedPath}`);
+  }
+  assert.ok(driveTs.includes("isProtectedMatherramFolderPath"));
+  assert.ok(mig0008.includes("ORDER BY q.depth DESC, LENGTH(q.folder_path) DESC"));
+  assert.ok(mig0008.includes("DELETE FROM public.drive_folders_cache"));
+
+  // 5. Real Drive API check considers pagination (nextPageToken) AND trashed items
+  assert.ok(driveTs.includes("countDirectFolderChildrenAllPages"));
+  assert.ok(driveTs.includes("nextPageToken"));
+  assert.ok(driveTs.includes("trashedCount"));
+  assert.ok(driveTs.includes("inspectDriveFolderForSafeDeletion"));
+  assert.ok(driveTs.includes("listManagedEmptyFolderCandidatesForScan"));
+
+  // 6. Edge Function wires automatic post-file cleanup, deferred retry, and Admin preview action
+  assert.ok(proxyTs.includes("processDriveFolderCleanupQueue"));
+  assert.ok(proxyTs.includes("fn_reverify_drive_folder_before_delete"));
+  assert.ok(proxyTs.includes("fn_record_drive_folder_cleanup_audit"));
+  assert.ok(proxyTs.includes('action === "recover_empty_folders"'));
+  assert.ok(proxyTs.includes("foldersDeleted"));
+  assert.ok(proxyTs.includes("pendingFolderDeletions"));
+
+  // 7. Android UI enforces preview-first + confirmation checkbox and OfflineSyncWorker retries pending folders
+  assert.ok(edgeKt.includes("recoverEmptyDriveFolders"));
+  assert.ok(edgeKt.includes("require(dryRun || confirmDelete)"));
+  assert.ok(teamKt.includes("admin_recover_empty_folders_button"));
+  assert.ok(teamKt.includes("empty_folder_delete_confirm_checkbox"));
+  assert.ok(workerKt.includes("pendingFolderDeletions > 0 || res.pendingFolderQueueCount > 0"));
+});
+
+test("Empty Drive folder cleanup simulation verifies bottom-up order, pagination, trash, shared/foreign-org isolation, deferred retry, cache cleanup, and audit logs", () => {
+  // Pure in-memory simulation of Google Drive paginated listings, trashed items, cache, and folder deletion queue
+  const driveNodes = new Map([
+    ["fld_root", { id: "fld_root", name: "MATHERRAM", path: "MATHERRAM", depth: 0, parentId: null, mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram", kind: "MANAGED_ROOT" } }],
+    ["fld_facturas", { id: "fld_facturas", name: "Facturas", path: "MATHERRAM/Facturas", depth: 1, parentId: "fld_root", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram", kind: "MANAGED_ROOT" } }],
+    ["fld_evidencias", { id: "fld_evidencias", name: "Evidencias", path: "MATHERRAM/Evidencias", depth: 1, parentId: "fld_root", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram", kind: "MANAGED_ROOT" } }],
+    ["fld_reportes", { id: "fld_reportes", name: "Reportes", path: "MATHERRAM/Reportes", depth: 1, parentId: "fld_root", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram", kind: "MANAGED_ROOT" } }],
+    ["fld_respaldos", { id: "fld_respaldos", name: "Respaldos", path: "MATHERRAM/Respaldos", depth: 1, parentId: "fld_root", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram", kind: "MANAGED_ROOT" } }],
+
+    // Case A: Nested empty invoice chain -> entire branch Facturas/2026/12_Diciembre/PROV_A/F100 is empty after file delete
+    ["fld_2026", { id: "fld_2026", name: "2026", path: "MATHERRAM/Facturas/2026", depth: 2, parentId: "fld_facturas", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram" } }],
+    ["fld_dic", { id: "fld_dic", name: "12_Diciembre", path: "MATHERRAM/Facturas/2026/12_Diciembre", depth: 3, parentId: "fld_2026", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram" } }],
+    ["fld_prov_a", { id: "fld_prov_a", name: "PROV_A", path: "MATHERRAM/Facturas/2026/12_Diciembre/PROV_A", depth: 4, parentId: "fld_dic", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram" } }],
+    ["fld_inv_100", { id: "fld_inv_100", name: "F100", path: "MATHERRAM/Facturas/2026/12_Diciembre/PROV_A/F100", depth: 5, parentId: "fld_prov_a", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram" } }],
+
+    // Case B: Folder occupied via page 2 (active file in pagination)
+    ["fld_paginated_occ", { id: "fld_paginated_occ", name: "F200_PAGINADO", path: "MATHERRAM/Facturas/2026/12_Diciembre/PROV_B/F200", depth: 5, parentId: "fld_dic", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram" } }],
+    ["file_p1_placeholder_trashed", { id: "file_p1_placeholder_trashed", name: "old_note.txt", parentId: "fld_paginated_occ", mimeType: "text/plain", trashed: true, page: 1 }],
+    ["file_p2_active", { id: "file_p2_active", name: "factura_p2.pdf", parentId: "fld_paginated_occ", mimeType: "application/pdf", trashed: false, page: 2 }],
+
+    // Case C: Folder containing ONLY a trashed item -> MUST NOT be deleted (HTTP DELETE removes trashed children permanently)
+    ["fld_trashed_only", { id: "fld_trashed_only", name: "REC_TRASH", path: "MATHERRAM/Evidencias/2026/12_Diciembre/REC_TRASH", depth: 4, parentId: "fld_evidencias", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram" } }],
+    ["file_in_trash", { id: "file_in_trash", name: "evidencia_borrada.jpg", parentId: "fld_trashed_only", mimeType: "image/jpeg", trashed: true, page: 1 }],
+
+    // Case D: Shared folder -> MUST NOT be deleted
+    ["fld_shared", { id: "fld_shared", name: "COMPARTIDA", path: "MATHERRAM/Evidencias/2026/12_Diciembre/COMPARTIDA", depth: 4, parentId: "fld_evidencias", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: true, ownedByMe: false, appProperties: { app: "MATHERRAM", organization_id: "matherram" } }],
+
+    // Case E: Foreign organization folder -> MUST NEVER be deleted by matherram
+    ["fld_other_org", { id: "fld_other_org", name: "OTRA_ORG", path: "MATHERRAM/Facturas/2026/12_Diciembre/OTRA_ORG", depth: 4, parentId: "fld_dic", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "org_sucursal_norte" } }],
+
+    // Case F: Unproven ownership (no appProperties and no org cache match) -> manual review only
+    ["fld_unproven", { id: "fld_unproven", name: "MANUAL_SIN_TAG", path: "MATHERRAM/Facturas/2026/12_Diciembre/MANUAL_SIN_TAG", depth: 4, parentId: "fld_dic", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: {} }],
+
+    // Case G: Invoice folder with deferred file failure -> stays queued until file retry succeeds
+    ["fld_deferred", { id: "fld_deferred", name: "F300_RETRY", path: "MATHERRAM/Evidencias/2026/12_Diciembre/F300_RETRY", depth: 4, parentId: "fld_evidencias", mimeType: "application/vnd.google-apps.folder", trashed: false, shared: false, ownedByMe: true, appProperties: { app: "MATHERRAM", organization_id: "matherram" } }],
+    ["file_deferred", { id: "file_deferred", name: "foto_retry.jpg", parentId: "fld_deferred", mimeType: "image/jpeg", trashed: false, page: 1 }],
+  ]);
+
+  const driveFoldersCache = new Map([
+    ["fld_2026", { organization_id: "matherram", folder_path: "MATHERRAM/Facturas/2026" }],
+    ["fld_dic", { organization_id: "matherram", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre" }],
+    ["fld_prov_a", { organization_id: "matherram", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre/PROV_A" }],
+    ["fld_inv_100", { organization_id: "matherram", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre/PROV_A/F100" }],
+    ["fld_other_org", { organization_id: "org_sucursal_norte", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre/OTRA_ORG" }],
+    ["fld_deferred", { organization_id: "matherram", folder_path: "MATHERRAM/Evidencias/2026/12_Diciembre/F300_RETRY" }],
+  ]);
+
+  const driveFilesDb = [];
+  const fileDeletionQueue = [{ id: "ddq_deferred", organization_id: "matherram", source_invoice_id: "inv_300", drive_file_id: "file_deferred", status: "FAILED" }];
+  const folderDeletionQueue = [];
+  const auditLogs = [];
+
+  const isProtectedPath = (p) => {
+    const clean = (p || "").replace(/^\/+|\/+$/g, "");
+    if (!clean) return true;
+    const lower = clean.toLowerCase();
+    if (["matherram", "matherram/facturas", "matherram/evidencias", "matherram/reportes", "matherram/respaldos"].includes(lower)) return true;
+    const parts = clean.split("/");
+    return parts.length <= 2 || parts[0].toLowerCase() !== "matherram" || !["facturas", "evidencias"].includes(parts[1].toLowerCase());
+  };
+
+  // Simulate paginated Drive listing returning page 1 and page 2 (including trashed items)
+  function countChildrenPaginated(folderId) {
+    let activeCount = 0;
+    let trashedCount = 0;
+    let page = 1;
+    while (true) {
+      const pageItems = [...driveNodes.values()].filter((n) => n.parentId === folderId && (n.page ?? 1) === page);
+      for (const item of pageItems) {
+        if (item.trashed) trashedCount++;
+        else activeCount++;
+      }
+      const hasMore = [...driveNodes.values()].some((n) => n.parentId === folderId && (n.page ?? 1) > page);
+      if (!hasMore) break;
+      page++;
+    }
+    return { activeCount, trashedCount };
+  }
+
+  function processFolderQueue(orgId, { simulateNetworkErrorOnce = false } = {}) {
+    // Deepest-first order matches fn_claim_drive_folder_cleanup_batch
+    const batch = folderDeletionQueue
+      .filter((q) => q.organization_id === orgId && ["PENDING", "FAILED"].includes(q.status))
+      .sort((a, b) => b.depth - a.depth || b.folder_path.length - a.folder_path.length);
+
+    let deleted = 0;
+    let skipped = 0;
+    let pending = 0;
+    const deletedPaths = [];
+    let networkFailed = false;
+
+    for (const q of batch) {
+      if (simulateNetworkErrorOnce && !networkFailed) {
+        networkFailed = true;
+        q.status = "FAILED";
+        q.last_error = "Timeout temporal con Google Drive API";
+        pending++;
+        continue;
+      }
+
+      if (isProtectedPath(q.folder_path) || q.depth < 2) {
+        q.status = "SKIPPED";
+        q.last_error = "Carpeta raíz o principal protegida";
+        skipped++;
+        continue;
+      }
+      if (q.source_invoice_id && fileDeletionQueue.some((f) => f.source_invoice_id === q.source_invoice_id && f.status !== "COMPLETED")) {
+        q.status = "FAILED";
+        q.last_error = "En espera de borrado físico de archivos";
+        pending++;
+        continue;
+      }
+
+      const node = driveNodes.get(q.drive_folder_id);
+      if (!node || node.trashed) {
+        q.status = "COMPLETED";
+        driveFoldersCache.delete(q.drive_folder_id);
+        skipped++;
+        continue;
+      }
+      if (node.shared || !node.ownedByMe) {
+        q.status = "SKIPPED";
+        q.last_error = "Carpeta compartida o sin propiedad exclusiva";
+        skipped++;
+        continue;
+      }
+      const appOrg = node.appProperties?.organization_id ?? null;
+      const cacheOrg = driveFoldersCache.get(q.drive_folder_id)?.organization_id ?? null;
+      if ((appOrg && appOrg !== orgId) || (cacheOrg && cacheOrg !== orgId)) {
+        q.status = "SKIPPED";
+        q.last_error = "Pertenece a otra organización";
+        skipped++;
+        continue;
+      }
+      const verifiedOwnership =
+        (node.appProperties?.app === "MATHERRAM" && appOrg === orgId) ||
+        cacheOrg === orgId;
+      if (!verifiedOwnership) {
+        q.status = "SKIPPED";
+        q.last_error = "Pertenencia no verificable; revisión manual";
+        skipped++;
+        continue;
+      }
+      if (driveFilesDb.some((df) => df.drive_folder_id === q.drive_folder_id)) {
+        q.status = "SKIPPED";
+        q.last_error = "Referencia activa en Supabase";
+        skipped++;
+        continue;
+      }
+
+      const { activeCount, trashedCount } = countChildrenPaginated(q.drive_folder_id);
+      if (activeCount > 0 || trashedCount > 0) {
+        q.status = "SKIPPED";
+        q.last_error = `No vacía (activos=${activeCount}, papelera=${trashedCount})`;
+        skipped++;
+        continue;
+      }
+
+      // Confirmed empty bottom-up deletion + purge cache
+      driveNodes.delete(q.drive_folder_id);
+      driveFoldersCache.delete(q.drive_folder_id);
+      q.status = "COMPLETED";
+      deleted++;
+      deletedPaths.push(q.folder_path);
+    }
+
+    const totalPendingInQueue = folderDeletionQueue.filter(
+      (q) => q.organization_id === orgId && ["PENDING", "FAILED", "IN_PROGRESS"].includes(q.status),
+    ).length;
+
+    auditLogs.push({
+      action: "DRIVE_EMPTY_FOLDERS_CLEANUP",
+      deleted,
+      pending: totalPendingInQueue,
+      skipped,
+      deletedPaths,
+    });
+    return { deleted, skipped, pending: totalPendingInQueue, deletedPaths };
+  }
+
+  // Enqueue F100 -> PROV_A -> 12_Diciembre -> 2026 + protected Facturas + occupied/trashed/shared/other-org/unproven + deferred
+  const enqueueOrder = [
+    { drive_folder_id: "fld_facturas", folder_path: "MATHERRAM/Facturas", depth: 1 },
+    { drive_folder_id: "fld_reportes", folder_path: "MATHERRAM/Reportes", depth: 1 },
+    { drive_folder_id: "fld_respaldos", folder_path: "MATHERRAM/Respaldos", depth: 1 },
+    { drive_folder_id: "fld_2026", folder_path: "MATHERRAM/Facturas/2026", depth: 2 },
+    { drive_folder_id: "fld_dic", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre", depth: 3 },
+    { drive_folder_id: "fld_prov_a", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre/PROV_A", depth: 4 },
+    { drive_folder_id: "fld_inv_100", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre/PROV_A/F100", depth: 5 },
+    { drive_folder_id: "fld_paginated_occ", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre/PROV_B/F200", depth: 5 },
+    { drive_folder_id: "fld_trashed_only", folder_path: "MATHERRAM/Evidencias/2026/12_Diciembre/REC_TRASH", depth: 4 },
+    { drive_folder_id: "fld_shared", folder_path: "MATHERRAM/Evidencias/2026/12_Diciembre/COMPARTIDA", depth: 4 },
+    { drive_folder_id: "fld_other_org", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre/OTRA_ORG", depth: 4 },
+    { drive_folder_id: "fld_unproven", folder_path: "MATHERRAM/Facturas/2026/12_Diciembre/MANUAL_SIN_TAG", depth: 4 },
+    { drive_folder_id: "fld_deferred", folder_path: "MATHERRAM/Evidencias/2026/12_Diciembre/F300_RETRY", depth: 4, source_invoice_id: "inv_300" },
+  ];
+  for (const item of enqueueOrder) {
+    folderDeletionQueue.push({
+      id: `dfq_${item.drive_folder_id}`,
+      organization_id: "matherram",
+      status: "PENDING",
+      ...item,
+    });
+  }
+
+  // First pass: F100 & PROV_A empty (deepest-first), fld_dic has sibling folders (F200, OTRA_ORG, MANUAL_SIN_TAG) so stays alive,
+  // F200 has active file on page 2, REC_TRASH has trashed file, COMPARTIDA is shared, OTRA_ORG is cross-org,
+  // MANUAL_SIN_TAG lacks verifiable ownership, and F300_RETRY waits on pending file deletion.
+  const pass1 = processFolderQueue("matherram");
+  assert.deepEqual(pass1.deletedPaths, [
+    "MATHERRAM/Facturas/2026/12_Diciembre/PROV_A/F100",
+    "MATHERRAM/Facturas/2026/12_Diciembre/PROV_A",
+  ], "Bottom-up order must delete invoice folder first and then its now-empty supplier parent");
+  assert.equal(pass1.deleted, 2);
+  assert.equal(pass1.pending, 1, "Deferred folder must stay PENDING/FAILED while its source file is pending");
+  assert.equal(driveFoldersCache.has("fld_inv_100"), false, "Deleted folder must be purged from cache");
+  assert.equal(driveFoldersCache.has("fld_prov_a"), false, "Deleted parent folder must be purged from cache");
+
+  // Protected roots & main folders must ALWAYS remain intact
+  for (const keepId of ["fld_root", "fld_facturas", "fld_evidencias", "fld_reportes", "fld_respaldos"]) {
+    assert.equal(driveNodes.has(keepId), true, `Protected folder ${keepId} must never be deleted`);
+  }
+  // Occupied (page 2), trashed-only, shared, foreign-org, unproven, and parent with siblings must remain intact
+  for (const keepId of ["fld_dic", "fld_2026", "fld_paginated_occ", "fld_trashed_only", "fld_shared", "fld_other_org", "fld_unproven"]) {
+    assert.equal(driveNodes.has(keepId), true, `Unsafe/non-empty folder ${keepId} must never be deleted`);
+  }
+
+  // Second pass: source file deletes physically, but network fails once on folder delete -> stays queued for retry
+  driveNodes.delete("file_deferred");
+  fileDeletionQueue[0].status = "COMPLETED";
+  const pass2 = processFolderQueue("matherram", { simulateNetworkErrorOnce: true });
+  assert.equal(pass2.deleted, 0);
+  assert.equal(pass2.pending, 1);
+  assert.equal(driveNodes.has("fld_deferred"), true);
+
+  // Third pass: retry succeeds once Drive connection recovers
+  const pass3 = processFolderQueue("matherram");
+  assert.equal(pass3.deleted, 1);
+  assert.equal(pass3.pending, 0);
+  assert.deepEqual(pass3.deletedPaths, ["MATHERRAM/Evidencias/2026/12_Diciembre/F300_RETRY"]);
+  assert.equal(driveNodes.has("fld_deferred"), false);
+  assert.equal(driveFoldersCache.has("fld_deferred"), false);
+  assert.equal(auditLogs.length, 3);
+  assert.equal(auditLogs[2].deleted, 1);
+  assert.equal(auditLogs[2].pending, 0);
+});
+
+
 
 

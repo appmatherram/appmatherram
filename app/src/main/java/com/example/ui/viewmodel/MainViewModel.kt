@@ -19,6 +19,7 @@ import com.example.data.local.NetworkMonitor
 import com.example.data.local.PreviewSeedData
 import com.example.data.local.UserLocalPreferences
 import com.example.data.media.EvidencePhotoManager
+import com.example.data.remote.EmptyFolderCleanupResult
 import com.example.data.remote.OrphanRecoveryResult
 import com.example.data.remote.ServerDriveDeletionItem
 import com.example.data.remote.SupabaseConfig
@@ -159,6 +160,8 @@ data class DeletionFeedbackSummary(
     val physicalDeletionComplete: Boolean = true,
     val queuedOffline: Boolean = false,
     val warningMessage: String? = null,
+    val foldersDeleted: Int = 0,
+    val pendingFolderQueueCount: Int = 0,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -278,6 +281,15 @@ class MainViewModel(
 
     private val _lastOrphanRecoveryResult = MutableStateFlow<OrphanRecoveryResult?>(null)
     val lastOrphanRecoveryResult: StateFlow<OrphanRecoveryResult?> = _lastOrphanRecoveryResult.asStateFlow()
+
+    private val _isCleaningEmptyFolders = MutableStateFlow(false)
+    val isCleaningEmptyFolders: StateFlow<Boolean> = _isCleaningEmptyFolders.asStateFlow()
+
+    private val _emptyFolderScanPreview = MutableStateFlow<EmptyFolderCleanupResult?>(null)
+    val emptyFolderScanPreview: StateFlow<EmptyFolderCleanupResult?> = _emptyFolderScanPreview.asStateFlow()
+
+    private val _lastEmptyFolderCleanupResult = MutableStateFlow<EmptyFolderCleanupResult?>(null)
+    val lastEmptyFolderCleanupResult: StateFlow<EmptyFolderCleanupResult?> = _lastEmptyFolderCleanupResult.asStateFlow()
 
     val pendingSyncOpsForActiveInvoice: StateFlow<Int> = combine(
         _activeInvoiceId,
@@ -690,23 +702,29 @@ class MainViewModel(
                 }
                 operationsRepository.retryPendingDriveDeletions(actor, force = true).fold(
                     onSuccess = { res ->
-                        val firstErr = res.driveErrors.firstOrNull()
+                        val firstErr = (res.driveErrors + res.folderErrors).firstOrNull()
+                        val totalFoldersPending = maxOf(res.pendingFolderDeletions, res.pendingFolderCount)
                         _lastDeletionError.value = firstErr
                         _lastDeletionSummary.value = DeletionFeedbackSummary(
                             folio = "Reintento Drive",
                             driveFilesDeleted = res.driveFilesDeleted,
                             pendingQueueCount = res.pendingCount,
-                            physicalDeletionComplete = res.pendingCount == 0 && res.driveErrors.isEmpty(),
+                            physicalDeletionComplete = res.pendingCount == 0 && res.driveErrors.isEmpty() && totalFoldersPending == 0 && res.folderErrors.isEmpty(),
                             warningMessage = firstErr,
+                            foldersDeleted = res.foldersDeleted,
+                            pendingFolderQueueCount = totalFoldersPending,
                         )
+                        val folderSuffix = if (res.foldersDeleted > 0 || totalFoldersPending > 0) {
+                            " · Carpetas: ${res.foldersDeleted} eliminadas, $totalFoldersPending pendientes"
+                        } else ""
                         val msg = when {
-                            res.driveFilesDeleted > 0 && res.pendingCount == 0 ->
-                                "Eliminados de Drive: ${res.driveFilesDeleted} · Pendientes: 0."
+                            (res.driveFilesDeleted > 0 || res.foldersDeleted > 0) && res.pendingCount == 0 ->
+                                "Eliminados de Drive: ${res.driveFilesDeleted}$folderSuffix · Pendientes: 0."
                             res.pendingCount > 0 ->
-                                "Eliminados de Drive: ${res.driveFilesDeleted} · Pendientes: ${res.pendingCount}${if (firstErr != null) " ($firstErr)" else ""}."
+                                "Eliminados de Drive: ${res.driveFilesDeleted}$folderSuffix · Pendientes: ${res.pendingCount}${if (firstErr != null) " ($firstErr)" else ""}."
                             localOps.isNotEmpty() ->
                                 "Reintento de eliminaciones en cola iniciado."
-                            else -> "No hay archivos pendientes por eliminar."
+                            else -> "No hay archivos ni carpetas pendientes por eliminar."
                         }
                         showMessage(msg)
                         refreshPendingServerDriveDeletions()
@@ -825,6 +843,103 @@ class MainViewModel(
                 )
             } finally {
                 _isRecoveringOrphans.value = false
+            }
+        }
+    }
+
+    fun dismissEmptyFolderScanPreview() {
+        _emptyFolderScanPreview.value = null
+    }
+
+    fun scanEmptyDriveFolders() {
+        if (isPreviewMode || _isCleaningEmptyFolders.value) return
+        val actor = currentAccount.value ?: return
+        if (!actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
+            showMessage("Solo el Administrador puede analizar carpetas vacías en Google Drive.")
+            return
+        }
+        if (!isOnline.value) {
+            showMessage("Se requiere conexión con el servidor para analizar carpetas en Google Drive.")
+            return
+        }
+        viewModelScope.launch {
+            _isCleaningEmptyFolders.value = true
+            try {
+                operationsRepository.recoverEmptyDriveFolders(
+                    actor = actor,
+                    dryRun = true,
+                    confirmDelete = false,
+                    reason = "Auditoría administrativa de carpetas vacías de MATHERRAM",
+                ).fold(
+                    onSuccess = { preview ->
+                        _emptyFolderScanPreview.value = preview
+                        if (!preview.driveConfigured) {
+                            showMessage("Google Drive no está configurado en el servidor.")
+                        } else if (preview.emptyFoldersFound == 0 && preview.manualReviewCount == 0) {
+                            _lastEmptyFolderCleanupResult.value = preview
+                            _emptyFolderScanPreview.value = null
+                            showMessage("Sin carpetas vacías por eliminar (${preview.occupiedOrTrashedCount} con contenido · ${preview.protectedCount} protegidas).")
+                        }
+                    },
+                    onFailure = { err ->
+                        showMessage(toUserFacingErrorMessage(err, "No se pudo analizar carpetas vacías en Google Drive."))
+                    },
+                )
+            } finally {
+                _isCleaningEmptyFolders.value = false
+            }
+        }
+    }
+
+    fun executeEmptyFolderCleanup(
+        confirmedByAdmin: Boolean = true,
+        reason: String = "Limpieza administrativa de carpetas vacías antiguas de MATHERRAM",
+    ) {
+        if (isPreviewMode || _isCleaningEmptyFolders.value) return
+        val actor = currentAccount.value ?: return
+        if (!actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
+            showMessage("Solo el Administrador puede eliminar carpetas vacías en Google Drive.")
+            return
+        }
+        val preview = _emptyFolderScanPreview.value
+        if (!confirmedByAdmin || preview == null || preview.emptyFoldersFound <= 0) {
+            showMessage("Primero revisa la vista previa y confirma explícitamente las carpetas vacías a eliminar.")
+            return
+        }
+        if (!isOnline.value) {
+            showMessage("Se requiere conexión con el servidor para limpiar carpetas vacías.")
+            return
+        }
+        viewModelScope.launch {
+            _isCleaningEmptyFolders.value = true
+            try {
+                operationsRepository.recoverEmptyDriveFolders(
+                    actor = actor,
+                    dryRun = false,
+                    confirmDelete = true,
+                    reason = reason.trim().ifBlank { "Limpieza administrativa de carpetas vacías antiguas de MATHERRAM" },
+                ).fold(
+                    onSuccess = { res ->
+                        _emptyFolderScanPreview.value = null
+                        _lastEmptyFolderCleanupResult.value = res
+                        val manualPart = if (res.manualReviewCount > 0) {
+                            " · Revisión manual: ${res.manualReviewCount}"
+                        } else ""
+                        val msg = if (res.pendingFolderCount > 0 || res.folderErrors.isNotEmpty()) {
+                            "Carpetas vacías · Eliminadas: ${res.foldersDeleted} · Pendientes: ${res.pendingFolderCount} · Omitidas: ${res.foldersSkipped}$manualPart."
+                        } else {
+                            "Carpetas limpiadas: ${res.foldersDeleted} · Omitidas: ${res.foldersSkipped} · Pendientes: 0$manualPart."
+                        }
+                        showMessage(msg)
+                        refreshPendingServerDriveDeletions()
+                        loadSystemHealthMetrics(force = true)
+                    },
+                    onFailure = { err ->
+                        showMessage(toUserFacingErrorMessage(err, "No se pudo completar la limpieza de carpetas vacías."))
+                    },
+                )
+            } finally {
+                _isCleaningEmptyFolders.value = false
             }
         }
     }
@@ -3127,8 +3242,9 @@ class MainViewModel(
                             onResult(true)
                         } else {
                             if (_activeInvoiceId.value == invoiceId) _activeInvoiceId.value = null
-                            val firstErr = res.driveErrors.firstOrNull()
+                            val firstErr = (res.driveErrors + res.folderErrors).firstOrNull()
                             val hasUnlinked = res.unlinkedDocuments.isNotEmpty()
+                            val pendingFolders = maxOf(res.pendingFolderDeletions, res.pendingFolderQueueCount)
                             val complete = res.physicalDeletionComplete && !hasUnlinked && res.pendingQueueCount == 0 && res.driveErrors.isEmpty()
                             val warnMsg = when {
                                 hasUnlinked -> "Sin vínculo real en Drive: ${res.unlinkedDocuments.joinToString("; ")}"
@@ -3145,12 +3261,17 @@ class MainViewModel(
                                 unlinkedDocuments = res.unlinkedDocuments,
                                 physicalDeletionComplete = complete,
                                 warningMessage = warnMsg,
+                                foldersDeleted = res.foldersDeleted,
+                                pendingFolderQueueCount = pendingFolders,
                             )
                             val msg = buildString {
                                 append("Factura $folioLabel eliminada de Supabase · Drive eliminados: ${res.driveFilesDeleted} · Pendientes: ${res.pendingQueueCount}")
+                                if (res.foldersDeleted > 0 || pendingFolders > 0) {
+                                    append(" · Carpetas vacías: ${res.foldersDeleted} eliminadas, $pendingFolders pendientes")
+                                }
                                 if (hasUnlinked) {
                                     append(" · AVISO: faltó vínculo con Drive (${res.unlinkedDocuments.size})")
-                                } else if (!complete && firstErr != null) {
+                                } else if (firstErr != null) {
                                     append(" ($firstErr)")
                                 }
                             }
@@ -3233,8 +3354,9 @@ class MainViewModel(
                             if (_activeInvoiceId.value == invoice.id) {
                                 _activeInvoiceId.value = null
                             }
-                            val firstErr = res.driveErrors.firstOrNull()
+                            val firstErr = (res.driveErrors + res.folderErrors).firstOrNull()
                             val hasUnlinked = res.unlinkedDocuments.isNotEmpty()
+                            val pendingFolders = maxOf(res.pendingFolderDeletions, res.pendingFolderQueueCount)
                             val complete = res.physicalDeletionComplete && !hasUnlinked && res.pendingQueueCount == 0 && res.driveErrors.isEmpty()
                             val warnMsg = when {
                                 hasUnlinked -> "Sin vínculo real en Drive: ${res.unlinkedDocuments.joinToString("; ")}"
@@ -3251,12 +3373,17 @@ class MainViewModel(
                                 unlinkedDocuments = res.unlinkedDocuments,
                                 physicalDeletionComplete = complete,
                                 warningMessage = warnMsg,
+                                foldersDeleted = res.foldersDeleted,
+                                pendingFolderQueueCount = pendingFolders,
                             )
                             val msg = buildString {
                                 append("Recepción $folioLabel eliminada de Supabase · Drive eliminados: ${res.driveFilesDeleted} · Pendientes: ${res.pendingQueueCount}")
+                                if (res.foldersDeleted > 0 || pendingFolders > 0) {
+                                    append(" · Carpetas vacías: ${res.foldersDeleted} eliminadas, $pendingFolders pendientes")
+                                }
                                 if (hasUnlinked) {
                                     append(" · AVISO: faltó vínculo con Drive (${res.unlinkedDocuments.size})")
-                                } else if (!complete && firstErr != null) {
+                                } else if (firstErr != null) {
                                     append(" ($firstErr)")
                                 }
                             }

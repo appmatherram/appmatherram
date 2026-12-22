@@ -146,7 +146,11 @@ class OfflineSyncWorker(
                         ).getOrThrow()
                         cache.clearInvoiceLocalArtifacts(op.invoiceId, res.storagePathsDeleted)
                         cache.markPendingSyncSuccess(op.operationId)
-                        if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                        if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty() ||
+                            res.pendingFolderDeletions > 0 || res.pendingFolderQueueCount > 0 || res.folderErrors.isNotEmpty()
+                        ) {
+                            val firstErr = (res.driveErrors + res.folderErrors).firstOrNull()
+                            val totalPending = res.pendingQueueCount + res.pendingFolderQueueCount
                             cache.enqueueDeletionSyncOp(
                                 PendingSyncOp(
                                     operationId = "retry_drive_deletions",
@@ -155,7 +159,7 @@ class OfflineSyncWorker(
                                     opType = SyncOpType.RETRY_DRIVE_DELETIONS,
                                     payloadJson = JSONObject().put("sourceFolio", res.folio).toString(),
                                     status = SyncOpStatus.FAILED,
-                                    lastError = res.driveErrors.firstOrNull(),
+                                    lastError = firstErr ?: "$totalPending elemento(s) pendientes por limpiar en Google Drive",
                                     nextRetryAtMs = System.currentTimeMillis() + computeBackoffMs(0),
                                 ),
                             )
@@ -173,7 +177,11 @@ class OfflineSyncWorker(
                         ).getOrThrow()
                         cache.clearInvoiceLocalArtifacts(op.invoiceId, res.storagePathsDeleted)
                         cache.markPendingSyncSuccess(op.operationId)
-                        if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                        if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty() ||
+                            res.pendingFolderDeletions > 0 || res.pendingFolderQueueCount > 0 || res.folderErrors.isNotEmpty()
+                        ) {
+                            val firstErr = (res.driveErrors + res.folderErrors).firstOrNull()
+                            val totalPending = res.pendingQueueCount + res.pendingFolderQueueCount
                             cache.enqueueDeletionSyncOp(
                                 PendingSyncOp(
                                     operationId = "retry_drive_deletions",
@@ -182,7 +190,7 @@ class OfflineSyncWorker(
                                     opType = SyncOpType.RETRY_DRIVE_DELETIONS,
                                     payloadJson = JSONObject().put("sourceFolio", res.folio).toString(),
                                     status = SyncOpStatus.FAILED,
-                                    lastError = res.driveErrors.firstOrNull(),
+                                    lastError = firstErr ?: "$totalPending elemento(s) pendientes por limpiar en Google Drive",
                                     nextRetryAtMs = System.currentTimeMillis() + computeBackoffMs(0),
                                 ),
                             )
@@ -192,11 +200,13 @@ class OfflineSyncWorker(
 
                     SyncOpType.RETRY_DRIVE_DELETIONS -> {
                         val res = driveClient.retryDriveDeletions(force = false).getOrThrow()
-                        if (res.pendingCount == 0 && res.driveErrors.isEmpty()) {
+                        if (res.pendingCount == 0 && res.driveErrors.isEmpty() &&
+                            res.pendingFolderCount == 0 && res.folderErrors.isEmpty()
+                        ) {
                             cache.markPendingSyncSuccess(op.operationId)
                         } else {
-                            val errMsg = res.driveErrors.firstOrNull()
-                                ?: "${res.pendingCount} archivo(s) pendientes por eliminar en Google Drive"
+                            val errMsg = (res.driveErrors + res.folderErrors).firstOrNull()
+                                ?: "${res.pendingCount + res.pendingFolderCount} elemento(s) pendientes por eliminar en Google Drive"
                             val backoffMs = computeBackoffMs(op.retryCount)
                             cache.markPendingSyncRetry(
                                 op.operationId,

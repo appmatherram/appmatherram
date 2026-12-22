@@ -4,6 +4,35 @@ const GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DRIVE_API_BASE = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3";
 
+const PROTECTED_ROOT_FOLDER_SEGMENTS = new Set([
+  "matherram",
+  "facturas",
+  "evidencias",
+  "reportes",
+  "respaldos",
+]);
+
+export function isProtectedMatherramFolderPath(folderPath: string): boolean {
+  const clean = folderPath.trim().replace(/^\/+|\/+$/g, "");
+  if (!clean) return true;
+  const lower = clean.toLowerCase();
+  if (
+    lower === "matherram" ||
+    lower === "matherram/facturas" ||
+    lower === "matherram/evidencias" ||
+    lower === "matherram/reportes" ||
+    lower === "matherram/respaldos"
+  ) {
+    return true;
+  }
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length <= 2) return true;
+  const root = parts[0]?.toLowerCase() ?? "";
+  const section = parts[1]?.toLowerCase() ?? "";
+  if (root !== "matherram") return true;
+  return section !== "facturas" && section !== "evidencias";
+}
+
 let cachedAccessToken = "";
 let cachedTokenExpiresAtMs = 0;
 
@@ -109,7 +138,7 @@ async function findDriveFolder(accessToken: string, name: string, parentId?: str
   if (parentId) {
     qParts.push(`'${parentId}' in parents`);
   }
-  const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(qParts.join(" and "))}&fields=files(id,name)&pageSize=5`;
+  const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(qParts.join(" and "))}&fields=files(id,name)&includeItemsFromAllDrives=false&supportsAllDrives=false&pageSize=5`;
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
@@ -120,13 +149,21 @@ async function findDriveFolder(accessToken: string, name: string, parentId?: str
   return data.files?.[0]?.id ?? null;
 }
 
-async function createDriveFolder(accessToken: string, name: string, parentId?: string): Promise<string> {
+async function createDriveFolder(
+  accessToken: string,
+  name: string,
+  parentId?: string,
+  appProperties?: Record<string, string>,
+): Promise<string> {
   const metadata: Record<string, unknown> = {
     name,
     mimeType: "application/vnd.google-apps.folder",
   };
   if (parentId) {
     metadata.parents = [parentId];
+  }
+  if (appProperties && Object.keys(appProperties).length > 0) {
+    metadata.appProperties = appProperties;
   }
   const res = await fetch(`${DRIVE_API_BASE}/files?fields=id`, {
     method: "POST",
@@ -195,7 +232,11 @@ export async function ensureDriveFolderHierarchy(
 
     let folderId = await findDriveFolder(accessToken, seg, currentParentId);
     if (!folderId) {
-      folderId = await createDriveFolder(accessToken, seg, currentParentId);
+      folderId = await createDriveFolder(accessToken, seg, currentParentId, {
+        app: "MATHERRAM",
+        organization_id: organizationId,
+        kind: PROTECTED_ROOT_FOLDER_SEGMENTS.has(seg.toLowerCase()) ? "MANAGED_ROOT" : "MANAGED_FOLDER",
+      });
     }
 
     await adminClient.from("drive_folders_cache").upsert({
@@ -305,6 +346,12 @@ export async function deletePrivateFileFromDrive(driveFileId: string): Promise<{
   return { deleted: true, notFound: false };
 }
 
+export async function deletePrivateEmptyFolderFromDrive(
+  driveFolderId: string,
+): Promise<{ deleted: boolean; notFound: boolean }> {
+  return await deletePrivateFileFromDrive(driveFolderId);
+}
+
 export async function verifyPrivateFileExistsInDrive(driveFileId: string): Promise<{
   exists: boolean;
   trashed: boolean;
@@ -333,6 +380,269 @@ export async function verifyPrivateFileExistsInDrive(driveFileId: string): Promi
   };
 }
 
+export async function getFileParentIdsFromDrive(driveFileId: string): Promise<string[]> {
+  if (!isDriveOAuthConfigured()) return [];
+  try {
+    const accessToken = await getDriveAccessToken();
+    const res = await fetch(
+      `${DRIVE_API_BASE}/files/${encodeURIComponent(driveFileId)}?fields=parents&supportsAllDrives=false`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    if (!res.ok) return [];
+    const json = await res.json();
+    return Array.isArray(json.parents)
+      ? json.parents.map((p: unknown) => String(p ?? "").trim()).filter(Boolean)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+type DriveItemMetadata = {
+  id: string;
+  name: string;
+  mimeType: string;
+  trashed: boolean;
+  shared: boolean;
+  ownedByMe: boolean;
+  appProperties: Record<string, string>;
+  parents: string[];
+};
+
+function sanitizeAppProps(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string" && v.trim()) {
+      out[k.trim()] = v.trim();
+    }
+  }
+  return out;
+}
+
+async function fetchDriveItemMetadata(
+  accessToken: string,
+  itemId: string,
+): Promise<DriveItemMetadata | null> {
+  const res = await fetch(
+    `${DRIVE_API_BASE}/files/${encodeURIComponent(itemId)}?fields=id,name,mimeType,trashed,shared,ownedByMe,appProperties,parents&supportsAllDrives=false`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  );
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const t = await res.text();
+    throw new Error(`Drive metadata failed (${res.status}): ${t.slice(0, 180)}`);
+  }
+  const json = await res.json();
+  return {
+    id: String(json.id ?? itemId),
+    name: String(json.name ?? ""),
+    mimeType: String(json.mimeType ?? ""),
+    trashed: Boolean(json.trashed ?? false),
+    shared: Boolean(json.shared ?? false),
+    ownedByMe: json.ownedByMe === undefined ? true : Boolean(json.ownedByMe),
+    appProperties: sanitizeAppProps(json.appProperties),
+    parents: Array.isArray(json.parents) ? json.parents.map((p: unknown) => String(p ?? "")).filter(Boolean) : [],
+  };
+}
+
+async function countDirectFolderChildrenAllPages(
+  accessToken: string,
+  folderId: string,
+): Promise<{ activeCount: number; trashedCount: number; subfolderCount: number }> {
+  let pageToken = "";
+  let activeCount = 0;
+  let trashedCount = 0;
+  let subfolderCount = 0;
+
+  do {
+    const params = new URLSearchParams({
+      q: `'${folderId}' in parents`,
+      fields: "nextPageToken,files(id,mimeType,trashed)",
+      includeItemsFromAllDrives: "false",
+      supportsAllDrives: "false",
+      pageSize: "100",
+    });
+    if (pageToken) {
+      params.set("pageToken", pageToken);
+    }
+    const res = await fetch(`${DRIVE_API_BASE}/files?${params.toString()}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) {
+      const t = await res.text();
+      throw new Error(`Drive folder children check failed (${res.status}): ${t.slice(0, 180)}`);
+    }
+    const json = await res.json();
+    const files = Array.isArray(json.files) ? json.files : [];
+    for (const child of files) {
+      const isTrashed = Boolean(child.trashed ?? false);
+      if (isTrashed) {
+        trashedCount++;
+      } else {
+        activeCount++;
+        if (child.mimeType === "application/vnd.google-apps.folder") {
+          subfolderCount++;
+        }
+      }
+    }
+    pageToken = typeof json.nextPageToken === "string" ? json.nextPageToken : "";
+  } while (pageToken);
+
+  return { activeCount, trashedCount, subfolderCount };
+}
+
+export async function resolveDriveFolderAncestryInMatherram(
+  accessToken: string,
+  folderId: string,
+): Promise<{
+  verifiedInMatherram: boolean;
+  resolvedPath: string;
+  depth: number;
+  parentIdsChain: string[];
+}> {
+  const explicitRootId = (Deno.env.get("DRIVE_ROOT_FOLDER_ID") ?? "").trim();
+  const rootId = explicitRootId || (await findDriveFolder(accessToken, "MATHERRAM")) || "";
+  const segments: string[] = [];
+  const parentIdsChain: string[] = [];
+  const visited = new Set<string>();
+  let cursor: string | undefined = folderId;
+
+  for (let step = 0; step < 10 && cursor; step++) {
+    if (visited.has(cursor)) break;
+    visited.add(cursor);
+    const meta = await fetchDriveItemMetadata(accessToken, cursor);
+    if (!meta || meta.mimeType !== "application/vnd.google-apps.folder" || meta.trashed) {
+      return { verifiedInMatherram: false, resolvedPath: "", depth: 0, parentIdsChain };
+    }
+    segments.unshift(meta.name);
+    if (cursor === rootId || (meta.name === "MATHERRAM" && !rootId)) {
+      const resolvedPath = segments.join("/");
+      const section = segments[1]?.toLowerCase() ?? "";
+      const verified = segments[0] === "MATHERRAM" && (section === "facturas" || section === "evidencias");
+      return {
+        verifiedInMatherram: verified,
+        resolvedPath,
+        depth: Math.max(0, segments.length - 1),
+        parentIdsChain,
+      };
+    }
+    const nextParent = meta.parents[0];
+    if (nextParent) parentIdsChain.push(nextParent);
+    cursor = nextParent;
+  }
+
+  return { verifiedInMatherram: false, resolvedPath: segments.join("/"), depth: 0, parentIdsChain };
+}
+
+export async function inspectDriveFolderForSafeDeletion(params: {
+  driveFolderId: string;
+  expectedFolderPath?: string;
+  expectedOrgId: string;
+  hasTrustedDbCacheMatch?: boolean;
+}): Promise<{
+  alreadyGone: boolean;
+  safeToDelete: boolean;
+  reason?: string;
+  resolvedPath?: string;
+  activeChildCount: number;
+  trashedChildCount: number;
+}> {
+  const accessToken = await getDriveAccessToken();
+  const meta = await fetchDriveItemMetadata(accessToken, params.driveFolderId);
+  if (!meta || meta.trashed) {
+    return {
+      alreadyGone: true,
+      safeToDelete: false,
+      reason: meta ? "La carpeta ya se encontraba en papelera en Drive" : "La carpeta ya no existe en Drive",
+      activeChildCount: 0,
+      trashedChildCount: 0,
+    };
+  }
+
+  if (meta.mimeType !== "application/vnd.google-apps.folder") {
+    return {
+      alreadyGone: false,
+      safeToDelete: false,
+      reason: "El ID no corresponde a una carpeta de Google Drive",
+      activeChildCount: 0,
+      trashedChildCount: 0,
+    };
+  }
+
+  if (meta.shared || !meta.ownedByMe) {
+    return {
+      alreadyGone: false,
+      safeToDelete: false,
+      reason: "Carpeta compartida o sin propiedad exclusiva; protegida",
+      activeChildCount: 0,
+      trashedChildCount: 0,
+    };
+  }
+
+  const ancestry = await resolveDriveFolderAncestryInMatherram(accessToken, params.driveFolderId);
+  const pathToCheck = ancestry.resolvedPath || params.expectedFolderPath || meta.name;
+
+  if (!ancestry.verifiedInMatherram || isProtectedMatherramFolderPath(pathToCheck) || ancestry.depth < 2) {
+    return {
+      alreadyGone: false,
+      safeToDelete: false,
+      reason: `Carpeta protegida o fuera de subcarpetas gestionadas (${pathToCheck || meta.name})`,
+      resolvedPath: pathToCheck,
+      activeChildCount: 0,
+      trashedChildCount: 0,
+    };
+  }
+
+  const appTag = meta.appProperties.app ?? "";
+  const appOrgId = meta.appProperties.organization_id ?? "";
+  if (appOrgId && appOrgId !== params.expectedOrgId) {
+    return {
+      alreadyGone: false,
+      safeToDelete: false,
+      reason: `Carpeta pertenece a otra organización (${appOrgId})`,
+      resolvedPath: pathToCheck,
+      activeChildCount: 0,
+      trashedChildCount: 0,
+    };
+  }
+
+  const ownershipVerified =
+    (appTag === "MATHERRAM" && appOrgId === params.expectedOrgId) ||
+    (ancestry.verifiedInMatherram && Boolean(params.hasTrustedDbCacheMatch) && (!appTag || appTag === "MATHERRAM"));
+
+  if (!ownershipVerified) {
+    return {
+      alreadyGone: false,
+      safeToDelete: false,
+      reason: "No se pudo verificar que la carpeta fue creada por MATHERRAM para esta organización",
+      resolvedPath: pathToCheck,
+      activeChildCount: 0,
+      trashedChildCount: 0,
+    };
+  }
+
+  const children = await countDirectFolderChildrenAllPages(accessToken, params.driveFolderId);
+  if (children.activeCount > 0 || children.trashedCount > 0) {
+    return {
+      alreadyGone: false,
+      safeToDelete: false,
+      reason: `Carpeta no vacía (${children.activeCount} elemento(s) activo(s), ${children.trashedCount} en papelera)`,
+      resolvedPath: pathToCheck,
+      activeChildCount: children.activeCount,
+      trashedChildCount: children.trashedCount,
+    };
+  }
+
+  return {
+    alreadyGone: false,
+    safeToDelete: true,
+    resolvedPath: pathToCheck,
+    activeChildCount: 0,
+    trashedChildCount: 0,
+  };
+}
+
 export interface DriveListedCandidate {
   drive_file_id: string;
   name: string;
@@ -343,6 +653,149 @@ export interface DriveListedCandidate {
   owned_by_me: boolean;
   app_properties: Record<string, string>;
   matherram_folder_verified: boolean;
+}
+
+export interface DriveEmptyFolderCandidate {
+  drive_folder_id: string;
+  name: string;
+  folder_path: string;
+  parent_drive_id: string | null;
+  depth: number;
+  created_time: string;
+  shared: boolean;
+  owned_by_me: boolean;
+  app_properties: Record<string, string>;
+  active_child_count: number;
+  trashed_child_count: number;
+  matherram_folder_verified: boolean;
+}
+
+export async function listManagedEmptyFolderCandidatesForScan(
+  maxFolders = 250,
+  minAgeMinutes = 15,
+): Promise<DriveEmptyFolderCandidate[]> {
+  if (!isDriveOAuthConfigured()) {
+    return [];
+  }
+  const accessToken = await getDriveAccessToken();
+  const explicitRootId = (Deno.env.get("DRIVE_ROOT_FOLDER_ID") ?? "").trim();
+  const rootFolderId = explicitRootId || (await findDriveFolder(accessToken, "MATHERRAM"));
+  if (!rootFolderId) {
+    return [];
+  }
+
+  const cutoffMs = Date.now() - Math.max(5, minAgeMinutes) * 60_000;
+  const queue: Array<{
+    id: string;
+    name: string;
+    parentId: string | null;
+    path: string;
+    depth: number;
+    createdTime: string;
+    shared: boolean;
+    ownedByMe: boolean;
+    appProperties: Record<string, string>;
+  }> = [];
+
+  for (const topName of ["Facturas", "Evidencias"]) {
+    const topId = await findDriveFolder(accessToken, topName, rootFolderId);
+    if (topId) {
+      queue.push({
+        id: topId,
+        name: topName,
+        parentId: rootFolderId,
+        path: `MATHERRAM/${topName}`,
+        depth: 1,
+        createdTime: "",
+        shared: false,
+        ownedByMe: true,
+        appProperties: {},
+      });
+    }
+  }
+
+  const visited = new Set<string>();
+  const results: DriveEmptyFolderCandidate[] = [];
+
+  while (queue.length > 0 && results.length < maxFolders) {
+    const current = queue.shift()!;
+    if (visited.has(current.id) || current.depth > 8) continue;
+    visited.add(current.id);
+
+    let activeCount = 0;
+    let trashedCount = 0;
+    let pageToken = "";
+
+    do {
+      const params = new URLSearchParams({
+        q: `'${current.id}' in parents`,
+        fields: "nextPageToken,files(id,name,mimeType,createdTime,trashed,shared,ownedByMe,appProperties,parents)",
+        includeItemsFromAllDrives: "false",
+        supportsAllDrives: "false",
+        pageSize: "100",
+      });
+      if (pageToken) params.set("pageToken", pageToken);
+
+      const res = await fetch(`${DRIVE_API_BASE}/files?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (!res.ok) {
+        const t = await res.text();
+        throw new Error(`Drive folder scan failed (${res.status}): ${t.slice(0, 180)}`);
+      }
+      const json = await res.json();
+      const files = Array.isArray(json.files) ? json.files : [];
+      for (const f of files) {
+        const fId = String(f.id ?? "").trim();
+        if (!fId) continue;
+        const isTrashed = Boolean(f.trashed ?? false);
+        if (isTrashed) {
+          trashedCount++;
+          continue;
+        }
+        activeCount++;
+        if (f.mimeType === "application/vnd.google-apps.folder" && current.depth < 8 && !visited.has(fId)) {
+          const fName = String(f.name ?? "").trim();
+          queue.push({
+            id: fId,
+            name: fName,
+            parentId: current.id,
+            path: `${current.path}/${fName}`,
+            depth: current.depth + 1,
+            createdTime: String(f.createdTime ?? ""),
+            shared: Boolean(f.shared ?? false),
+            ownedByMe: f.ownedByMe === undefined ? true : Boolean(f.ownedByMe),
+            appProperties: sanitizeAppProps(f.appProperties),
+          });
+        }
+      }
+      pageToken = typeof json.nextPageToken === "string" ? json.nextPageToken : "";
+    } while (pageToken);
+
+    if (current.depth >= 2 && !isProtectedMatherramFolderPath(current.path)) {
+      const ts = current.createdTime ? Date.parse(current.createdTime) : NaN;
+      const oldEnough = Number.isNaN(ts) || ts <= cutoffMs;
+      if (oldEnough) {
+        results.push({
+          drive_folder_id: current.id,
+          name: current.name,
+          folder_path: current.path,
+          parent_drive_id: current.parentId,
+          depth: current.depth,
+          created_time: current.createdTime,
+          shared: current.shared,
+          owned_by_me: current.ownedByMe,
+          app_properties: current.appProperties,
+          active_child_count: activeCount,
+          trashed_child_count: trashedCount,
+          matherram_folder_verified: true,
+        });
+      }
+    }
+  }
+
+  // Deepest folders first so nested empty parents can be rolled up cleanly
+  return results.sort((a, b) => b.depth - a.depth || b.folder_path.length - a.folder_path.length);
 }
 
 export async function listManagedDocumentFilesForOrphanScan(
@@ -416,15 +869,7 @@ export async function listManagedDocumentFilesForOrphanScan(
             });
           }
         } else if (results.length < maxFiles) {
-          const rawProps = f.appProperties && typeof f.appProperties === "object"
-            ? (f.appProperties as Record<string, unknown>)
-            : {};
-          const appProperties: Record<string, string> = {};
-          for (const [pk, pv] of Object.entries(rawProps)) {
-            if (typeof pv === "string" && pv.trim()) {
-              appProperties[pk] = pv.trim();
-            }
-          }
+          const appProperties = sanitizeAppProps(f.appProperties);
           results.push({
             drive_file_id: fId,
             name: fName,

@@ -655,5 +655,170 @@ class SafeDeletionQueueRobolectricTest {
         composeRule.onNodeWithTag("dismiss_deletion_result_banner_button").performClick()
         assertTrue(dismissed)
     }
+
+    @Test
+    fun recoverEmptyDriveFolders_defaultsToPreview_refusesUnconfirmedDelete_andParsesCounts() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val recordedRequests = mutableListOf<Pair<String, String>>()
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val action = req.url.queryParameter("action").orEmpty()
+            val buffer = okio.Buffer()
+            req.body?.writeTo(buffer)
+            val reqBody = buffer.readUtf8()
+            recordedRequests += action to reqBody
+
+            val reqJson = runCatching { JSONObject(reqBody) }.getOrNull() ?: JSONObject()
+            val isDryRun = reqJson.optBoolean("dryRun", true)
+            val respJson = JSONObject().apply {
+                put("dryRun", isDryRun)
+                put("confirmDelete", reqJson.optBoolean("confirmDelete", false))
+                put("driveConfigured", true)
+                put("scannedFolders", 8)
+                put("emptyFoldersFound", 2)
+                put("occupiedOrTrashedCount", 3) // occupied + paginated + trashed
+                put("protectedCount", 2) // MATHERRAM root + foreign org
+                put("manualReviewCount", 1) // shared folder
+                put("manualReviewPaths", JSONArray().put("MATHERRAM/Evidencias/2026/12_Diciembre/COMPARTIDA"))
+                put(
+                    "emptyFolderPaths",
+                    JSONArray()
+                        .put("MATHERRAM/Facturas/2026/12_Diciembre/PROV/F100")
+                        .put("MATHERRAM/Facturas/2026/12_Diciembre/PROV"),
+                )
+                put("foldersDeleted", if (isDryRun) 0 else 2)
+                put("pendingFolderDeletions", 0)
+                put("foldersSkipped", if (isDryRun) 0 else 0)
+                put("pendingFolderCount", 0)
+                put("folderErrors", JSONArray())
+                put(
+                    "deletedFolderPaths",
+                    if (isDryRun) JSONArray()
+                    else JSONArray()
+                        .put("MATHERRAM/Facturas/2026/12_Diciembre/PROV/F100")
+                        .put("MATHERRAM/Facturas/2026/12_Diciembre/PROV"),
+                )
+            }.toString()
+
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(respJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val session = SupabaseAuthSession(
+            userId = "uid_admin_test",
+            email = "admin@matherram.local",
+            accessToken = "mock-jwt",
+            refreshToken = "mock-refresh",
+            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 3600L,
+        )
+        val edgeClient = GoogleDriveEdgeClient(SupabaseHttpClient.createForTesting(ctx, okHttp, session))
+
+        // 1. Default preview call sends dryRun = true, confirmDelete = false
+        val preview = edgeClient.recoverEmptyDriveFolders().getOrThrow()
+        assertTrue(preview.dryRun)
+        assertFalse(preview.confirmDelete)
+        assertEquals(2, preview.emptyFoldersFound)
+        assertEquals(3, preview.occupiedOrTrashedCount)
+        assertEquals(2, preview.protectedCount)
+        assertEquals(1, preview.manualReviewCount)
+        assertEquals(0, preview.foldersDeleted)
+        assertEquals("recover_empty_folders", recordedRequests.single().first)
+
+        // 2. Unconfirmed execute fails locally before network call
+        val rejected = edgeClient.recoverEmptyDriveFolders(dryRun = false, confirmDelete = false)
+        assertTrue(rejected.isFailure)
+        assertEquals(1, recordedRequests.size)
+
+        // 3. Confirmed execute deletes verified nested empty folders and returns audit counts
+        val executed = edgeClient.recoverEmptyDriveFolders(
+            dryRun = false,
+            confirmDelete = true,
+            reason = "Limpieza confirmada en pruebas",
+        ).getOrThrow()
+        assertFalse(executed.dryRun)
+        assertTrue(executed.confirmDelete)
+        assertEquals(2, executed.foldersDeleted)
+        assertEquals(0, executed.pendingFolderCount)
+        assertEquals(2, executed.deletedFolderPaths.size)
+    }
+
+    @Test
+    fun deleteReceptionAndRetry_parseEmptyFolderDeletionAndPendingCounts() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val interceptor = Interceptor { chain ->
+            val action = chain.request().url.queryParameter("action").orEmpty()
+            val bodyJson = when (action) {
+                "delete_reception" -> JSONObject().apply {
+                    put("deleted", true)
+                    put("invoiceId", "inv_folder_test")
+                    put("folio", "F-FLD-01")
+                    put("driveRowsDeleted", 2)
+                    put("driveFilesDeleted", 2)
+                    put("pendingDriveDeletions", 0)
+                    put("pendingQueueCount", 0)
+                    put("driveErrors", JSONArray())
+                    put("foldersDeleted", 1)
+                    put("pendingFolderDeletions", 1)
+                    put("foldersSkipped", 1)
+                    put("pendingFolderQueueCount", 1)
+                    put("folderErrors", JSONArray().put("Error temporal eliminando carpeta padre"))
+                    put("deletedFolderPaths", JSONArray().put("MATHERRAM/Facturas/2026/12_Diciembre/PROV/F-FLD-01"))
+                }
+                "retry_deletions" -> JSONObject().apply {
+                    put("processed", 1)
+                    put("driveFilesDeleted", 0)
+                    put("pendingCount", 0)
+                    put("driveErrors", JSONArray())
+                    put("items", JSONArray())
+                    put("foldersDeleted", 1)
+                    put("pendingFolderDeletions", 0)
+                    put("foldersSkipped", 0)
+                    put("pendingFolderCount", 0)
+                    put("folderErrors", JSONArray())
+                    put("deletedFolderPaths", JSONArray().put("MATHERRAM/Facturas/2026/12_Diciembre/PROV"))
+                }
+                else -> JSONObject()
+            }.toString()
+
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(bodyJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val session = SupabaseAuthSession(
+            userId = "uid_admin_test",
+            email = "admin@matherram.local",
+            accessToken = "mock-jwt",
+            refreshToken = "mock-refresh",
+            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 3600L,
+        )
+        val edgeClient = GoogleDriveEdgeClient(SupabaseHttpClient.createForTesting(ctx, okHttp, session))
+
+        val delRes = edgeClient.deleteReceptionAndDriveFiles("inv_folder_test", "Prueba limpieza carpetas").getOrThrow()
+        assertEquals(2, delRes.driveFilesDeleted)
+        assertEquals(1, delRes.foldersDeleted)
+        assertEquals(1, delRes.pendingFolderDeletions)
+        assertEquals(1, delRes.pendingFolderQueueCount)
+        assertEquals(1, delRes.foldersSkipped)
+        assertEquals(listOf("Error temporal eliminando carpeta padre"), delRes.folderErrors)
+
+        val retryRes = edgeClient.retryDriveDeletions(force = true).getOrThrow()
+        assertEquals(1, retryRes.foldersDeleted)
+        assertEquals(0, retryRes.pendingFolderCount)
+        assertEquals(listOf("MATHERRAM/Facturas/2026/12_Diciembre/PROV"), retryRes.deletedFolderPaths)
+    }
 }
+
 

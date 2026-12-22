@@ -3,6 +3,7 @@ package com.example.data.repository
 import com.example.data.local.CatalogLocalCache
 import com.example.data.local.LocalPreferencesStore
 import com.example.data.remote.DeleteReceptionResult
+import com.example.data.remote.EmptyFolderCleanupResult
 import com.example.data.remote.GoogleDriveEdgeClient
 import com.example.data.remote.OrphanRecoveryResult
 import com.example.data.remote.RetryDriveDeletionsResult
@@ -1636,7 +1637,11 @@ class ReceptionOperationsRepository(
                     core.appContext?.let { ctx ->
                         runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId) }
                     }
-                    if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                    if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty() ||
+                        res.pendingFolderDeletions > 0 || res.pendingFolderQueueCount > 0 || res.folderErrors.isNotEmpty()
+                    ) {
+                        val firstErr = (res.driveErrors + res.folderErrors).firstOrNull()
+                        val totalPending = res.pendingQueueCount + res.pendingFolderQueueCount
                         cache?.enqueueDeletionSyncOp(
                             PendingSyncOp(
                                 operationId = "retry_drive_deletions",
@@ -1645,8 +1650,8 @@ class ReceptionOperationsRepository(
                                 opType = SyncOpType.RETRY_DRIVE_DELETIONS,
                                 payloadJson = JSONObject().put("sourceFolio", res.folio.ifBlank { folioHint }).toString(),
                                 status = SyncOpStatus.FAILED,
-                                lastError = res.driveErrors.firstOrNull()
-                                    ?: "${res.pendingQueueCount} archivo(s) pendientes por eliminar en Drive",
+                                lastError = firstErr
+                                    ?: "$totalPending elemento(s) pendientes por limpiar en Drive",
                                 nextRetryAtMs = System.currentTimeMillis() + 15_000L,
                             ),
                         )
@@ -1803,7 +1808,11 @@ class ReceptionOperationsRepository(
                     core.appContext?.let { ctx ->
                         runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId) }
                     }
-                    if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
+                    if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty() ||
+                        res.pendingFolderDeletions > 0 || res.pendingFolderQueueCount > 0 || res.folderErrors.isNotEmpty()
+                    ) {
+                        val firstErr = (res.driveErrors + res.folderErrors).firstOrNull()
+                        val totalPending = res.pendingQueueCount + res.pendingFolderQueueCount
                         cache?.enqueueDeletionSyncOp(
                             PendingSyncOp(
                                 operationId = "retry_drive_deletions",
@@ -1812,8 +1821,8 @@ class ReceptionOperationsRepository(
                                 opType = SyncOpType.RETRY_DRIVE_DELETIONS,
                                 payloadJson = JSONObject().put("sourceFolio", res.folio.ifBlank { folioHint }).toString(),
                                 status = SyncOpStatus.FAILED,
-                                lastError = res.driveErrors.firstOrNull()
-                                    ?: "${res.pendingQueueCount} archivo(s) pendientes por eliminar en Drive",
+                                lastError = firstErr
+                                    ?: "$totalPending elemento(s) pendientes por limpiar en Drive",
                                 nextRetryAtMs = System.currentTimeMillis() + 15_000L,
                             ),
                         )
@@ -1961,7 +1970,9 @@ class ReceptionOperationsRepository(
             val res = GoogleDriveEdgeClient(core.supabaseHttp())
                 .retryDriveDeletions(force = force)
                 .getOrThrow()
-            if (res.pendingCount == 0 && res.driveErrors.isEmpty()) {
+            if (res.pendingCount == 0 && res.driveErrors.isEmpty() &&
+                res.pendingFolderCount == 0 && res.folderErrors.isEmpty()
+            ) {
                 effectiveLocalCache()?.markPendingSyncSuccess("retry_drive_deletions")
             }
             Result.success(res)
@@ -2006,6 +2017,35 @@ class ReceptionOperationsRepository(
                 return Result.failure(IllegalStateException("Disponible únicamente en modo Supabase + Google Drive."))
             }
             GoogleDriveEdgeClient(core.supabaseHttp()).recoverOrphanDriveFiles(
+                dryRun = dryRun,
+                confirmDelete = confirmDelete,
+                reason = reason,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun recoverEmptyDriveFolders(
+        actor: UserAccount,
+        dryRun: Boolean = true,
+        confirmDelete: Boolean = false,
+        reason: String = "Limpieza administrativa de carpetas vacías antiguas de MATHERRAM",
+    ): Result<EmptyFolderCleanupResult> {
+        return try {
+            core.requireUserId()
+            require(actor.isOperational && actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
+                "Solo el Administrador puede analizar o limpiar carpetas vacías en Google Drive."
+            }
+            require(dryRun || confirmDelete) {
+                "La vista previa es el modo predeterminado. Se requiere confirmación explícita para eliminar carpetas vacías."
+            }
+            if (!core.useSupabase) {
+                return Result.failure(IllegalStateException("Disponible únicamente en modo Supabase + Google Drive."))
+            }
+            GoogleDriveEdgeClient(core.supabaseHttp()).recoverEmptyDriveFolders(
                 dryRun = dryRun,
                 confirmDelete = confirmDelete,
                 reason = reason,

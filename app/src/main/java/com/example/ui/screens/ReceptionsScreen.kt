@@ -222,6 +222,7 @@ fun ReceptionsScreen(
             val hasProblem = lastDeletionSummary.unlinkedDocuments.isNotEmpty() ||
                 !lastDeletionSummary.physicalDeletionComplete ||
                 lastDeletionSummary.pendingQueueCount > 0 ||
+                lastDeletionSummary.pendingFolderQueueCount > 0 ||
                 lastDeletionSummary.queuedOffline
             val bgColor = if (hasProblem) ext.statusReviewSurface else ext.statusCorrectSurface
             val borderColor = if (hasProblem) ext.statusReview.copy(alpha = 0.45f) else ext.statusCorrect.copy(alpha = 0.4f)
@@ -257,7 +258,12 @@ fun ReceptionsScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "Eliminados de Drive: ${lastDeletionSummary.driveFilesDeleted} · Pendientes: ${lastDeletionSummary.pendingQueueCount}",
+                        text = buildString {
+                            append("Eliminados de Drive: ${lastDeletionSummary.driveFilesDeleted} · Pendientes: ${lastDeletionSummary.pendingQueueCount}")
+                            if (lastDeletionSummary.foldersDeleted > 0 || lastDeletionSummary.pendingFolderQueueCount > 0) {
+                                append(" · Carpetas vacías: ${lastDeletionSummary.foldersDeleted} eliminadas, ${lastDeletionSummary.pendingFolderQueueCount} pendientes")
+                            }
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
