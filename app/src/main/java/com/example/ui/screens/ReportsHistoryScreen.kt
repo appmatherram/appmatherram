@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,15 +16,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AddLink
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.ReportProblem
-import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -151,14 +146,14 @@ fun ReportsHistoryScreen(
                 if (selectedTab == "REPORTS" && role.canViewReports() && invoices.isNotEmpty()) {
                     MatherramSecondaryButton(
                         text = "CSV",
-                        icon = Icons.Default.Download,
+                        icon = MatherramIcons.Download,
                         onClick = { viewModel.exportConsolidatedCsv(invoices) },
                         testTag = "export_consolidated_csv_button",
                     )
                 } else if (selectedTab == "BARCODES" && role.canManageBarcodes()) {
                     MatherramPrimaryButton(
                         text = "Agregar",
-                        icon = Icons.Default.AddLink,
+                        icon = MatherramIcons.AddLink,
                         accentStyle = true,
                         enabled = isOnline,
                         onClick = { showAddBarcodeDialog = true },
@@ -466,7 +461,7 @@ private fun EmployeeHistoryTab(
         EmptyStateBlock(
             title = "Sin conteos aún",
             description = "Los productos que cuentes aparecerán aquí.",
-            icon = Icons.Default.History,
+            icon = MatherramIcons.History,
         )
         return
     }
@@ -543,7 +538,7 @@ private fun EmployeeMovementsTab(
         EmptyStateBlock(
             title = "Sin movimientos aún",
             description = "Tus conteos y envíos a bodega aparecerán aquí.",
-            icon = Icons.Default.History,
+            icon = MatherramIcons.History,
         )
         return
     }
@@ -651,7 +646,7 @@ private fun IncidentsTab(
             EmptyStateBlock(
                 title = "Sin incidencias",
                 description = "Todo está al corriente en esta categoría.",
-                icon = Icons.Default.TaskAlt,
+                icon = MatherramIcons.TaskAlt,
             )
             return
         }
@@ -678,7 +673,7 @@ private fun IncidentsTab(
                 ) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("${inc.invoiceFolio} · ${inc.productCode}", style = MatherramTheme.opTypography.productCode)
-                        StatusTag(label = inc.statusEnum.labelEs, tone = tone, icon = Icons.Default.ReportProblem)
+                        StatusTag(label = inc.statusEnum.labelEs, tone = tone, icon = MatherramIcons.ReportProblem)
                     }
                     Text(
                         text = inc.typeEnum.labelEs + (inc.productDescription?.let { " · $it" } ?: ""),
@@ -728,7 +723,7 @@ private fun IncidentsTab(
                             } else {
                                 MatherramSecondaryButton(
                                     text = "Marcar atendida",
-                                    icon = Icons.Default.TaskAlt,
+                                    icon = MatherramIcons.TaskAlt,
                                     enabled = isOnline,
                                     onClick = { onAction(inc, "RESOLVE") },
                                     modifier = Modifier.fillMaxWidth(),
@@ -768,7 +763,7 @@ private fun BarcodeCatalogTab(
         EmptyStateBlock(
             title = "Sin códigos vinculados",
             description = "Los códigos de barras asociados a productos de factura aparecerán aquí.",
-            icon = Icons.Default.QrCode2,
+            icon = MatherramIcons.QrCode2,
         )
         return
     }
@@ -840,7 +835,7 @@ private fun AuditLogTab(
         EmptyStateBlock(
             title = "Sin registros aún",
             description = "Los movimientos y cambios importantes quedarán anotados aquí.",
-            icon = Icons.Default.History,
+            icon = MatherramIcons.History,
         )
         return
     }

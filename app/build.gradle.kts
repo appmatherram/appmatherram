@@ -62,8 +62,9 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = false
-      isMinifyEnabled = false
+      isCrunchPngs = true
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -84,6 +85,23 @@ android {
     buildConfig = true
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
+  bundle {
+    abi { enableSplit = true }
+    density { enableSplit = true }
+    language { enableSplit = true }
+  }
+  packaging {
+    resources {
+      excludes += setOf(
+        "org/bouncycastle/pqc/**/*.properties",
+        "META-INF/DEPENDENCIES",
+        "META-INF/LICENSE*",
+        "META-INF/NOTICE*",
+        "META-INF/AL2.0",
+        "META-INF/LGPL2.1",
+      )
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
@@ -114,7 +132,8 @@ dependencies {
   implementation(libs.androidx.camera.lifecycle)
   implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
-  implementation(libs.androidx.compose.material.icons.extended)
+  // Optimización APK: iconos extendidos reemplazados por MatherramIcons ligeros (~35 MB ahorro DEX)
+  // implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)
@@ -134,7 +153,8 @@ dependencies {
   implementation(libs.pdfbox.android)
   implementation(libs.firebase.firestore)
   implementation(libs.firebase.auth)
-  implementation(libs.firebase.messaging)
+  // Sin notificaciones push ni FCM en MATHERRAM
+  // implementation(libs.firebase.messaging)
   implementation(libs.firebase.storage)
   // implementation(libs.androidx.credentials)
   // implementation(libs.androidx.credentials.play.services)

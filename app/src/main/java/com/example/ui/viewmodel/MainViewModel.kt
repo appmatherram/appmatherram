@@ -1253,13 +1253,6 @@ class MainViewModel(
         _snackbarMessage.value = message
     }
 
-    fun syncFcmToken(token: String) {
-        if (isPreviewMode || currentUserId.isBlank() || token.isBlank()) return
-        viewModelScope.launch {
-            userRepository.syncFcmToken(currentUserId, token)
-        }
-    }
-
     fun markNotificationRead(notificationId: String) {
         if (isPreviewMode) return
         viewModelScope.launch {

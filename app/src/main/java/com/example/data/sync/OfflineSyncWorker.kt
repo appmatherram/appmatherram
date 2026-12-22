@@ -216,6 +216,61 @@ class OfflineSyncWorker(
                             shouldRetry = true
                         }
                     }
+
+                    SyncOpType.TASK_UPLOAD_EVIDENCE -> {
+                        val payload = JSONObject(op.payloadJson)
+                        val localPath = payload.optString("localFilePath", "")
+                        val file = File(localPath)
+                        if (!file.exists()) {
+                            cache.markPendingSyncSuccess(op.operationId)
+                            continue
+                        }
+                        val bytes = file.readBytes()
+                        val sha = payload.optString("sha256Hex", "").ifBlank {
+                            EvidencePhotoManager.computeSha256Hex(bytes)
+                        }
+                        val uploadRes = driveClient.uploadPrivateFile(
+                            bytes = bytes,
+                            fileName = payload.optString("fileName", "${op.operationId}.jpg"),
+                            mimeType = payload.optString("mimeType", "image/jpeg"),
+                            category = "TAREA_EVIDENCIA",
+                            taskId = payload.optString("taskId", op.invoiceId),
+                            taskAssignmentId = payload.optString("assignmentId", op.itemId),
+                            taskLabel = payload.optString("taskLabel", op.invoiceId),
+                        ).getOrThrow()
+
+                        val rpcParams = JSONObject().apply {
+                            put("p_assignment_id", payload.optString("assignmentId", op.itemId))
+                            put("p_drive_row_id", uploadRes.fileId)
+                            put("p_drive_file_id", uploadRes.driveFileId)
+                            put("p_storage_path", uploadRes.storagePath)
+                            put("p_sha256_hash", uploadRes.sha256.ifBlank { sha })
+                            put("p_compressed_bytes", uploadRes.byteSize.coerceAtLeast(bytes.size.toLong()))
+                            put("p_mime_type", payload.optString("mimeType", "image/jpeg"))
+                            val cap = payload.optString("caption", "")
+                            if (cap.isNotBlank()) put("p_caption", cap) else put("p_caption", JSONObject.NULL)
+                            put("p_operation_id", payload.optString("operationId", op.operationId))
+                        }
+                        httpClient.rpc("fn_attach_task_evidence", rpcParams)
+                        EvidencePhotoManager.cleanupLocalPath(localPath)
+                        cache.markPendingSyncSuccess(op.operationId)
+                    }
+
+                    SyncOpType.TASK_START, SyncOpType.TASK_SUBMIT -> {
+                        val payload = JSONObject(op.payloadJson)
+                        httpClient.rpc("fn_employee_update_task_assignment", payload)
+                        cache.markPendingSyncSuccess(op.operationId)
+                    }
+
+                    SyncOpType.ANNOUNCEMENT_READ -> {
+                        val payload = JSONObject(op.payloadJson)
+                        val rpcParams = payload.optJSONObject("rpcParams") ?: JSONObject().apply {
+                            put("p_announcement_id", payload.optString("announcementId", op.invoiceId))
+                            put("p_confirm", payload.optBoolean("confirm", false))
+                        }
+                        httpClient.rpc("fn_mark_announcement_read", rpcParams)
+                        cache.markPendingSyncSuccess(op.operationId)
+                    }
                 }
             } catch (e: SupabaseException) {
                 Log.w(TAG, "Deferred op ${op.operationId}: HTTP ${e.httpStatus} - ${e.message}")
@@ -223,13 +278,15 @@ class OfflineSyncWorker(
                     SyncOpType.DELETE_UNSTARTED_INVOICE,
                     SyncOpType.DELETE_RECEPTION,
                 ) && e.httpStatus == 400 && e.message.contains("no encontrada", ignoreCase = true)
+                val isPermanentConflictOrPermission = op.opType.isTaskOrAnnouncementOp &&
+                    e.httpStatus in setOf(400, 403, 404, 409)
                 if (alreadyRemoved) {
                     cache.clearInvoiceLocalArtifacts(op.invoiceId, emptyList())
                     cache.markPendingSyncSuccess(op.operationId)
                 } else {
-                    val backoffMs = computeBackoffMs(op.retryCount)
+                    val backoffMs = if (isPermanentConflictOrPermission) Long.MAX_VALUE / 4 else computeBackoffMs(op.retryCount)
                     cache.markPendingSyncRetry(op.operationId, e.message, System.currentTimeMillis() + backoffMs)
-                    if (e.isServerPaused || e.isRateLimited || e.httpStatus == 0 || e.httpStatus >= 500) {
+                    if (!isPermanentConflictOrPermission && (e.isServerPaused || e.isRateLimited || e.httpStatus == 0 || e.httpStatus >= 500)) {
                         shouldRetry = true
                         if (e.isServerPaused) break
                     }

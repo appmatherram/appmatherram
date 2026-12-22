@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -22,10 +23,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -508,7 +507,7 @@ private fun BootstrapAdminDialog(
         shape = MaterialTheme.shapes.large,
         icon = {
             Icon(
-                imageVector = Icons.Default.AdminPanelSettings,
+                imageVector = MatherramIcons.AdminPanelSettings,
                 contentDescription = null,
                 tint = ext.brandRed,
             )
@@ -575,7 +574,7 @@ fun AccessRestrictedScreen(
                 ) {
                     MatherramEmblem(size = 36.dp)
                     Icon(
-                        imageVector = Icons.Default.Shield,
+                        imageVector = MatherramIcons.Shield,
                         contentDescription = null,
                         tint = ext.statusIncident,
                         modifier = Modifier.size(20.dp),
@@ -656,7 +655,7 @@ fun AccessRestrictedScreen(
             shape = MaterialTheme.shapes.large,
             icon = {
                 Icon(
-                    imageVector = Icons.Default.AdminPanelSettings,
+                    imageVector = MatherramIcons.AdminPanelSettings,
                     contentDescription = null,
                     tint = ext.brandRed,
                 )

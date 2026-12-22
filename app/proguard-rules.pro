@@ -1,19 +1,31 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Reglas R8 / ProGuard optimizadas para MATHERRAM
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
-
-# Preserve @Keep models and Firestore/Firebase serialization classes if minification is enabled
--keepattributes Signature,InnerClasses,EnclosingMethod
+-keepattributes Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
 -keep @androidx.annotation.Keep class * { *; }
 -keepclassmembers class com.example.domain.model.** { *; }
+
+# Coroutines & WorkManager
 -dontwarn kotlinx.coroutines.**
+-keepclassmembers class * extends androidx.work.CoroutineWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+
+# PDFBox Android & BouncyCastle
+-keep class com.tom_roush.pdfbox.** { *; }
+-keep class com.tom_roush.fontbox.** { *; }
+-dontwarn com.tom_roush.pdfbox.**
+-dontwarn com.tom_roush.fontbox.**
+-dontwarn org.bouncycastle.**
+-dontwarn javax.naming.**
+-dontwarn java.awt.**
+
+# ML Kit (Text Recognition, Barcode Scanning, Document Scanner)
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
+
+# OkHttp
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.jsse.**

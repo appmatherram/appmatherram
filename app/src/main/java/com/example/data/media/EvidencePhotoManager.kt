@@ -40,11 +40,23 @@ object EvidencePhotoManager {
     private const val CONTROLLED_EXCEPTION_LIMIT_BYTES = 600 * 1024
     private const val MAX_INVOICE_PDF_BYTES = 25L * 1024L * 1024L
     private const val MAX_INVOICE_XML_BYTES = 15L * 1024L * 1024L
+    private const val MAX_THUMB_EDGE_PX = 220
+    private const val MAX_THUMB_CACHE_BYTES = 20L * 1024L * 1024L
+
+    data class CompressedBytePayload(
+        val bytes: ByteArray,
+        val widthPx: Int,
+        val heightPx: Int,
+        val legibilityExceptionUsed: Boolean,
+        val sha256Hex: String,
+        val mimeType: String = "image/jpeg",
+    )
 
     data class CompressedEvidenceResult(
         val photoId: String,
         val compressedFile: File,
         val thumbnailFile: File? = null,
+        val originalBytes: Long = 0L,
         val compressedBytes: Long,
         val widthPx: Int,
         val heightPx: Int,
@@ -83,6 +95,86 @@ object EvidencePhotoManager {
         return uri to file
     }
 
+    fun compressEvidencePhotoBytes(
+        rawBytes: ByteArray,
+        allowLegibilityException: Boolean = false,
+    ): Result<CompressedBytePayload> = runCatching {
+        val exifOrientation = runCatching {
+            rawBytes.inputStream().use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            }
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        val maxRaw = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+        var sampleSize = 1
+        while (maxRaw / sampleSize > MAX_LONG_EDGE_PX * 2) {
+            sampleSize *= 2
+        }
+
+        val decoded = BitmapFactory.decodeByteArray(
+            rawBytes,
+            0,
+            rawBytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sampleSize },
+        ) ?: throw IllegalArgumentException("Imagen inválida o dañada.")
+
+        val oriented = rotateAccordingToExif(decoded, exifOrientation)
+        var working = scaleDownToLongestEdge(oriented, MAX_LONG_EDGE_PX)
+        if (oriented != decoded && !decoded.isRecycled) decoded.recycle()
+        if (working != oriented && !oriented.isRecycled) oriented.recycle()
+
+        try {
+            // Compresión adaptativa: inicia en 70%, ajusta hasta entrar en rango objetivo 100-200 KB o <= 300 KB
+            var quality = 70
+            var jpegBytes = compressBitmapToJpegBytes(working, quality)
+
+            while (jpegBytes.size > TARGET_IDEAL_MAX_BYTES && quality > 48) {
+                quality -= 8
+                jpegBytes = compressBitmapToJpegBytes(working, quality)
+            }
+
+            // Si aún supera el límite ordinario de 300 KB, reduce resolución moderadamente (860 px)
+            if (jpegBytes.size > ORDINARY_LIMIT_BYTES && !allowLegibilityException) {
+                val smaller = scaleDownToLongestEdge(working, 860)
+                if (smaller != working) {
+                    if (!working.isRecycled) working.recycle()
+                    working = smaller
+                }
+                jpegBytes = compressBitmapToJpegBytes(working, 55)
+                if (jpegBytes.size > ORDINARY_LIMIT_BYTES) {
+                    jpegBytes = compressBitmapToJpegBytes(working, 46)
+                }
+            }
+
+            val usedException = allowLegibilityException && jpegBytes.size > ORDINARY_LIMIT_BYTES
+            if (jpegBytes.size > CONTROLLED_EXCEPTION_LIMIT_BYTES) {
+                val tighter = scaleDownToLongestEdge(working, 800)
+                if (tighter != working) {
+                    if (!working.isRecycled) working.recycle()
+                    working = tighter
+                }
+                jpegBytes = compressBitmapToJpegBytes(working, 55)
+            }
+
+            // Al escribir jpegBytes directos de Bitmap.compress, se eliminan EXIF y ubicación GPS
+            CompressedBytePayload(
+                bytes = jpegBytes,
+                widthPx = working.width,
+                heightPx = working.height,
+                legibilityExceptionUsed = usedException,
+                sha256Hex = computeSha256Hex(jpegBytes),
+                mimeType = "image/jpeg",
+            )
+        } finally {
+            if (!working.isRecycled) working.recycle()
+        }
+    }
+
     suspend fun compressEvidencePhoto(
         context: Context,
         sourceUri: Uri,
@@ -92,93 +184,149 @@ object EvidencePhotoManager {
             val rawBytes = context.contentResolver.openInputStream(sourceUri)?.use { it.readBytes() }
                 ?: return@withContext Result.failure(IllegalArgumentException("No se pudo leer la fotografía capturada."))
 
-            val exifOrientation = runCatching {
-                rawBytes.inputStream().use { stream ->
-                    ExifInterface(stream).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL,
-                    )
-                }
-            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+            val compressed = compressEvidencePhotoBytes(rawBytes, allowLegibilityException).getOrThrow()
+            val photoId = "ev_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+            val outDir = File(context.filesDir, "pending_evidence").apply { mkdirs() }
+            val mainFile = File(outDir, "$photoId.jpg")
+            FileOutputStream(mainFile).use { it.write(compressed.bytes) }
+            val thumbFile = createLocalThumbnailFromBytes(
+                context = context,
+                key = compressed.sha256Hex.ifBlank { photoId },
+                rawBytes = compressed.bytes,
+            )
 
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
-            val maxRaw = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-            var sampleSize = 1
-            while (maxRaw / sampleSize > MAX_LONG_EDGE_PX * 2) {
-                sampleSize *= 2
-            }
-
-            val decoded = BitmapFactory.decodeByteArray(
-                rawBytes,
-                0,
-                rawBytes.size,
-                BitmapFactory.Options().apply { inSampleSize = sampleSize },
-            ) ?: return@withContext Result.failure(IllegalArgumentException("Imagen inválida o dañada."))
-
-            val oriented = rotateAccordingToExif(decoded, exifOrientation)
-            var working = scaleDownToLongestEdge(oriented, MAX_LONG_EDGE_PX)
-            if (oriented != decoded && !decoded.isRecycled) decoded.recycle()
-            if (working != oriented && !oriented.isRecycled) oriented.recycle()
-
-            try {
-                // Compresión adaptativa: inicia en 70%, ajusta hasta entrar en rango objetivo 100-200 KB o <= 300 KB
-                var quality = 70
-                var jpegBytes = compressBitmapToJpegBytes(working, quality)
-
-                while (jpegBytes.size > TARGET_IDEAL_MAX_BYTES && quality > 48) {
-                    quality -= 8
-                    jpegBytes = compressBitmapToJpegBytes(working, quality)
-                }
-
-                // Si aún supera el límite ordinario de 300 KB, intenta reducir resolución moderadamente (860 px)
-                if (jpegBytes.size > ORDINARY_LIMIT_BYTES && !allowLegibilityException) {
-                    val smaller = scaleDownToLongestEdge(working, 860)
-                    if (smaller != working) {
-                        if (!working.isRecycled) working.recycle()
-                        working = smaller
-                    }
-                    jpegBytes = compressBitmapToJpegBytes(working, 55)
-                    if (jpegBytes.size > ORDINARY_LIMIT_BYTES) {
-                        jpegBytes = compressBitmapToJpegBytes(working, 46)
-                    }
-                }
-
-                val usedException = allowLegibilityException && jpegBytes.size > ORDINARY_LIMIT_BYTES
-                if (jpegBytes.size > CONTROLLED_EXCEPTION_LIMIT_BYTES) {
-                    val tighter = scaleDownToLongestEdge(working, 800)
-                    if (tighter != working) {
-                        if (!working.isRecycled) working.recycle()
-                        working = tighter
-                    }
-                    jpegBytes = compressBitmapToJpegBytes(working, 55)
-                }
-
-                val sha = computeSha256Hex(jpegBytes)
-                val photoId = "ev_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-                val outDir = File(context.filesDir, "pending_evidence").apply { mkdirs() }
-                val mainFile = File(outDir, "$photoId.jpg")
-                // Al escribir directamente jpegBytes generados por Bitmap.compress, no existen metadatos EXIF ni GPS
-                FileOutputStream(mainFile).use { it.write(jpegBytes) }
-
-                Result.success(
-                    CompressedEvidenceResult(
-                        photoId = photoId,
-                        compressedFile = mainFile,
-                        thumbnailFile = null,
-                        compressedBytes = jpegBytes.size.toLong(),
-                        widthPx = working.width,
-                        heightPx = working.height,
-                        legibilityExceptionUsed = usedException,
-                        sha256Hex = sha,
-                        mimeType = "image/jpeg",
-                    ),
-                )
-            } finally {
-                if (!working.isRecycled) working.recycle()
-            }
+            Result.success(
+                CompressedEvidenceResult(
+                    photoId = photoId,
+                    compressedFile = mainFile,
+                    thumbnailFile = thumbFile,
+                    originalBytes = rawBytes.size.toLong(),
+                    compressedBytes = compressed.bytes.size.toLong(),
+                    widthPx = compressed.widthPx,
+                    heightPx = compressed.heightPx,
+                    legibilityExceptionUsed = compressed.legibilityExceptionUsed,
+                    sha256Hex = compressed.sha256Hex,
+                    mimeType = compressed.mimeType,
+                ),
+            )
         } catch (e: Exception) {
             Result.failure(IllegalStateException("No se pudo optimizar la fotografía de evidencia: ${e.message}"))
+        }
+    }
+
+    suspend fun getOrCreateLocalThumbnail(
+        context: Context,
+        key: String,
+        sourceFile: File? = null,
+        rawBytes: ByteArray? = null,
+        maxEdgePx: Int = MAX_THUMB_EDGE_PX,
+    ): File? = withContext(Dispatchers.IO) {
+        val safeKey = key.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { return@withContext null }
+        val thumbDir = File(context.cacheDir, "evidence_thumbs").apply { mkdirs() }
+        val existing = File(thumbDir, "$safeKey.jpg")
+        if (existing.exists() && existing.length() > 0L) {
+            existing.setLastModified(System.currentTimeMillis())
+            return@withContext existing
+        }
+        val bytes = rawBytes ?: sourceFile?.takeIf { it.exists() }?.readBytes() ?: return@withContext null
+        createLocalThumbnailFromBytes(context, safeKey, bytes, maxEdgePx)
+    }
+
+    private fun createLocalThumbnailFromBytes(
+        context: Context,
+        key: String,
+        rawBytes: ByteArray,
+        maxEdgePx: Int = MAX_THUMB_EDGE_PX,
+    ): File? = runCatching {
+        val safeKey = key.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { "thumb" }
+        val thumbDir = File(context.cacheDir, "evidence_thumbs").apply { mkdirs() }
+        val target = File(thumbDir, "$safeKey.jpg")
+        if (target.exists() && target.length() > 0L) {
+            target.setLastModified(System.currentTimeMillis())
+            return@runCatching target
+        }
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+        val rawMax = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
+        var sample = 1
+        while (rawMax / sample > maxEdgePx * 2) {
+            sample *= 2
+        }
+        val decoded = BitmapFactory.decodeByteArray(
+            rawBytes,
+            0,
+            rawBytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        ) ?: return@runCatching null
+
+        val scaled = scaleDownToLongestEdge(decoded, maxEdgePx)
+        try {
+            val bytes = compressBitmapToJpegBytes(scaled, 62)
+            FileOutputStream(target).use { it.write(bytes) }
+            evictThumbnailCacheIfNeeded(thumbDir)
+            target
+        } finally {
+            if (scaled != decoded && !scaled.isRecycled) scaled.recycle()
+            if (!decoded.isRecycled) decoded.recycle()
+        }
+    }.getOrNull()
+
+    private fun evictThumbnailCacheIfNeeded(thumbDir: File) {
+        val files = thumbDir.listFiles()?.toList() ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_THUMB_CACHE_BYTES) return
+        files.sortedBy { it.lastModified() }.forEach { f ->
+            if (total <= MAX_THUMB_CACHE_BYTES) return
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) {
+                total -= len
+            }
+        }
+    }
+
+    suspend fun uploadTaskEvidence(
+        context: Context,
+        taskId: String,
+        taskAssignmentId: String,
+        taskLabel: String,
+        result: CompressedEvidenceResult,
+    ): Result<UploadedEvidencePaths> = withContext(Dispatchers.IO) {
+        try {
+            val rawBytes = result.compressedFile.readBytes()
+            val sha = result.sha256Hex.ifBlank { computeSha256Hex(rawBytes) }
+            val httpClient = SupabaseHttpClient.getInstance(context)
+            val driveClient = GoogleDriveEdgeClient(httpClient)
+            val uploadRes = driveClient.uploadPrivateFile(
+                bytes = rawBytes,
+                fileName = "${result.photoId}.jpg",
+                mimeType = result.mimeType,
+                category = "TAREA_EVIDENCIA",
+                taskId = taskId,
+                taskAssignmentId = taskAssignmentId,
+                taskLabel = taskLabel,
+            ).getOrThrow()
+
+            cacheFileLocally(
+                context = context,
+                fileKey = uploadRes.storagePath,
+                driveFileId = uploadRes.fileId,
+                sha256 = uploadRes.sha256.ifBlank { sha },
+                bytes = rawBytes,
+                mimeType = result.mimeType,
+            )
+
+            Result.success(
+                UploadedEvidencePaths(
+                    storagePath = uploadRes.storagePath,
+                    thumbnailStoragePath = null,
+                    driveFileId = uploadRes.fileId,
+                    sha256Hex = uploadRes.sha256.ifBlank { sha },
+                    deduplicated = uploadRes.deduplicated,
+                ),
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 

@@ -1584,6 +1584,168 @@ test("Concurrency race simulation prevents permanent folder deletion across acti
   assert.equal(folders.has("fld_inv_leased"), true, "Active write lease must block even confirmed admin delete");
 });
 
+test("Migration 202612220001, Drive proxy, and Android enforce Tasks/Announcements RLS, no-self-approval, immutable read notices, and zero-push compliance", () => {
+  const mig0010 = fs.readFileSync("supabase/migrations/202612220001_tasks_announcements_and_drive_protection.sql", "utf8");
+  const driveTs = fs.readFileSync("supabase/functions/_shared/driveClient.ts", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+  const manifest = fs.readFileSync("app/src/main/AndroidManifest.xml", "utf8");
+  const appGradle = fs.readFileSync("app/build.gradle.kts", "utf8");
+
+  // 1. Existing catalog & migrations preserved
+  assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0010));
+  assert.ok(fs.existsSync("supabase/migrations/202612210002_folder_cleanup_concurrency_guard.sql"));
+
+  // 2. All 7 new tables enable RLS and block direct client INSERT/UPDATE/DELETE
+  for (const tbl of [
+    "tasks",
+    "task_assignments",
+    "task_evidences",
+    "task_events",
+    "announcements",
+    "announcement_targets",
+    "announcement_reads",
+  ]) {
+    assert.ok(mig0010.includes(`CREATE TABLE IF NOT EXISTS public.${tbl}`));
+    assert.ok(mig0010.includes(`ALTER TABLE public.${tbl} ENABLE ROW LEVEL SECURITY;`));
+    assert.ok(mig0010.includes(`REVOKE ALL ON public.${tbl} FROM PUBLIC, anon, authenticated;`));
+    assert.ok(mig0010.includes(`CREATE POLICY p_${tbl}_block_insert ON public.${tbl} FOR INSERT WITH CHECK (FALSE);`));
+    assert.ok(mig0010.includes(`CREATE POLICY p_${tbl}_block_update ON public.${tbl} FOR UPDATE USING (FALSE) WITH CHECK (FALSE);`));
+    assert.ok(mig0010.includes(`CREATE POLICY p_${tbl}_block_delete ON public.${tbl} FOR DELETE USING (FALSE);`));
+  }
+
+  // 3. No self-approval & no editing other employees' tasks
+  const reviewBody = extractFunctionBody(mig0010, "fn_review_task_assignment");
+  assert.ok(reviewBody.includes("v_actor.role <> 'ADMIN'"));
+  assert.ok(reviewBody.includes("v_assignment.assignee_uid = v_actor.id"));
+
+  const empUpdateBody = extractFunctionBody(mig0010, "fn_employee_update_task_assignment");
+  assert.ok(empUpdateBody.includes("v_assignment.assignee_uid <> v_actor.id"));
+
+  // 4. Announcement immutability once read
+  assert.ok(mig0010.includes("trg_announcements_no_silent_edit"));
+  const updateAnnBody = extractFunctionBody(mig0010, "fn_update_announcement");
+  assert.ok(updateAnnBody.includes("v_read_count > 0"));
+
+  // 5. Drive reference & folder protection cover TAREA_EVIDENCIA, task_evidences & SHA-256 deduplication
+  const refBody = extractFunctionBody(mig0010, "fn_is_drive_file_referenced");
+  assert.ok(refBody.includes("public.task_evidences te"));
+  assert.ok(refBody.includes("te2.sha256_hash = df.sha256_hash"));
+  assert.ok(mig0010.includes("'TAREA_EVIDENCIA'"));
+  assert.ok(mig0010.includes("'matherram/tareas'"));
+  assert.ok(driveTs.includes('"Tareas"') && driveTs.includes('"TAREA_EVIDENCIA"'));
+  assert.ok(proxyTs.includes('"TAREA_EVIDENCIA"'));
+
+  // 6. Strict NO-PUSH compliance across Android & Supabase
+  assert.ok(!manifest.includes("POST_NOTIFICATIONS"), "AndroidManifest must NOT request POST_NOTIFICATIONS");
+  assert.ok(!manifest.includes("MatherramMessagingService"), "Messaging service must be removed");
+  assert.ok(!manifest.includes("MESSAGING_EVENT"), "FCM service intent filter must be absent");
+  assert.ok(!fs.existsSync("app/src/main/java/com/example/data/messaging/MatherramMessagingService.kt"));
+  assert.ok(
+    !appGradle.split("\n").some((line) => /^\s*implementation\(libs\.firebase\.messaging\)/.test(line)),
+    "firebase.messaging dependency must remain disabled",
+  );
+  const fnFiles = walkFiles("supabase/functions").filter((f) => f.endsWith(".ts"));
+  for (const fnFile of fnFiles) {
+    const code = fs.readFileSync(fnFile, "utf8");
+    assert.ok(!/fcm\.googleapis\.com|sendPushNotification|FIREBASE_SERVICE_ACCOUNT/i.test(code),
+      `${fnFile} must not implement push dispatch`);
+  }
+
+  // 7. Android size optimization configuration verified
+  assert.ok(appGradle.includes("isMinifyEnabled = true"));
+  assert.ok(appGradle.includes("isShrinkResources = true"));
+  assert.ok(appGradle.includes("isCrunchPngs = true"));
+  assert.ok(appGradle.includes("org/bouncycastle/pqc/**/*.properties"));
+  assert.ok(!appGradle.split("\n").some((line) => /^\s*implementation\(libs\.androidx\.compose\.material\.icons\.extended\)/.test(line)),
+    "Heavy material-icons-extended library must remain excluded");
+  assert.ok(fs.existsSync("app/src/main/java/com/example/ui/theme/MatherramIcons.kt"));
+  assert.ok(!fs.existsSync("app/src/main/res/font/ibm_plex_mono.ttf"));
+  assert.ok(!fs.existsSync("app/src/main/res/font/ibm_plex_sans.ttf"));
+});
+
+test("Tasks & Announcements simulation enforces permission isolation, multi-assignee progress, no self-approval, and immutable read notices", () => {
+  const tasks = [
+    {
+      id: "tsk_1",
+      organization_id: "org_matherram",
+      title: "Acomodar tarima de cemento",
+      requires_photo_evidence: true,
+      assignments: [
+        { id: "tsa_a", assignee_uid: "emp_1", assignee_name: "Ana", status: "SUBMITTED", evidences: [{ id: "ev_1" }], version: 2 },
+        { id: "tsa_b", assignee_uid: "emp_2", assignee_name: "Luis", status: "PENDING", evidences: [], version: 1 },
+        { id: "tsa_adm", assignee_uid: "adm_1", assignee_name: "Jefe", status: "SUBMITTED", evidences: [{ id: "ev_2" }], version: 2 },
+      ],
+    },
+    {
+      id: "tsk_other_org",
+      organization_id: "org_norte",
+      title: "Inventario sucursal norte",
+      requires_photo_evidence: false,
+      assignments: [{ id: "tsa_ext", assignee_uid: "emp_norte", assignee_name: "Pedro", status: "PENDING", evidences: [], version: 1 }],
+    },
+  ];
+
+  // Employee visibility & multi-assignee isolation
+  const visibleForEmp1 = tasks.filter(
+    (t) => t.organization_id === "org_matherram" && t.assignments.some((a) => a.assignee_uid === "emp_1"),
+  );
+  assert.equal(visibleForEmp1.length, 1);
+  assert.equal(visibleForEmp1[0].id, "tsk_1");
+
+  // Multi-assignee aggregate progress for admin: Ana finished (1), Luis pending (1), Jefe finished (1)
+  const submittedOrApproved = tasks[0].assignments.filter((a) => a.status === "SUBMITTED" || a.status === "APPROVED").length;
+  assert.equal(submittedOrApproved, 2);
+
+  // Guard: Employee cannot approve/review own delivery or edit peer's assignment
+  function reviewAssignment(actor, assignmentId, decision, comment) {
+    if (actor.role !== "ADMIN") throw new Error("ADMIN_ONLY");
+    const task = tasks.find((t) => t.organization_id === actor.org && t.assignments.some((a) => a.id === assignmentId));
+    if (!task) throw new Error("NOT_FOUND_OR_OTHER_ORG");
+    const asg = task.assignments.find((a) => a.id === assignmentId);
+    if (asg.assignee_uid === actor.uid) throw new Error("SELF_APPROVAL_FORBIDDEN");
+    if (decision === "CORRECTION_REQUESTED" && (!comment || comment.trim().length < 4)) {
+      throw new Error("CORRECTION_REASON_REQUIRED");
+    }
+    asg.status = decision;
+    asg.review_comment = comment;
+    return asg;
+  }
+
+  assert.throws(
+    () => reviewAssignment({ uid: "emp_1", role: "EMPLOYEE", org: "org_matherram" }, "tsa_a", "APPROVED", ""),
+    /ADMIN_ONLY/,
+  );
+  assert.throws(
+    () => reviewAssignment({ uid: "adm_1", role: "ADMIN", org: "org_matherram" }, "tsa_adm", "APPROVED", "Autoaprobación"),
+    /SELF_APPROVAL_FORBIDDEN/,
+  );
+  assert.throws(
+    () => reviewAssignment({ uid: "adm_1", role: "ADMIN", org: "org_matherram" }, "tsa_ext", "APPROVED", ""),
+    /NOT_FOUND_OR_OTHER_ORG/,
+  );
+  assert.throws(
+    () => reviewAssignment({ uid: "adm_1", role: "ADMIN", org: "org_matherram" }, "tsa_a", "CORRECTION_REQUESTED", "ok"),
+    /CORRECTION_REASON_REQUIRED/,
+  );
+  const reviewed = reviewAssignment({ uid: "adm_1", role: "ADMIN", org: "org_matherram" }, "tsa_a", "APPROVED", "Bien acomodado");
+  assert.equal(reviewed.status, "APPROVED");
+
+  // Guard: Announcement becomes immutable once any read receipt exists
+  const announcements = [
+    { id: "ann_unread", title: "Horario", message: "Abrir 8am", reads: [] },
+    { id: "ann_read", title: "Reglamento", message: "Usar botas", reads: [{ user_id: "emp_1", read_at: "2026-12-22T10:00:00Z" }] },
+  ];
+  function editAnnouncement(id, newTitle) {
+    const ann = announcements.find((a) => a.id === id);
+    if (ann.reads.length > 0) throw new Error("IMMUTABLE_ONCE_READ");
+    ann.title = newTitle;
+    return ann;
+  }
+  assert.equal(editAnnouncement("ann_unread", "Horario actualizado").title, "Horario actualizado");
+  assert.throws(() => editAnnouncement("ann_read", "Cambio silencioso"), /IMMUTABLE_ONCE_READ/);
+});
+
+
 
 
 

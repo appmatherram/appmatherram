@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -18,8 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -113,7 +112,7 @@ fun ReceptionsScreen(
                     MatherramPrimaryButton(
                         text = "Cargar",
                         onClick = onOpenPdfImport,
-                        icon = Icons.Default.UploadFile,
+                        icon = MatherramIcons.UploadFile,
                         accentStyle = true,
                         testTag = "receptions_import_pdf_button",
                     )
@@ -204,7 +203,7 @@ fun ReceptionsScreen(
                         modifier = Modifier.testTag("receptions_retry_deletions_button"),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Sync,
+                            imageVector = MatherramIcons.Sync,
                             contentDescription = "Reintentar eliminaciones pendientes",
                             tint = ext.brandRed,
                         )

@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -22,7 +23,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Search
@@ -332,7 +332,7 @@ private fun LocationResultSection(
                                         modifier = Modifier.testTag("locate_view_photo_${mv.id}_${alloc.warehouseId}"),
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.Image,
+                                            imageVector = MatherramIcons.Image,
                                             contentDescription = "Ver foto",
                                             tint = ext.brandRed,
                                             modifier = Modifier.size(16.dp),

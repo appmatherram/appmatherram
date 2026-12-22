@@ -100,13 +100,21 @@ class LocalInvoiceExtractor(private val context: Context) {
                 )
             }
 
-            val sha256 = computeSha256Hex(rawBytes)
+            onProgress("Optimizando estructura PDF localmente…")
+            ensurePdfBoxInitialized()
+            val optResult = PdfOptimizer.optimizePdfBytes(rawBytes, context)
+            val effectiveBytes = optResult.bytes
+            val sha256 = computeSha256Hex(effectiveBytes)
             val displayName = resolveFileName(uri) ?: "factura_${sha256.take(8)}.pdf"
             val invoicesDir = File(context.filesDir, "invoices").apply { mkdirs() }
             val localFile = File(invoicesDir, "$sha256.pdf")
-            FileOutputStream(localFile).use { it.write(rawBytes) }
-
-            ensurePdfBoxInitialized()
+            FileOutputStream(localFile).use { it.write(effectiveBytes) }
+            if (optResult.status == PdfOptimizationStatus.OPTIMIZED && optResult.originalBytes > optResult.finalBytes) {
+                Log.i(
+                    TAG,
+                    "PDF optimizado sin pérdida: ${optResult.originalBytes} B -> ${optResult.finalBytes} B (${optResult.kind})",
+                )
+            }
 
             val tokensByPage = linkedMapOf<Int, List<PositionedToken>>()
             var digitalPages = 0

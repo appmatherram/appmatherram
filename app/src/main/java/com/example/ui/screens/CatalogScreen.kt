@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -21,14 +22,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Rule
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -141,7 +136,7 @@ fun CatalogScreen(
                     modifier = Modifier.testTag("catalog_sync_cache_button"),
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Sync,
+                        imageVector = MatherramIcons.Sync,
                         contentDescription = "Actualizar catálogo",
                         tint = MaterialTheme.colorScheme.onSurface,
                     )
@@ -163,7 +158,7 @@ fun CatalogScreen(
                     ) {
                         DropdownMenuItem(
                             text = { Text("Sinónimos ferreteros") },
-                            leadingIcon = { Icon(Icons.Default.Tune, contentDescription = null) },
+                            leadingIcon = { Icon(MatherramIcons.Tune, contentDescription = null) },
                             onClick = {
                                 showMoreMenu = false
                                 showSynonymsDialog = true
@@ -173,7 +168,7 @@ fun CatalogScreen(
                         if (canManage) {
                             DropdownMenuItem(
                                 text = { Text("Reglas por proveedor (RFC)") },
-                                leadingIcon = { Icon(Icons.Default.Rule, contentDescription = null) },
+                                leadingIcon = { Icon(MatherramIcons.Rule, contentDescription = null) },
                                 onClick = {
                                     showMoreMenu = false
                                     showSupplierRulesDialog = true
@@ -281,7 +276,7 @@ fun CatalogScreen(
                     )
                     MatherramSecondaryButton(
                         text = "Importar Excel/CSV",
-                        icon = Icons.Default.UploadFile,
+                        icon = MatherramIcons.UploadFile,
                         enabled = isOnline,
                         onClick = {
                             spreadsheetPicker.launch(
@@ -332,7 +327,7 @@ fun CatalogScreen(
                     } else {
                         "No encontramos productos para \"$searchQuery\"."
                     },
-                    icon = Icons.Default.Inventory2,
+                    icon = MatherramIcons.Inventory2,
                 )
             }
             else -> {
@@ -630,7 +625,7 @@ private fun MasterProductRow(
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onViewHistory, modifier = Modifier.minimumInteractiveComponentSize()) {
-                    Icon(Icons.Default.History, contentDescription = "Ver historial de ${product.productName}", tint = ext.textSecondary)
+                    Icon(MatherramIcons.History, contentDescription = "Ver historial de ${product.productName}", tint = ext.textSecondary)
                 }
                 if (canManage) {
                     IconButton(onClick = onEdit, modifier = Modifier.minimumInteractiveComponentSize()) {

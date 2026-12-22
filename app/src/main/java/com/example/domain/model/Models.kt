@@ -234,6 +234,7 @@ data class UserAccount(
     val roleEnum: UserRole get() = UserRole.fromRaw(role)
     val statusEnum: UserStatus get() = UserStatus.fromRaw(status, legacyActive = active)
     val isOperational: Boolean get() = active && statusEnum == UserStatus.ACTIVE
+    val uid: String get() = userId.ifBlank { id }
 }
 
 @Keep

@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -20,21 +21,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.EditNote
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Group
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.HourglassTop
-import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -149,14 +139,14 @@ fun InvoiceDetailScreen(
                 if (invoice != null) {
                     IconButton(onClick = { showMovementsDialog = true }) {
                         Icon(
-                            imageVector = Icons.Default.History,
+                            imageVector = MatherramIcons.History,
                             contentDescription = "Ver movimientos",
                             tint = MaterialTheme.colorScheme.onSurface,
                         )
                     }
                     IconButton(onClick = { showParticipantsDialog = true }) {
                         Icon(
-                            imageVector = Icons.Default.Group,
+                            imageVector = MatherramIcons.Group,
                             contentDescription = "Ver equipo participante",
                             tint = MaterialTheme.colorScheme.onSurface,
                         )
@@ -166,7 +156,7 @@ fun InvoiceDetailScreen(
                         modifier = Modifier.testTag("invoice_detail_report_button"),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Assessment,
+                            imageVector = MatherramIcons.Assessment,
                             contentDescription = "Reporte y cierre",
                             tint = MaterialTheme.colorScheme.onSurface,
                         )
@@ -252,7 +242,7 @@ fun InvoiceDetailScreen(
                             enabled = isOnline,
                             onClick = { attachPdfLauncher.launch(arrayOf("application/pdf")) },
                         ) {
-                            Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = ext.brandRed)
+                            Icon(MatherramIcons.PictureAsPdf, contentDescription = null, tint = ext.brandRed)
                             Text(" Adjuntar PDF visual", color = ext.brandRed)
                         }
                     }
@@ -411,7 +401,7 @@ fun InvoiceDetailScreen(
                                 text = "Autorizar recepción",
                                 onClick = onApprovePendingValidation,
                                 enabled = isOnline,
-                                icon = Icons.Default.TaskAlt,
+                                icon = MatherramIcons.TaskAlt,
                                 accentStyle = true,
                                 modifier = Modifier.fillMaxWidth(),
                                 testTag = "invoice_validate_release_button",
@@ -426,7 +416,7 @@ fun InvoiceDetailScreen(
                                 StatusTag(
                                     label = "Esperando autorización del supervisor",
                                     tone = StatusTone.REVIEW,
-                                    icon = Icons.Default.HourglassTop,
+                                    icon = MatherramIcons.HourglassTop,
                                 )
                             }
                         }
@@ -434,7 +424,7 @@ fun InvoiceDetailScreen(
                             MatherramPrimaryButton(
                                 text = "Escanear producto",
                                 onClick = onOpenScanner,
-                                icon = Icons.Default.QrCodeScanner,
+                                icon = MatherramIcons.QrCodeScanner,
                                 accentStyle = true,
                                 modifier = Modifier.weight(1f),
                                 testTag = "invoice_detail_scan_button",
@@ -443,7 +433,7 @@ fun InvoiceDetailScreen(
                                 MatherramSecondaryButton(
                                     text = if (invoice.pendingCodes == 0L && invoice.partialCodes == 0L) "Cerrar" else "Reporte",
                                     onClick = onOpenClosureReport,
-                                    icon = Icons.Default.Assessment,
+                                    icon = MatherramIcons.Assessment,
                                     testTag = "invoice_detail_close_button",
                                 )
                             }
@@ -452,7 +442,7 @@ fun InvoiceDetailScreen(
                             MatherramSecondaryButton(
                                 text = "Ver reporte y exportar",
                                 onClick = onOpenClosureReport,
-                                icon = Icons.Default.Assessment,
+                                icon = MatherramIcons.Assessment,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -548,7 +538,7 @@ fun InvoiceDetailScreen(
                                 inspectedCountedItem = null
                                 associateCatalogTarget = target
                             }) {
-                                Icon(Icons.Default.Link, contentDescription = null, tint = ext.brandRed)
+                                Icon(MatherramIcons.Link, contentDescription = null, tint = ext.brandRed)
                                 Text(" Vincular catálogo", color = ext.brandRed)
                             }
                             TextButton(onClick = {
@@ -565,7 +555,7 @@ fun InvoiceDetailScreen(
                             MatherramSecondaryButton(
                                 text = "Solicitar corrección",
                                 onClick = { showCorrectionForm = true },
-                                icon = Icons.Default.EditNote,
+                                icon = MatherramIcons.EditNote,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         } else {
@@ -766,22 +756,22 @@ private fun InvoiceItemOperationalRow(
 
     val (tone, icon, statusLabel) = when {
         item.excludedNonInventory -> Triple(StatusTone.NEUTRAL, Icons.Default.CheckCircle, "No inv.")
-        effectiveStatus == ItemCountStatus.PENDING -> Triple(StatusTone.PENDING, Icons.Default.HourglassTop, "Pendiente")
+        effectiveStatus == ItemCountStatus.PENDING -> Triple(StatusTone.PENDING, MatherramIcons.HourglassTop, "Pendiente")
         effectiveStatus == ItemCountStatus.PARTIAL -> Triple(
             StatusTone.REVIEW,
-            Icons.Default.HourglassTop,
+            MatherramIcons.HourglassTop,
             "Parcial ${item.receivedQuantity ?: 0}/${item.expectedQuantity}",
         )
         effectiveStatus == ItemCountStatus.IN_REVIEW -> Triple(
             StatusTone.REVIEW,
-            if (!lockedByOther) Icons.Default.LockOpen else Icons.Default.Lock,
+            if (!lockedByOther) MatherramIcons.LockOpen else Icons.Default.Lock,
             if (!lockedByOther) "Tu reserva" else "En revisión",
         )
         effectiveStatus == ItemCountStatus.EXACT -> Triple(StatusTone.CORRECT, Icons.Default.CheckCircle, "Correcto")
         else -> {
             val d = item.difference ?: 0L
             val label = if (d < 0L) "Faltan ${-d}" else "Sobran +$d"
-            Triple(StatusTone.INCIDENT, Icons.Default.ErrorOutline, label)
+            Triple(StatusTone.INCIDENT, MatherramIcons.ErrorOutline, label)
         }
     }
 

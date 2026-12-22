@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
@@ -20,22 +21,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Logout
-import androidx.compose.material.icons.filled.AdminPanelSettings
-import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.LockReset
-import androidx.compose.material.icons.filled.OpenInNew
-import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.RestartAlt
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
@@ -218,7 +205,7 @@ fun AccountTeamScreen(
                         horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.WarningAmber,
+                            imageVector = MatherramIcons.WarningAmber,
                             contentDescription = null,
                             tint = ext.statusReview,
                         )
@@ -307,7 +294,7 @@ fun AccountTeamScreen(
                                 StatusTag(
                                     label = account.roleEnum.labelEs,
                                     tone = StatusTone.NEUTRAL,
-                                    icon = if (isAdmin) Icons.Default.AdminPanelSettings else Icons.Default.VerifiedUser,
+                                    icon = if (isAdmin) MatherramIcons.AdminPanelSettings else MatherramIcons.VerifiedUser,
                                 )
                                 StatusTag(
                                     label = if (account.active) "Activa" else "Inactiva",
@@ -317,7 +304,7 @@ fun AccountTeamScreen(
 
                             MatherramSecondaryButton(
                                 text = "Cambiar contraseña",
-                                icon = Icons.Default.Key,
+                                icon = MatherramIcons.Key,
                                 enabled = isOnline,
                                 onClick = { showChangePassword = true },
                                 modifier = Modifier.fillMaxWidth(),
@@ -369,7 +356,7 @@ fun AccountTeamScreen(
                     ) {
                         MatherramSecondaryButton(
                             text = "Cerrar sesión",
-                            icon = Icons.AutoMirrored.Filled.Logout,
+                            icon = MatherramIcons.Logout,
                             destructive = true,
                             onClick = { showSignOutConfirm = true },
                             modifier = Modifier.fillMaxWidth(),
@@ -391,7 +378,7 @@ fun AccountTeamScreen(
                             ) {
                                 MatherramPrimaryButton(
                                     text = "Nuevo empleado",
-                                    icon = Icons.Default.PersonAdd,
+                                    icon = MatherramIcons.PersonAdd,
                                     enabled = isOnline,
                                     accentStyle = true,
                                     onClick = { showCreateEmployeeDialog = true },
@@ -575,7 +562,7 @@ fun AccountTeamScreen(
                             )
                             MatherramPrimaryButton(
                                 text = "Guardar reglas",
-                                icon = Icons.Default.Save,
+                                icon = MatherramIcons.Save,
                                 accentStyle = false,
                                 enabled = isOnline,
                                 onClick = {
@@ -622,7 +609,7 @@ fun AccountTeamScreen(
                                         systemHealth.isSupabaseConfigured -> StatusTone.CORRECT
                                         else -> StatusTone.NEUTRAL
                                     },
-                                    icon = Icons.Default.CloudDone,
+                                    icon = MatherramIcons.CloudDone,
                                 )
                             }
 
@@ -637,7 +624,7 @@ fun AccountTeamScreen(
                                     horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.WarningAmber,
+                                        imageVector = MatherramIcons.WarningAmber,
                                         contentDescription = null,
                                         tint = ext.statusReview,
                                     )
@@ -772,7 +759,7 @@ fun AccountTeamScreen(
                             ) {
                                 MatherramPrimaryButton(
                                     text = if (isBackingUpToDrive) "Respaldando…" else "Respaldar",
-                                    icon = Icons.Default.CloudUpload,
+                                    icon = MatherramIcons.CloudUpload,
                                     accentStyle = true,
                                     loading = isBackingUpToDrive,
                                     enabled = isOnline && !isBackingUpToDrive && SupabaseConfig.isConfigured,
@@ -782,7 +769,7 @@ fun AccountTeamScreen(
                                 )
                                 MatherramSecondaryButton(
                                     text = "Subir cola ($pendingSyncOpsCount)",
-                                    icon = Icons.Default.Sync,
+                                    icon = MatherramIcons.Sync,
                                     enabled = isOnline,
                                     onClick = { viewModel.triggerManualSyncNow() },
                                     modifier = Modifier.weight(1f),
@@ -792,7 +779,7 @@ fun AccountTeamScreen(
                             if (totalPendingDeletions > 0) {
                                 MatherramSecondaryButton(
                                     text = if (isRetryingDeletions) "Reintentando…" else "Reintentar eliminaciones ($totalPendingDeletions)",
-                                    icon = Icons.Default.Sync,
+                                    icon = MatherramIcons.Sync,
                                     enabled = !isRetryingDeletions,
                                     onClick = { viewModel.retryPendingDeletionsNow(context) },
                                     modifier = Modifier.fillMaxWidth(),
@@ -802,7 +789,7 @@ fun AccountTeamScreen(
                             if (SupabaseConfig.isConfigured) {
                                 MatherramSecondaryButton(
                                     text = if (isPruningStorage) "Limpiando…" else "Limpiar temporales",
-                                    icon = Icons.Default.DeleteSweep,
+                                    icon = MatherramIcons.DeleteSweep,
                                     enabled = isOnline && !isPruningStorage,
                                     onClick = { viewModel.pruneDatabaseStorage() },
                                     modifier = Modifier.fillMaxWidth(),
@@ -810,7 +797,7 @@ fun AccountTeamScreen(
                                 )
                                 MatherramSecondaryButton(
                                     text = if (isRecoveringOrphans) "Analizando Drive…" else "Recuperar huérfanos en Drive",
-                                    icon = Icons.Default.DeleteSweep,
+                                    icon = MatherramIcons.DeleteSweep,
                                     enabled = isOnline && !isRecoveringOrphans,
                                     onClick = { viewModel.scanDriveOrphans() },
                                     modifier = Modifier.fillMaxWidth(),
@@ -834,7 +821,7 @@ fun AccountTeamScreen(
                                 }
                                 MatherramSecondaryButton(
                                     text = if (isCleaningEmptyFolders) "Analizando carpetas…" else "Limpiar carpetas vacías en Drive",
-                                    icon = Icons.Default.DeleteSweep,
+                                    icon = MatherramIcons.DeleteSweep,
                                     enabled = isOnline && !isCleaningEmptyFolders,
                                     onClick = { viewModel.scanEmptyDriveFolders() },
                                     modifier = Modifier.fillMaxWidth(),
@@ -900,7 +887,7 @@ fun AccountTeamScreen(
                                             CatalogSyncPhase.UP_TO_DATE -> StatusTone.CORRECT
                                             CatalogSyncPhase.IDLE -> if (syncStatus.localProductCount > 0) StatusTone.CORRECT else StatusTone.NEUTRAL
                                         },
-                                        icon = Icons.Default.CloudDone,
+                                        icon = MatherramIcons.CloudDone,
                                     )
                                 }
                                 Text(
@@ -915,7 +902,7 @@ fun AccountTeamScreen(
                                     ) {
                                         MatherramPrimaryButton(
                                             text = if (syncStatus.phase == CatalogSyncPhase.UPDATING) "Sincronizando…" else "Sincronizar cambios",
-                                            icon = Icons.Default.Sync,
+                                            icon = MatherramIcons.Sync,
                                             accentStyle = false,
                                             enabled = isOnline && syncStatus.phase != CatalogSyncPhase.UPDATING,
                                             onClick = { catalogViewModel.syncCatalogIncrementalNow(forceFull = false) },
@@ -974,7 +961,7 @@ fun AccountTeamScreen(
                                             inspection?.manifestExists == true || syncStatus.manifestVersion > 0L -> StatusTone.CORRECT
                                             else -> StatusTone.NEUTRAL
                                         },
-                                        icon = Icons.Default.CloudDone,
+                                        icon = MatherramIcons.CloudDone,
                                     )
                                 }
 
@@ -1013,7 +1000,7 @@ fun AccountTeamScreen(
                                         if (needsInitial) {
                                             MatherramPrimaryButton(
                                                 text = if (needsResume) "Reanudar" else "Preparar catálogo",
-                                                icon = Icons.Default.Sync,
+                                                icon = MatherramIcons.Sync,
                                                 accentStyle = true,
                                                 enabled = isOnline && !isMigratingCatalog,
                                                 onClick = { catalogViewModel.startOrResumeCatalogMigration() },
@@ -1050,14 +1037,14 @@ fun AccountTeamScreen(
                                 ) {
                                     MatherramSecondaryButton(
                                         text = "Reiniciar",
-                                        icon = Icons.Default.RestartAlt,
+                                        icon = MatherramIcons.RestartAlt,
                                         onClick = { viewModel.resetFirestoreSessionDiagnostics() },
                                         modifier = Modifier.weight(1f),
                                         testTag = "reset_firestore_diagnostics_button",
                                     )
                                     MatherramSecondaryButton(
                                         text = "Abrir Firebase",
-                                        icon = Icons.Default.OpenInNew,
+                                        icon = MatherramIcons.OpenInNew,
                                         onClick = {
                                             runCatching {
                                                 context.startActivity(
@@ -1347,7 +1334,7 @@ fun AccountTeamScreen(
                     HorizontalDivider(color = ext.divider)
                     MatherramSecondaryButton(
                         text = "Nueva contraseña temporal",
-                        icon = Icons.Default.LockReset,
+                        icon = MatherramIcons.LockReset,
                         enabled = isOnline && !isSaving,
                         onClick = {
                             editingEmployee = null

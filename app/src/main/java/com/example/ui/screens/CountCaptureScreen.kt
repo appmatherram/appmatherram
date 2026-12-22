@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -32,19 +33,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudOff
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Place
-import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.Remove
-import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Timer
-import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -309,13 +301,13 @@ fun CountCaptureScreen(
                         StatusTag(
                             label = "%02d:%02d".format(mins, secs),
                             tone = if (remainingSeconds <= 45L) StatusTone.INCIDENT else StatusTone.REVIEW,
-                            icon = Icons.Default.Timer,
+                            icon = MatherramIcons.Timer,
                         )
                     } else {
                         StatusTag(
                             label = "Expirada",
                             tone = StatusTone.INCIDENT,
-                            icon = Icons.Default.Timer,
+                            icon = MatherramIcons.Timer,
                         )
                     }
                 }
@@ -333,7 +325,7 @@ fun CountCaptureScreen(
                 horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
             ) {
                 Icon(
-                    imageVector = Icons.Default.Save,
+                    imageVector = MatherramIcons.Save,
                     contentDescription = null,
                     tint = ext.statusReview,
                     modifier = Modifier.size(16.dp),
@@ -397,7 +389,7 @@ fun CountCaptureScreen(
                 Spacer(Modifier.height(MatherramSpacing.lg))
                 MatherramPrimaryButton(
                     text = "Escanear siguiente",
-                    icon = Icons.Default.QrCodeScanner,
+                    icon = MatherramIcons.QrCodeScanner,
                     onClick = onScanNext,
                     accentStyle = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -472,7 +464,7 @@ fun CountCaptureScreen(
                         StatusTag(
                             label = if (savedDraft?.pendingUpload == true) "Pendiente de subir" else "Borrador recuperado",
                             tone = StatusTone.REVIEW,
-                            icon = Icons.Default.CloudOff,
+                            icon = MatherramIcons.CloudOff,
                         )
                     }
                 }
@@ -557,12 +549,12 @@ fun CountCaptureScreen(
                             diff < 0 -> Triple(
                                 StatusTone.REVIEW,
                                 "Parcial ($cumulativeAfter / $expectedQty) · faltan ${abs(diff)}",
-                                Icons.Default.WarningAmber,
+                                MatherramIcons.WarningAmber,
                             )
                             else -> Triple(
                                 StatusTone.INCIDENT,
                                 "Sobrante (+$diff sobre $expectedQty)",
-                                Icons.Default.WarningAmber,
+                                MatherramIcons.WarningAmber,
                             )
                         }
                         StatusTag(label = verdictText, tone = tone, icon = icon)
@@ -921,7 +913,7 @@ fun CountCaptureScreen(
                     if (useLocalDraftMode) {
                         MatherramSecondaryButton(
                             text = "Guardar borrador",
-                            icon = Icons.Default.Save,
+                            icon = MatherramIcons.Save,
                             enabled = receivedQty != null && shelfQty != null && shelfQty <= receivedQty &&
                                 (validation.isValid || validation.requiresZeroConfirmation),
                             onClick = {
@@ -1126,7 +1118,7 @@ private fun WarehouseAllocationCard(
                 onClick = onRemoveAllocation,
                 modifier = Modifier.minimumInteractiveComponentSize(),
             ) {
-                Icon(Icons.Default.DeleteOutline, contentDescription = "Eliminar bodega", tint = ext.statusIncident)
+                Icon(MatherramIcons.DeleteOutline, contentDescription = "Eliminar bodega", tint = ext.statusIncident)
             }
         }
 
@@ -1168,7 +1160,7 @@ private fun WarehouseAllocationCard(
             ) {
                 MatherramPrimaryButton(
                     text = "Tomar foto",
-                    icon = Icons.Default.CameraAlt,
+                    icon = MatherramIcons.CameraAlt,
                     accentStyle = !hasPhoto,
                     onClick = onTakePhoto,
                     modifier = Modifier.weight(1f),
@@ -1177,7 +1169,7 @@ private fun WarehouseAllocationCard(
                 if (canReusePhotos) {
                     MatherramSecondaryButton(
                         text = "Otra de factura",
-                        icon = Icons.Default.ContentCopy,
+                        icon = MatherramIcons.ContentCopy,
                         onClick = onReuseExistingPhoto,
                         modifier = Modifier.weight(1f),
                     )
@@ -1406,7 +1398,7 @@ private fun NumericStepperField(
         ) {
             StepperButton(
                 label = "−1",
-                icon = Icons.Default.Remove,
+                icon = MatherramIcons.Remove,
                 onClick = { onDelta(-1) },
                 testTag = "${inputTestTag}_minus_1",
             )

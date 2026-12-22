@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -18,14 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.DeleteForever
-import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.TableChart
-import androidx.compose.material.icons.filled.Verified
-import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -374,7 +368,7 @@ fun ReceptionClosureScreen(
                 ) {
                     MatherramPrimaryButton(
                         text = "Exportar PDF",
-                        icon = Icons.Default.PictureAsPdf,
+                        icon = MatherramIcons.PictureAsPdf,
                         accentStyle = false,
                         onClick = { showPdfExportChoiceDialog = true },
                         modifier = Modifier.weight(1f),
@@ -382,7 +376,7 @@ fun ReceptionClosureScreen(
                     )
                     MatherramSecondaryButton(
                         text = "Exportar CSV",
-                        icon = Icons.Default.TableChart,
+                        icon = MatherramIcons.TableChart,
                         onClick = { viewModel.exportReceptionCsv(currentInvoice, items) },
                         modifier = Modifier.weight(1f),
                         testTag = "closure_export_csv_button",
@@ -430,7 +424,7 @@ fun ReceptionClosureScreen(
                             )
                             MatherramPrimaryButton(
                                 text = "Cerrar recepción",
-                                icon = Icons.Default.Verified,
+                                icon = MatherramIcons.Verified,
                                 enabled = canClose,
                                 accentStyle = true,
                                 onClick = {
@@ -441,7 +435,7 @@ fun ReceptionClosureScreen(
                             )
                             MatherramSecondaryButton(
                                 text = "Cancelar factura",
-                                icon = Icons.Default.Cancel,
+                                icon = MatherramIcons.Cancel,
                                 destructive = true,
                                 enabled = isOnline,
                                 onClick = { showCancelDialog = true },
@@ -470,7 +464,7 @@ fun ReceptionClosureScreen(
                             }
                             MatherramSecondaryButton(
                                 text = "Reabrir recepción",
-                                icon = Icons.Default.LockOpen,
+                                icon = MatherramIcons.LockOpen,
                                 enabled = isOnline,
                                 onClick = { showReopenDialog = true },
                                 modifier = Modifier.fillMaxWidth(),
@@ -516,7 +510,7 @@ fun ReceptionClosureScreen(
                                     queuedOpForInvoice != null -> "En cola para eliminar"
                                     else -> "Eliminar recepción"
                                 },
-                                icon = Icons.Default.DeleteForever,
+                                icon = MatherramIcons.DeleteForever,
                                 destructive = true,
                                 enabled = !isDeletingThis && queuedOpForInvoice == null,
                                 onClick = { showDeleteDialog = true },
@@ -801,7 +795,7 @@ private fun ChecklistRow(
         horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
     ) {
         Icon(
-            imageVector = if (passed && !warning) Icons.Default.CheckCircle else Icons.Default.WarningAmber,
+            imageVector = if (passed && !warning) Icons.Default.CheckCircle else MatherramIcons.WarningAmber,
             contentDescription = null,
             tint = tint,
             modifier = Modifier.size(18.dp),

@@ -685,30 +685,6 @@ class UserRepository(
         }
     }
 
-    suspend fun syncFcmToken(uid: String, token: String) {
-        if (uid.isBlank() || token.isBlank()) return
-        if (useSupabase) {
-            runCatching {
-                supabaseHttp.restPatch(
-                    "users",
-                    mapOf("id" to "eq.$uid"),
-                    JSONObject().put("fcm_token", token.take(300)).toString(),
-                )
-            }
-            return
-        }
-        if (FirestoreQuotaGuard.isQuotaCooldownActive()) return
-        runCatching {
-            db.collection("users").document(uid).update(
-                mapOf(
-                    "fcmToken" to token.take(300),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                ),
-            ).await()
-            FirestoreDiagnostics.recordWrite("user_fcm_sync", 1)
-        }
-    }
-
     /**
      * Aprueba una solicitud de acceso pendiente asignando el rol (por defecto Empleado),
      * activando la cuenta y notificando al usuario.

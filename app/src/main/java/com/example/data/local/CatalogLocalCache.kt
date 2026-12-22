@@ -27,7 +27,7 @@ import java.util.Date
 import java.util.Locale
 
 private const val CACHE_DB_NAME = "matherram_catalog_cache.db"
-const val CATALOG_CACHE_DB_VERSION = 3
+const val CATALOG_CACHE_DB_VERSION = 4
 
 data class LocalManifestState(
     val manifestVersion: Long = 0L,
@@ -77,6 +77,7 @@ class CatalogLocalCache(
         createCoreTables(db)
         createV2IndexesAndTables(db)
         createV3SyncAndDriveTables(db)
+        createV4TasksAnnouncementsTables(db)
     }
 
     private fun createCoreTables(db: SQLiteDatabase) {
@@ -278,6 +279,9 @@ class CatalogLocalCache(
         if (oldVersion < 3) {
             createV3SyncAndDriveTables(db)
         }
+        if (oldVersion < 4) {
+            createV4TasksAnnouncementsTables(db)
+        }
     }
 
     private fun createV3SyncAndDriveTables(db: SQLiteDatabase) {
@@ -315,6 +319,49 @@ class CatalogLocalCache(
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_drive_cache_sha ON drive_file_cache(sha256)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_drive_cache_lru ON drive_file_cache(last_accessed_ms)")
+    }
+
+    private fun createV4TasksAnnouncementsTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS tasks_cache (
+                task_id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                due_at_iso TEXT,
+                updated_at_iso TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                cached_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_tasks_cache_org ON tasks_cache(organization_id, status, updated_at_iso)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS announcements_cache (
+                announcement_id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                created_at_iso TEXT NOT NULL,
+                raw_json TEXT NOT NULL,
+                cached_at_ms INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_ann_cache_org ON announcements_cache(organization_id, priority, created_at_iso)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS inbox_badges_cache (
+                user_id TEXT PRIMARY KEY,
+                pending_tasks INTEGER NOT NULL DEFAULT 0,
+                review_tasks INTEGER NOT NULL DEFAULT 0,
+                unread_announcements INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent(),
+        )
     }
 
     private fun backfillV2IndexesFromExistingProducts(db: SQLiteDatabase) {
@@ -1476,6 +1523,240 @@ class CatalogLocalCache(
             lastCatalogSyncMs = manifest.lastSyncMs,
             catalogVersion = manifest.manifestVersion,
         )
+    }
+
+    // --- V4: CACHÉ LOCAL DE TAREAS, COMUNICADOS Y BADGES INTERNOS ---
+
+    fun saveTasksPageCache(
+        itemsArray: JSONArray,
+        organizationId: String,
+        replaceExistingForOrg: Boolean = false,
+    ) {
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            if (replaceExistingForOrg) {
+                db.delete("tasks_cache", "organization_id = ?", arrayOf(organizationId))
+            }
+            for (i in 0 until itemsArray.length()) {
+                val obj = itemsArray.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isBlank()) continue
+                val cv = ContentValues().apply {
+                    put("task_id", id)
+                    put("organization_id", obj.optString("organization_id", organizationId))
+                    put("status", obj.optString("status", "ACTIVE"))
+                    put("due_at_iso", obj.optString("due_at", "").takeIf { it.isNotBlank() && it != "null" })
+                    put("updated_at_iso", obj.optString("updated_at", ""))
+                    put("raw_json", obj.toString())
+                    put("cached_at_ms", now)
+                }
+                db.insertWithOnConflict("tasks_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getCachedTasks(
+        organizationId: String,
+        limit: Int = 60,
+        offset: Int = 0,
+    ): List<com.example.domain.model.TaskItem> {
+        val rawItems = mutableListOf<com.example.domain.model.TaskItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT raw_json FROM tasks_cache
+            WHERE organization_id = ?
+            ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END,
+                     COALESCE(due_at_iso, '9999') ASC,
+                     updated_at_iso DESC
+            LIMIT ? OFFSET ?
+            """.trimIndent(),
+            arrayOf(organizationId, limit.toString(), offset.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val raw = c.getString(0)
+                runCatching {
+                    val obj = org.json.JSONObject(raw)
+                    with(com.example.data.remote.TasksAnnouncementsMappers) {
+                        rawItems.add(obj.toTaskItem())
+                    }
+                }
+            }
+        }
+        val pendingOps = getPendingSyncOps(limit = 100).filter { it.opType.isTaskOrAnnouncementOp }
+        if (pendingOps.isEmpty()) return rawItems
+
+        val opsByAssignment = pendingOps.groupBy { it.itemId }
+        return rawItems.map { task ->
+            val updatedAssignments = task.assignments.map { asg ->
+                val ops = opsByAssignment[asg.id].orEmpty()
+                if (ops.isEmpty()) {
+                    asg
+                } else {
+                    val hasError = ops.any { it.status == SyncOpStatus.FAILED && !it.lastError.isNullOrBlank() }
+                    val lastErr = ops.lastOrNull { !it.lastError.isNullOrBlank() }?.lastError
+                    var targetStatus = asg.status
+                    var extraComment = asg.employeeComment
+                    val extraEvidences = asg.evidences.toMutableList()
+                    ops.forEach { op ->
+                        val p = runCatching { org.json.JSONObject(op.payloadJson) }.getOrNull()
+                        when (op.opType) {
+                            SyncOpType.TASK_START -> {
+                                if (targetStatus == com.example.domain.model.TaskAssignmentStatus.PENDING ||
+                                    targetStatus == com.example.domain.model.TaskAssignmentStatus.CORRECTION_REQUESTED
+                                ) {
+                                    targetStatus = com.example.domain.model.TaskAssignmentStatus.IN_PROGRESS
+                                }
+                                p?.optString("comment", "")?.takeIf { it.isNotBlank() }?.let { extraComment = it }
+                            }
+                            SyncOpType.TASK_SUBMIT -> {
+                                targetStatus = com.example.domain.model.TaskAssignmentStatus.SUBMITTED
+                                p?.optString("comment", "")?.takeIf { it.isNotBlank() }?.let { extraComment = it }
+                            }
+                            SyncOpType.TASK_UPLOAD_EVIDENCE -> {
+                                val localPath = p?.optString("localFilePath", "") ?: ""
+                                if (localPath.isNotBlank() && extraEvidences.none { it.localPendingPath == localPath }) {
+                                    extraEvidences.add(
+                                        com.example.domain.model.TaskEvidence(
+                                            id = op.operationId,
+                                            assignmentId = asg.id,
+                                            storagePath = "local://$localPath",
+                                            sha256Hash = p?.optString("sha256Hex", "") ?: "",
+                                            compressedBytes = p?.optLong("compressedBytes", 0L) ?: 0L,
+                                            caption = p?.optString("caption", "")?.takeIf { it.isNotBlank() },
+                                            uploadedByUid = asg.assigneeUid,
+                                            uploadedByName = asg.assigneeName,
+                                            localPendingPath = localPath,
+                                        ),
+                                    )
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+                    asg.copy(
+                        status = targetStatus,
+                        employeeComment = extraComment,
+                        evidences = extraEvidences,
+                        localSyncBadge = if (hasError) com.example.domain.model.LocalSyncBadge.ERROR else com.example.domain.model.LocalSyncBadge.PENDING,
+                        localSyncError = lastErr,
+                    )
+                }
+            }
+            task.copy(assignments = updatedAssignments)
+        }
+    }
+
+    fun saveAnnouncementsPageCache(
+        itemsArray: JSONArray,
+        organizationId: String,
+        replaceExistingForOrg: Boolean = false,
+    ) {
+        val db = writableDatabase
+        val now = System.currentTimeMillis()
+        db.beginTransaction()
+        try {
+            if (replaceExistingForOrg) {
+                db.delete("announcements_cache", "organization_id = ?", arrayOf(organizationId))
+            }
+            for (i in 0 until itemsArray.length()) {
+                val obj = itemsArray.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isBlank()) continue
+                val cv = ContentValues().apply {
+                    put("announcement_id", id)
+                    put("organization_id", obj.optString("organization_id", organizationId))
+                    put("priority", obj.optString("priority", "NORMAL"))
+                    put("created_at_iso", obj.optString("created_at", ""))
+                    put("raw_json", obj.toString())
+                    put("cached_at_ms", now)
+                }
+                db.insertWithOnConflict("announcements_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun getCachedAnnouncements(
+        organizationId: String,
+        limit: Int = 60,
+        offset: Int = 0,
+    ): List<com.example.domain.model.AnnouncementItem> {
+        val list = mutableListOf<com.example.domain.model.AnnouncementItem>()
+        readableDatabase.rawQuery(
+            """
+            SELECT raw_json FROM announcements_cache
+            WHERE organization_id = ?
+            ORDER BY CASE WHEN priority = 'IMPORTANT' THEN 0 ELSE 1 END,
+                     created_at_iso DESC
+            LIMIT ? OFFSET ?
+            """.trimIndent(),
+            arrayOf(organizationId, limit.toString(), offset.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                runCatching {
+                    val obj = org.json.JSONObject(c.getString(0))
+                    with(com.example.data.remote.TasksAnnouncementsMappers) {
+                        list.add(obj.toAnnouncementItem())
+                    }
+                }
+            }
+        }
+        val pendingReads = getPendingSyncOps(limit = 100)
+            .filter { it.opType == SyncOpType.ANNOUNCEMENT_READ }
+            .associateBy { it.invoiceId }
+        if (pendingReads.isEmpty()) return list
+
+        return list.map { ann ->
+            val pending = pendingReads[ann.id] ?: return@map ann
+            val p = runCatching { org.json.JSONObject(pending.payloadJson) }.getOrNull()
+            val confirmed = p?.optBoolean("confirm", false) == true
+            ann.copy(
+                myReadAtIso = ann.myReadAtIso ?: "pending_local",
+                myConfirmedAtIso = if (confirmed) (ann.myConfirmedAtIso ?: "pending_local") else ann.myConfirmedAtIso,
+                localSyncBadge = if (pending.status == SyncOpStatus.FAILED && !pending.lastError.isNullOrBlank()) {
+                    com.example.domain.model.LocalSyncBadge.ERROR
+                } else {
+                    com.example.domain.model.LocalSyncBadge.PENDING
+                },
+            )
+        }
+    }
+
+    fun saveInboxBadges(
+        userId: String,
+        badges: com.example.domain.model.InternalInboxBadges,
+    ) {
+        if (userId.isBlank()) return
+        val cv = ContentValues().apply {
+            put("user_id", userId)
+            put("pending_tasks", badges.pendingTasks)
+            put("review_tasks", badges.reviewTasks)
+            put("unread_announcements", badges.unreadAnnouncements)
+            put("updated_at_ms", System.currentTimeMillis())
+        }
+        writableDatabase.insertWithOnConflict("inbox_badges_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getCachedInboxBadges(userId: String): com.example.domain.model.InternalInboxBadges {
+        if (userId.isBlank()) return com.example.domain.model.InternalInboxBadges()
+        readableDatabase.rawQuery(
+            "SELECT pending_tasks, review_tasks, unread_announcements FROM inbox_badges_cache WHERE user_id = ? LIMIT 1",
+            arrayOf(userId),
+        ).use { c ->
+            if (!c.moveToFirst()) return com.example.domain.model.InternalInboxBadges()
+            return com.example.domain.model.InternalInboxBadges(
+                pendingTasks = c.getInt(0),
+                reviewTasks = c.getInt(1),
+                unreadAnnouncements = c.getInt(2),
+            )
+        }
     }
 
     companion object {

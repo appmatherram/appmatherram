@@ -138,6 +138,9 @@ class GoogleDriveEdgeClient(
         invoiceLabel: String = "",
         receptionLabel: String = "",
         invoiceId: String = "",
+        taskId: String = "",
+        taskAssignmentId: String = "",
+        taskLabel: String = "",
     ): Result<DriveUploadResult> = runCatching {
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
@@ -148,6 +151,11 @@ class GoogleDriveEdgeClient(
             .addFormDataPart("invoiceLabel", invoiceLabel)
             .addFormDataPart("receptionLabel", receptionLabel)
             .addFormDataPart("invoiceId", invoiceId)
+            .apply {
+                if (taskId.isNotBlank()) addFormDataPart("taskId", taskId)
+                if (taskAssignmentId.isNotBlank()) addFormDataPart("taskAssignmentId", taskAssignmentId)
+                if (taskLabel.isNotBlank()) addFormDataPart("taskLabel", taskLabel)
+            }
             .addFormDataPart("file", fileName, bytes.toRequestBody(mimeType.toMediaType()))
             .build()
 

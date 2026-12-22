@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import android.Manifest
 import android.content.pm.PackageManager
 import android.media.AudioManager
@@ -38,14 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CameraAlt
-import androidx.compose.material.icons.filled.FlashOff
-import androidx.compose.material.icons.filled.FlashOn
-import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.ReceiptLong
-import androidx.compose.material.icons.filled.ReportProblem
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -258,7 +252,7 @@ fun BarcodeScannerScreen(
             actions = {
                 MatherramSecondaryButton(
                     text = currentOpenInvoice?.folio ?: "Elegir factura",
-                    icon = Icons.Default.ReceiptLong,
+                    icon = MatherramIcons.ReceiptLong,
                     onClick = { showInvoicePicker = true },
                     testTag = "scanner_select_invoice_button",
                 )
@@ -281,7 +275,7 @@ fun BarcodeScannerScreen(
                     } else {
                         "Selecciona la factura que vas a revisar."
                     },
-                    icon = Icons.Default.QrCodeScanner,
+                    icon = MatherramIcons.QrCodeScanner,
                     actionLabel = if (openInvoices.isNotEmpty()) "Elegir factura" else "Ver recepciones",
                     onAction = {
                         if (openInvoices.isNotEmpty()) showInvoicePicker = true else onOpenReceptions()
@@ -310,7 +304,7 @@ fun BarcodeScannerScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
-                                imageVector = Icons.Default.CameraAlt,
+                                imageVector = MatherramIcons.CameraAlt,
                                 contentDescription = "Permiso de cámara",
                                 tint = ext.brandRed,
                                 modifier = Modifier.size(28.dp),
@@ -330,7 +324,7 @@ fun BarcodeScannerScreen(
                         )
                         MatherramPrimaryButton(
                             text = "Permitir cámara",
-                            icon = Icons.Default.CameraAlt,
+                            icon = MatherramIcons.CameraAlt,
                             onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                             accentStyle = true,
                             modifier = Modifier.fillMaxWidth(),
@@ -342,7 +336,7 @@ fun BarcodeScannerScreen(
                         ) {
                             MatherramSecondaryButton(
                                 text = "Código manual",
-                                icon = Icons.Default.Keyboard,
+                                icon = MatherramIcons.Keyboard,
                                 onClick = { showManualInput = true },
                                 modifier = Modifier.weight(1f),
                                 testTag = "scanner_manual_no_cam_button",
@@ -433,7 +427,7 @@ fun BarcodeScannerScreen(
                             modifier = Modifier.testTag("scanner_torch_button"),
                         ) {
                             Icon(
-                                imageVector = if (torchEnabled) Icons.Default.FlashOn else Icons.Default.FlashOff,
+                                imageVector = if (torchEnabled) MatherramIcons.FlashOn else MatherramIcons.FlashOff,
                                 contentDescription = if (torchEnabled) "Apagar linterna" else "Encender linterna",
                                 tint = if (torchEnabled) ext.brandRed else MaterialTheme.colorScheme.onSurface,
                             )
@@ -458,7 +452,7 @@ fun BarcodeScannerScreen(
                         if (scannerPaused) {
                             MatherramPrimaryButton(
                                 text = "Reanudar escáner",
-                                icon = Icons.Default.QrCodeScanner,
+                                icon = MatherramIcons.QrCodeScanner,
                                 onClick = { scannerPaused = false },
                                 accentStyle = true,
                                 modifier = Modifier.fillMaxWidth(),
@@ -471,7 +465,7 @@ fun BarcodeScannerScreen(
                         ) {
                             MatherramSecondaryButton(
                                 text = "Código manual",
-                                icon = Icons.Default.Keyboard,
+                                icon = MatherramIcons.Keyboard,
                                 onClick = {
                                     scannerPaused = true
                                     showManualInput = true
@@ -889,7 +883,7 @@ private fun UnknownBarcodeDialog(
                 horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
             ) {
                 Icon(
-                    imageVector = Icons.Default.ReportProblem,
+                    imageVector = MatherramIcons.ReportProblem,
                     contentDescription = "Código no encontrado",
                     tint = ext.statusReview,
                 )

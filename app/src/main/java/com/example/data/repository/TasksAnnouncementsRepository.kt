@@ -1,0 +1,680 @@
+package com.example.data.repository
+
+import android.content.Context
+import android.net.Uri
+import com.example.data.local.CatalogLocalCache
+import com.example.data.media.EvidencePhotoManager
+import com.example.data.remote.SupabaseConfig
+import com.example.data.remote.SupabaseException
+import com.example.data.remote.SupabaseHttpClient
+import com.example.data.remote.TasksAnnouncementsMappers
+import com.example.data.sync.OfflineSyncWorker
+import com.example.data.sync.PendingSyncOp
+import com.example.data.sync.SyncOpStatus
+import com.example.data.sync.SyncOpType
+import com.example.domain.model.AnnouncementAudience
+import com.example.domain.model.AnnouncementItem
+import com.example.domain.model.AnnouncementPriority
+import com.example.domain.model.InternalInboxBadges
+import com.example.domain.model.MATHERRAM_ORG_ID
+import com.example.domain.model.TaskAssignmentStatus
+import com.example.domain.model.TaskDueFilter
+import com.example.domain.model.TaskFilterStatus
+import com.example.domain.model.TaskItem
+import com.example.domain.model.TaskPriority
+import com.example.domain.model.UserAccount
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+sealed interface TaskActionOutcome {
+    data class Synced(val message: String) : TaskActionOutcome
+    data class QueuedOffline(val message: String) : TaskActionOutcome
+}
+
+class TasksAnnouncementsRepository(
+    private val appContext: Context,
+    private val localCache: CatalogLocalCache = CatalogLocalCache.getInstance(appContext),
+) {
+    private fun http(): SupabaseHttpClient = SupabaseHttpClient.getInstance(appContext)
+
+    private val _tasks = MutableStateFlow<List<TaskItem>>(emptyList())
+    val tasks: StateFlow<List<TaskItem>> = _tasks.asStateFlow()
+
+    private val _announcements = MutableStateFlow<List<AnnouncementItem>>(emptyList())
+    val announcements: StateFlow<List<AnnouncementItem>> = _announcements.asStateFlow()
+
+    private val _badges = MutableStateFlow(InternalInboxBadges())
+    val badges: StateFlow<InternalInboxBadges> = _badges.asStateFlow()
+
+    suspend fun loadLocalSnapshot(account: UserAccount) = withContext(Dispatchers.IO) {
+        val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
+        val cachedTasks = localCache.getCachedTasks(orgId)
+        val cachedAnn = localCache.getCachedAnnouncements(orgId)
+        val cachedBadges = localCache.getCachedInboxBadges(account.uid)
+        _tasks.value = cachedTasks
+        _announcements.value = cachedAnn
+        _badges.value = cachedBadges
+    }
+
+    suspend fun refreshInboxBadges(account: UserAccount): Result<InternalInboxBadges> =
+        withContext(Dispatchers.IO) {
+            if (!SupabaseConfig.isConfigured) {
+                val cached = localCache.getCachedInboxBadges(account.uid)
+                _badges.value = cached
+                return@withContext Result.success(cached)
+            }
+            try {
+                val raw = http().rpc("fn_get_internal_inbox_badges", JSONObject())
+                val parsed = TasksAnnouncementsMappers.parseBadges(raw)
+                localCache.saveInboxBadges(account.uid, parsed)
+                _badges.value = parsed
+                Result.success(parsed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val cached = localCache.getCachedInboxBadges(account.uid)
+                _badges.value = cached
+                Result.failure(e)
+            }
+        }
+
+    suspend fun refreshTasks(
+        account: UserAccount,
+        statusFilter: TaskFilterStatus = TaskFilterStatus.ALL,
+        assigneeUid: String? = null,
+        dueFilter: TaskDueFilter = TaskDueFilter.ALL,
+        limit: Int = 35,
+        offset: Int = 0,
+    ): Result<List<TaskItem>> = withContext(Dispatchers.IO) {
+        val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
+        if (!SupabaseConfig.isConfigured) {
+            val cached = localCache.getCachedTasks(orgId, limit, offset)
+            _tasks.value = cached
+            return@withContext Result.success(cached)
+        }
+        try {
+            val params = JSONObject().apply {
+                put("p_status", statusFilter.apiValue)
+                if (!assigneeUid.isNullOrBlank()) put("p_assignee_uid", assigneeUid) else put("p_assignee_uid", JSONObject.NULL)
+                put("p_due_filter", dueFilter.apiValue)
+                put("p_limit", limit)
+                put("p_offset", offset)
+            }
+            val raw = http().rpc("fn_list_tasks_page", params)
+            val root = JSONObject(raw)
+            val arr = root.optJSONArray("items") ?: JSONArray()
+            val shouldReplace = offset == 0 &&
+                statusFilter == TaskFilterStatus.ALL &&
+                assigneeUid.isNullOrBlank() &&
+                dueFilter == TaskDueFilter.ALL
+            localCache.saveTasksPageCache(arr, orgId, replaceExistingForOrg = shouldReplace)
+
+            val parsed = TasksAnnouncementsMappers.parseTasksArray(arr)
+            if (shouldReplace) {
+                _tasks.value = localCache.getCachedTasks(orgId, limit, offset)
+            } else {
+                _tasks.value = parsed
+            }
+            Result.success(_tasks.value)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val cached = localCache.getCachedTasks(orgId, limit, offset)
+            _tasks.value = cached
+            Result.failure(e)
+        }
+    }
+
+    suspend fun createTask(
+        actor: UserAccount,
+        title: String,
+        description: String,
+        priority: TaskPriority,
+        requiresPhotoEvidence: Boolean,
+        dueAtIso: String?,
+        assigneeUids: List<String>,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un Administrador activo puede crear tareas."
+            }
+            require(title.trim().length >= 3) {
+                "Escribe un título válido para la tarea."
+            }
+            require(assigneeUids.isNotEmpty()) {
+                "Selecciona al menos un empleado responsable."
+            }
+            val opId = "tsk_${UUID.randomUUID().toString().replace("-", "").take(24)}"
+            val params = JSONObject().apply {
+                put("p_title", title.trim())
+                put("p_description", description.trim())
+                put("p_priority", priority.name)
+                put("p_requires_photo", requiresPhotoEvidence)
+                if (!dueAtIso.isNullOrBlank()) put("p_due_at", dueAtIso.trim()) else put("p_due_at", JSONObject.NULL)
+                put("p_assignee_uids", JSONArray(assigneeUids.distinct()))
+                put("p_operation_id", opId)
+            }
+            val raw = http().rpc("fn_create_task", params)
+            val taskId = JSONObject(raw).optString("task_id", opId)
+            refreshTasks(actor)
+            refreshInboxBadges(actor)
+            taskId
+        }
+    }
+
+    suspend fun updateTask(
+        actor: UserAccount,
+        taskId: String,
+        title: String,
+        description: String,
+        priority: TaskPriority,
+        requiresPhotoEvidence: Boolean,
+        dueAtIso: String?,
+        assigneeUids: List<String>,
+        auditReason: String,
+        expectedVersion: Int,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un Administrador activo puede editar tareas."
+            }
+            require(auditReason.trim().length >= 4) {
+                "Indica el motivo del cambio (mínimo 4 caracteres)."
+            }
+            val params = JSONObject().apply {
+                put("p_task_id", taskId)
+                put("p_title", title.trim())
+                put("p_description", description.trim())
+                put("p_priority", priority.name)
+                put("p_requires_photo", requiresPhotoEvidence)
+                if (!dueAtIso.isNullOrBlank()) put("p_due_at", dueAtIso.trim()) else put("p_due_at", JSONObject.NULL)
+                put("p_assignee_uids", JSONArray(assigneeUids.distinct()))
+                put("p_audit_reason", auditReason.trim())
+                put("p_expected_version", expectedVersion)
+            }
+            http().rpc("fn_update_task", params)
+            refreshTasks(actor)
+            refreshInboxBadges(actor)
+            Unit
+        }
+    }
+
+    suspend fun cancelTask(
+        actor: UserAccount,
+        taskId: String,
+        reason: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un Administrador activo puede cancelar tareas."
+            }
+            require(reason.trim().length >= 4) {
+                "Indica el motivo de cancelación (mínimo 4 caracteres)."
+            }
+            val params = JSONObject().apply {
+                put("p_task_id", taskId)
+                put("p_reason", reason.trim())
+            }
+            http().rpc("fn_cancel_task", params)
+            refreshTasks(actor)
+            refreshInboxBadges(actor)
+            Unit
+        }
+    }
+
+    suspend fun reviewTaskAssignment(
+        actor: UserAccount,
+        assignmentId: String,
+        assigneeUid: String,
+        approve: Boolean,
+        comment: String,
+        expectedVersion: Int,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un Administrador activo puede dictaminar entregas."
+            }
+            require(assigneeUid != actor.uid) {
+                "No puedes aprobar ni dictaminar tus propias entregas."
+            }
+            val decision = if (approve) TaskAssignmentStatus.APPROVED.name else TaskAssignmentStatus.CORRECTION_REQUESTED.name
+            if (!approve) {
+                require(comment.trim().length >= 4) {
+                    "Escribe el motivo de corrección (mínimo 4 caracteres)."
+                }
+            }
+            val params = JSONObject().apply {
+                put("p_assignment_id", assignmentId)
+                put("p_decision", decision)
+                put("p_comment", comment.trim())
+                put("p_expected_version", expectedVersion)
+            }
+            http().rpc("fn_review_task_assignment", params)
+            refreshTasks(actor)
+            refreshInboxBadges(actor)
+            Unit
+        }
+    }
+
+    suspend fun employeeUpdateAssignment(
+        actor: UserAccount,
+        task: TaskItem,
+        assignmentId: String,
+        targetStatus: TaskAssignmentStatus,
+        comment: String?,
+        expectedVersion: Int,
+    ): Result<TaskActionOutcome> = withContext(Dispatchers.IO) {
+        val assignment = task.assignments.firstOrNull { it.id == assignmentId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Asignación no encontrada."))
+        if (assignment.assigneeUid != actor.uid) {
+            return@withContext Result.failure(SecurityException("No puedes modificar una tarea asignada a otro compañero."))
+        }
+        if (targetStatus != TaskAssignmentStatus.IN_PROGRESS && targetStatus != TaskAssignmentStatus.SUBMITTED) {
+            return@withContext Result.failure(IllegalArgumentException("El empleado solo puede iniciar o enviar a revisión."))
+        }
+
+        if (targetStatus == TaskAssignmentStatus.SUBMITTED && task.requiresPhotoEvidence) {
+            val totalPhotos = assignment.evidences.size +
+                localCache.getPendingSyncOps(100).count {
+                    it.opType == SyncOpType.TASK_UPLOAD_EVIDENCE && it.itemId == assignmentId
+                }
+            if (totalPhotos == 0) {
+                return@withContext Result.failure(
+                    IllegalStateException("Esta tarea exige adjuntar al menos una fotografía comprimida antes de enviarla."),
+                )
+            }
+        }
+
+        val opId = "tskop_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val opType = if (targetStatus == TaskAssignmentStatus.IN_PROGRESS) SyncOpType.TASK_START else SyncOpType.TASK_SUBMIT
+        val params = JSONObject().apply {
+            put("p_assignment_id", assignmentId)
+            put("p_target_status", targetStatus.name)
+            if (!comment.isNullOrBlank()) put("p_comment", comment.trim()) else put("p_comment", JSONObject.NULL)
+            put("p_expected_version", expectedVersion)
+            put("p_operation_id", opId)
+        }
+
+        val hasPendingUploadsForAssignment = localCache.getPendingSyncOps(100).any {
+            it.itemId == assignmentId &&
+                (it.opType == SyncOpType.TASK_UPLOAD_EVIDENCE || it.opType == SyncOpType.TASK_START)
+        }
+
+        if (!SupabaseConfig.isConfigured || (targetStatus == TaskAssignmentStatus.SUBMITTED && hasPendingUploadsForAssignment)) {
+            localCache.enqueuePendingSyncOp(
+                PendingSyncOp(
+                    operationId = opId,
+                    invoiceId = task.id,
+                    itemId = assignmentId,
+                    opType = opType,
+                    payloadJson = params.toString(),
+                    status = SyncOpStatus.PENDING,
+                ),
+            )
+            _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            OfflineSyncWorker.schedule(appContext, immediate = true)
+            return@withContext Result.success(
+                TaskActionOutcome.QueuedOffline("Operación guardada sin conexión. Se enviará al sincronizar."),
+            )
+        }
+
+        try {
+            http().rpc("fn_employee_update_task_assignment", params)
+            refreshTasks(actor)
+            refreshInboxBadges(actor)
+            val label = if (targetStatus == TaskAssignmentStatus.IN_PROGRESS) "Tarea iniciada." else "Entrega enviada a revisión."
+            Result.success(TaskActionOutcome.Synced(label))
+        } catch (e: SupabaseException) {
+            if (isTransientNetworkOrPause(e)) {
+                localCache.enqueuePendingSyncOp(
+                    PendingSyncOp(
+                        operationId = opId,
+                        invoiceId = task.id,
+                        itemId = assignmentId,
+                        opType = opType,
+                        payloadJson = params.toString(),
+                        status = SyncOpStatus.PENDING,
+                        lastError = e.message,
+                    ),
+                )
+                _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+                OfflineSyncWorker.schedule(appContext)
+                Result.success(
+                    TaskActionOutcome.QueuedOffline("Sin conexión estable: cambio guardado en cola local pendiente."),
+                )
+            } else {
+                Result.failure(e)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            localCache.enqueuePendingSyncOp(
+                PendingSyncOp(
+                    operationId = opId,
+                    invoiceId = task.id,
+                    itemId = assignmentId,
+                    opType = opType,
+                    payloadJson = params.toString(),
+                    status = SyncOpStatus.PENDING,
+                    lastError = e.message,
+                ),
+            )
+            _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            OfflineSyncWorker.schedule(appContext)
+            Result.success(
+                TaskActionOutcome.QueuedOffline("Guardado localmente como pendiente de sincronización."),
+            )
+        }
+    }
+
+    suspend fun attachTaskPhotoEvidence(
+        actor: UserAccount,
+        task: TaskItem,
+        assignmentId: String,
+        sourceUri: Uri,
+        caption: String? = null,
+        allowLegibilityException: Boolean = false,
+    ): Result<TaskActionOutcome> = withContext(Dispatchers.IO) {
+        val assignment = task.assignments.firstOrNull { it.id == assignmentId }
+            ?: return@withContext Result.failure(IllegalArgumentException("Asignación no encontrada."))
+        if (!actor.roleEnum.canManageEmployees() && assignment.assigneeUid != actor.uid) {
+            return@withContext Result.failure(SecurityException("No puedes adjuntar fotos en tareas ajenas."))
+        }
+
+        val compressed = EvidencePhotoManager.compressEvidencePhoto(
+            context = appContext,
+            sourceUri = sourceUri,
+            allowLegibilityException = allowLegibilityException,
+        ).getOrElse { return@withContext Result.failure(it) }
+
+        val opId = "tevop_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val taskLabel = "${task.id.take(10)}_${task.title.take(28)}"
+        val queuePayload = JSONObject().apply {
+            put("taskId", task.id)
+            put("assignmentId", assignmentId)
+            put("taskLabel", taskLabel)
+            put("localFilePath", compressed.compressedFile.absolutePath)
+            put("fileName", "${compressed.photoId}.jpg")
+            put("mimeType", compressed.mimeType)
+            put("sha256Hex", compressed.sha256Hex)
+            put("compressedBytes", compressed.compressedBytes)
+            put("caption", caption?.trim() ?: "")
+            put("operationId", opId)
+        }
+
+        if (!SupabaseConfig.isConfigured) {
+            localCache.enqueuePendingSyncOp(
+                PendingSyncOp(
+                    operationId = opId,
+                    invoiceId = task.id,
+                    itemId = assignmentId,
+                    opType = SyncOpType.TASK_UPLOAD_EVIDENCE,
+                    payloadJson = queuePayload.toString(),
+                    status = SyncOpStatus.PENDING,
+                ),
+            )
+            _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            return@withContext Result.success(
+                TaskActionOutcome.QueuedOffline(
+                    "Foto optimizada (${compressed.compressedBytes / 1024} KB, EXIF limpio) en cola local.",
+                ),
+            )
+        }
+
+        try {
+            val uploaded = EvidencePhotoManager.uploadTaskEvidence(
+                context = appContext,
+                taskId = task.id,
+                taskAssignmentId = assignmentId,
+                taskLabel = taskLabel,
+                result = compressed,
+            ).getOrThrow()
+
+            val rpcParams = JSONObject().apply {
+                put("p_assignment_id", assignmentId)
+                put("p_drive_row_id", uploaded.driveFileId ?: "")
+                put("p_drive_file_id", uploaded.storagePath.removePrefix("drive://").substringBefore("/"))
+                put("p_storage_path", uploaded.storagePath)
+                put("p_sha256_hash", uploaded.sha256Hex ?: compressed.sha256Hex)
+                put("p_compressed_bytes", compressed.compressedBytes)
+                put("p_mime_type", compressed.mimeType)
+                if (!caption.isNullOrBlank()) put("p_caption", caption.trim()) else put("p_caption", JSONObject.NULL)
+                put("p_operation_id", opId)
+            }
+            http().rpc("fn_attach_task_evidence", rpcParams)
+            EvidencePhotoManager.cleanupLocalFiles(compressed.compressedFile)
+            refreshTasks(actor)
+            val savedKb = ((compressed.originalBytes - compressed.compressedBytes).coerceAtLeast(0L) / 1024L)
+            val dedupNote = if (uploaded.deduplicated) " (reutilizada SHA-256)" else ""
+            Result.success(
+                TaskActionOutcome.Synced(
+                    "Evidencia optimizada (${compressed.compressedBytes / 1024} KB, -$savedKb KB)$dedupNote adjunta.",
+                ),
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            localCache.enqueuePendingSyncOp(
+                PendingSyncOp(
+                    operationId = opId,
+                    invoiceId = task.id,
+                    itemId = assignmentId,
+                    opType = SyncOpType.TASK_UPLOAD_EVIDENCE,
+                    payloadJson = queuePayload.toString(),
+                    status = SyncOpStatus.PENDING,
+                    lastError = e.message,
+                ),
+            )
+            _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            OfflineSyncWorker.schedule(appContext)
+            Result.success(
+                TaskActionOutcome.QueuedOffline(
+                    "Foto comprimida (${compressed.compressedBytes / 1024} KB) guardada offline para subir al reconectar.",
+                ),
+            )
+        }
+    }
+
+    suspend fun loadTaskEvidenceThumbnail(
+        storagePath: String,
+        localPendingPath: String? = null,
+        sha256: String = "",
+    ): File? = withContext(Dispatchers.IO) {
+        if (!localPendingPath.isNullOrBlank()) {
+            val localFile = File(localPendingPath)
+            if (localFile.exists()) {
+                return@withContext EvidencePhotoManager.getOrCreateLocalThumbnail(
+                    context = appContext,
+                    key = sha256.ifBlank { localFile.nameWithoutExtension },
+                    sourceFile = localFile,
+                )
+            }
+        }
+        val key = sha256.ifBlank { storagePath.hashCode().toString() }
+        val existingThumb = EvidencePhotoManager.getOrCreateLocalThumbnail(appContext, key)
+        if (existingThumb != null) return@withContext existingThumb
+
+        val bytes = EvidencePhotoManager.fetchEvidenceBytes(
+            storagePath = storagePath,
+            maxBytes = 1024L * 1024L,
+            context = appContext,
+        ).getOrNull() ?: return@withContext null
+
+        EvidencePhotoManager.getOrCreateLocalThumbnail(
+            context = appContext,
+            key = key,
+            rawBytes = bytes,
+        )
+    }
+
+    // --- COMUNICADOS INTERNOS ---
+
+    suspend fun refreshAnnouncements(
+        account: UserAccount,
+        limit: Int = 35,
+        offset: Int = 0,
+    ): Result<List<AnnouncementItem>> = withContext(Dispatchers.IO) {
+        val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
+        if (!SupabaseConfig.isConfigured) {
+            val cached = localCache.getCachedAnnouncements(orgId, limit, offset)
+            _announcements.value = cached
+            return@withContext Result.success(cached)
+        }
+        try {
+            val params = JSONObject().apply {
+                put("p_limit", limit)
+                put("p_offset", offset)
+            }
+            val raw = http().rpc("fn_list_announcements_page", params)
+            val root = JSONObject(raw)
+            val arr = root.optJSONArray("items") ?: JSONArray()
+            localCache.saveAnnouncementsPageCache(arr, orgId, replaceExistingForOrg = (offset == 0))
+            val list = localCache.getCachedAnnouncements(orgId, limit, offset)
+            _announcements.value = list
+            Result.success(list)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val cached = localCache.getCachedAnnouncements(orgId, limit, offset)
+            _announcements.value = cached
+            Result.failure(e)
+        }
+    }
+
+    suspend fun createAnnouncement(
+        actor: UserAccount,
+        title: String,
+        message: String,
+        priority: AnnouncementPriority,
+        audienceType: AnnouncementAudience,
+        requiresReadConfirmation: Boolean,
+        targetUids: List<String>,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un Administrador activo puede publicar comunicados."
+            }
+            require(title.trim().length >= 3 && message.trim().length >= 3) {
+                "Título y mensaje son obligatorios."
+            }
+            if (audienceType == AnnouncementAudience.SELECTED) {
+                require(targetUids.isNotEmpty()) {
+                    "Selecciona al menos un empleado destinatario."
+                }
+            }
+            val opId = "ann_${UUID.randomUUID().toString().replace("-", "").take(24)}"
+            val params = JSONObject().apply {
+                put("p_title", title.trim())
+                put("p_message", message.trim())
+                put("p_priority", priority.name)
+                put("p_audience_type", audienceType.name)
+                put("p_requires_confirmation", requiresReadConfirmation)
+                put("p_target_uids", JSONArray(targetUids.distinct()))
+                put("p_operation_id", opId)
+            }
+            val raw = http().rpc("fn_create_announcement", params)
+            val annId = JSONObject(raw).optString("announcement_id", opId)
+            refreshAnnouncements(actor)
+            refreshInboxBadges(actor)
+            annId
+        }
+    }
+
+    suspend fun updateAnnouncement(
+        actor: UserAccount,
+        announcement: AnnouncementItem,
+        title: String,
+        message: String,
+        priority: AnnouncementPriority,
+        requiresReadConfirmation: Boolean,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un Administrador activo puede editar comunicados."
+            }
+            require(announcement.canAdminEdit) {
+                "Este comunicado ya fue leído y no puede editarse silenciosamente; publica un nuevo comunicado."
+            }
+            val params = JSONObject().apply {
+                put("p_announcement_id", announcement.id)
+                put("p_title", title.trim())
+                put("p_message", message.trim())
+                put("p_priority", priority.name)
+                put("p_requires_confirmation", requiresReadConfirmation)
+            }
+            http().rpc("fn_update_announcement", params)
+            refreshAnnouncements(actor)
+            Unit
+        }
+    }
+
+    suspend fun markAnnouncementRead(
+        actor: UserAccount,
+        announcement: AnnouncementItem,
+        confirm: Boolean,
+    ): Result<TaskActionOutcome> = withContext(Dispatchers.IO) {
+        val opId = "annrd_${announcement.id}_${actor.uid}".take(48)
+        val params = JSONObject().apply {
+            put("p_announcement_id", announcement.id)
+            put("p_confirm", confirm)
+        }
+        val offlinePayload = JSONObject().apply {
+            put("announcementId", announcement.id)
+            put("confirm", confirm)
+            put("rpcParams", params)
+        }
+
+        if (!SupabaseConfig.isConfigured) {
+            localCache.enqueuePendingSyncOp(
+                PendingSyncOp(
+                    operationId = opId,
+                    invoiceId = announcement.id,
+                    itemId = actor.uid,
+                    opType = SyncOpType.ANNOUNCEMENT_READ,
+                    payloadJson = offlinePayload.toString(),
+                    status = SyncOpStatus.PENDING,
+                ),
+            )
+            _announcements.value = localCache.getCachedAnnouncements(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            return@withContext Result.success(TaskActionOutcome.QueuedOffline("Lectura guardada localmente."))
+        }
+
+        try {
+            http().rpc("fn_mark_announcement_read", params)
+            refreshAnnouncements(actor)
+            refreshInboxBadges(actor)
+            val msg = if (confirm) "Lectura confirmada." else "Comunicado marcado como leído."
+            Result.success(TaskActionOutcome.Synced(msg))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            localCache.enqueuePendingSyncOp(
+                PendingSyncOp(
+                    operationId = opId,
+                    invoiceId = announcement.id,
+                    itemId = actor.uid,
+                    opType = SyncOpType.ANNOUNCEMENT_READ,
+                    payloadJson = offlinePayload.toString(),
+                    status = SyncOpStatus.PENDING,
+                    lastError = e.message,
+                ),
+            )
+            _announcements.value = localCache.getCachedAnnouncements(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            OfflineSyncWorker.schedule(appContext)
+            Result.success(
+                TaskActionOutcome.QueuedOffline("Confirmación guardada sin conexión; se sincronizará al reconectar."),
+            )
+        }
+    }
+
+    private fun isTransientNetworkOrPause(e: SupabaseException): Boolean =
+        e.httpStatus == 0 || e.isServerPaused || e.isRateLimited || e.httpStatus >= 500
+}

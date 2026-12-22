@@ -1,14 +1,10 @@
 package com.example
 
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
+import com.example.ui.theme.MatherramIcons
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -23,12 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Assessment
-import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.ManageAccounts
-import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -55,7 +46,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -82,6 +72,7 @@ import com.example.data.repository.ProductCatalogRepository
 import com.example.data.repository.ReceptionOperationsRepository
 import com.example.data.repository.ReceptionRepository
 import com.example.data.repository.StaffAccessResult
+import com.example.data.repository.TasksAnnouncementsRepository
 import com.example.data.repository.UserRepository
 import com.example.domain.model.UserRole
 import com.example.data.sync.OfflineSyncWorker
@@ -93,6 +84,7 @@ import com.example.ui.components.MatherramEmblem
 import com.example.ui.components.MatherramNavDestination
 import com.example.ui.screens.AccessRestrictedScreen
 import com.example.ui.screens.AccountTeamScreen
+import com.example.ui.screens.AnnouncementsScreen
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.BarcodeScannerScreen
 import com.example.ui.screens.CatalogScreen
@@ -104,15 +96,16 @@ import com.example.ui.screens.PdfImportScreen
 import com.example.ui.screens.ReceptionClosureScreen
 import com.example.ui.screens.ReceptionsScreen
 import com.example.ui.screens.ReportsHistoryScreen
+import com.example.ui.screens.TasksScreen
 import com.example.ui.theme.MatherramAppTheme
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.CatalogAndSearchViewModel
 import com.example.ui.viewmodel.MainViewModel
+import com.example.ui.viewmodel.TasksAnnouncementsViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.messaging.FirebaseMessaging
 
 private object Routes {
     const val HOME = "home"
@@ -123,6 +116,8 @@ private object Routes {
     const val PDF_IMPORT = "pdf_import"
     const val CATALOG = "catalog"
     const val LOCATE_MERCHANDISE = "locate_merchandise"
+    const val TASKS = "tasks"
+    const val ANNOUNCEMENTS = "announcements"
     const val INVOICE_DETAIL = "invoice_detail/{invoiceId}"
     const val COUNT_CAPTURE = "count_capture/{invoiceId}/{itemId}"
     const val RECEPTION_CLOSURE = "reception_closure/{invoiceId}"
@@ -205,6 +200,9 @@ private fun MatherramAppRoot(
     val catalogRepo = remember(firestore, catalogLocalCache, appContext) {
         ProductCatalogRepository(db = firestore, localCache = catalogLocalCache, appContext = appContext)
     }
+    val tasksRepo = remember(appContext, catalogLocalCache) {
+        TasksAnnouncementsRepository(appContext = appContext, localCache = catalogLocalCache)
+    }
 
     val user = currentUser
     if (user == null || isBootstrappingAdmin) {
@@ -269,11 +267,28 @@ private fun MatherramAppRoot(
             factory = catalogFactory,
         )
 
+        val tasksFactory = remember(user.uid, mainViewModel, tasksRepo) {
+            viewModelFactory {
+                initializer {
+                    TasksAnnouncementsViewModel(
+                        appContext = appContext,
+                        currentAccountProvider = { mainViewModel.currentAccount.value },
+                        repository = tasksRepo,
+                    )
+                }
+            }
+        }
+        val tasksViewModel: TasksAnnouncementsViewModel = viewModel(
+            key = "tasks_${user.uid}",
+            factory = tasksFactory,
+        )
+
         AuthenticatedMatherramShell(
             derivedUsername = derivedUsername,
             userUid = user.uid,
             viewModel = mainViewModel,
             catalogViewModel = catalogViewModel,
+            tasksViewModel = tasksViewModel,
         )
     }
 }
@@ -284,15 +299,12 @@ private fun AuthenticatedMatherramShell(
     userUid: String,
     viewModel: MainViewModel,
     catalogViewModel: CatalogAndSearchViewModel,
+    tasksViewModel: TasksAnnouncementsViewModel,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val ext = MatherramTheme.colors
     val staffAccess by viewModel.staffAccess.collectAsStateWithLifecycle()
-
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { /* La app funciona normalmente aun si se declinan notificaciones push */ }
 
     fun performSafeSignOut() {
         signOutUser(
@@ -395,27 +407,13 @@ private fun AuthenticatedMatherramShell(
 
         is StaffAccessResult.Authorized -> {
             LaunchedEffect(userUid) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-                    PackageManager.PERMISSION_GRANTED
-                ) {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-                if (!SupabaseConfig.isConfigured) {
-                    runCatching {
-                        FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
-                            if (!token.isNullOrBlank()) {
-                                viewModel.syncFcmToken(token)
-                            }
-                        }
-                    }
-                }
                 OfflineSyncWorker.schedule(context)
             }
             OperationalWorkspaceScaffold(
                 account = access.account,
                 viewModel = viewModel,
                 catalogViewModel = catalogViewModel,
+                tasksViewModel = tasksViewModel,
                 onSignOut = { performSafeSignOut() },
             )
         }
@@ -428,8 +426,15 @@ internal fun OperationalWorkspaceScaffold(
     viewModel: MainViewModel,
     catalogViewModel: CatalogAndSearchViewModel,
     onSignOut: () -> Unit,
+    tasksViewModel: TasksAnnouncementsViewModel? = null,
 ) {
     val context = LocalContext.current
+    val resolvedTasksViewModel = tasksViewModel ?: remember(account.uid) {
+        TasksAnnouncementsViewModel(
+            appContext = context.applicationContext,
+            currentAccountProvider = { account },
+        )
+    }
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     val ext = MatherramTheme.colors
@@ -458,6 +463,13 @@ internal fun OperationalWorkspaceScaffold(
     val deletingInvoiceIds by viewModel.deletingInvoiceIds.collectAsStateWithLifecycle()
     val isRetryingDeletions by viewModel.isRetryingDeletions.collectAsStateWithLifecycle()
     val lastDeletionSummary by viewModel.lastDeletionSummary.collectAsStateWithLifecycle()
+    val staffMembers by viewModel.allUsers.collectAsStateWithLifecycle()
+    val inboxBadges by resolvedTasksViewModel.badges.collectAsStateWithLifecycle()
+    val tasksFeedback by resolvedTasksViewModel.feedbackMessage.collectAsStateWithLifecycle()
+
+    LaunchedEffect(account.uid) {
+        resolvedTasksViewModel.syncOnLoginOrManualRefresh(account)
+    }
 
     LaunchedEffect(snackbarMessage) {
         val msg = snackbarMessage
@@ -475,19 +487,27 @@ internal fun OperationalWorkspaceScaffold(
         }
     }
 
+    LaunchedEffect(tasksFeedback) {
+        val msg = tasksFeedback
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            resolvedTasksViewModel.clearFeedbackMessage()
+        }
+    }
+
     val destinations = remember(account.role) {
         val canViewReports = account.roleEnum.canViewReports()
         listOf(
             MatherramNavDestination(Routes.HOME, "Inicio", Icons.Default.Home, "nav_home"),
-            MatherramNavDestination(Routes.RECEPTIONS, "Recepciones", Icons.Default.ReceiptLong, "nav_receptions"),
-            MatherramNavDestination(Routes.SCANNER, "Escanear", Icons.Default.QrCodeScanner, "nav_scanner"),
+            MatherramNavDestination(Routes.RECEPTIONS, "Recepciones", MatherramIcons.ReceiptLong, "nav_receptions"),
+            MatherramNavDestination(Routes.SCANNER, "Escanear", MatherramIcons.QrCodeScanner, "nav_scanner"),
             MatherramNavDestination(
                 Routes.REPORTS,
                 if (canViewReports) "Reportes" else "Historial",
-                if (canViewReports) Icons.Default.Assessment else Icons.Default.History,
+                if (canViewReports) MatherramIcons.Assessment else MatherramIcons.History,
                 "nav_reports",
             ),
-            MatherramNavDestination(Routes.ACCOUNT, "Cuenta", Icons.Default.ManageAccounts, "nav_account"),
+            MatherramNavDestination(Routes.ACCOUNT, "Cuenta", MatherramIcons.ManageAccounts, "nav_account"),
         )
     }
 
@@ -619,7 +639,14 @@ internal fun OperationalWorkspaceScaffold(
                             onOpenTeam = { navigateTopLevel(Routes.ACCOUNT) },
                             onMarkNotificationRead = { notifId -> viewModel.markNotificationRead(notifId) },
                             onSyncPendingDraft = { draft -> viewModel.retryPendingDraftUpload(context, draft) },
-                            onRetryInvoices = { viewModel.refreshStaffAccess() },
+                            onRetryInvoices = {
+                                viewModel.refreshStaffAccess()
+                                resolvedTasksViewModel.syncOnLoginOrManualRefresh(account)
+                            },
+                            inboxBadges = inboxBadges,
+                            onOpenTasks = { navController.navigate(Routes.TASKS) },
+                            onOpenAnnouncements = { navController.navigate(Routes.ANNOUNCEMENTS) },
+                            onRefreshInbox = { resolvedTasksViewModel.syncOnLoginOrManualRefresh(account) },
                         )
                     }
 
@@ -706,6 +733,26 @@ internal fun OperationalWorkspaceScaffold(
                                 viewModel.selectActiveInvoice(invoiceId)
                                 navController.navigate(Routes.invoiceDetail(invoiceId))
                             },
+                        )
+                    }
+
+                    composable(Routes.TASKS) {
+                        TasksScreen(
+                            account = account,
+                            staffMembers = staffMembers,
+                            tasksViewModel = resolvedTasksViewModel,
+                            isOnline = isOnline,
+                            onNavigateBack = { navController.popBackStack() },
+                        )
+                    }
+
+                    composable(Routes.ANNOUNCEMENTS) {
+                        AnnouncementsScreen(
+                            account = account,
+                            staffMembers = staffMembers,
+                            tasksViewModel = resolvedTasksViewModel,
+                            isOnline = isOnline,
+                            onNavigateBack = { navController.popBackStack() },
                         )
                     }
 

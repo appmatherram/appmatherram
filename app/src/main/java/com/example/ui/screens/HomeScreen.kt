@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -22,14 +24,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Notifications
-import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Place
-import androidx.compose.material.icons.filled.UploadFile
-import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -57,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.Incident
 import com.example.domain.model.IncidentStatus
+import com.example.domain.model.InternalInboxBadges
 import com.example.domain.model.Invoice
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.LocalCountDraft
@@ -104,6 +102,10 @@ fun HomeScreen(
     onMarkNotificationRead: (String) -> Unit,
     onSyncPendingDraft: (LocalCountDraft) -> Unit,
     onRetryInvoices: () -> Unit,
+    inboxBadges: InternalInboxBadges = InternalInboxBadges(),
+    onOpenTasks: () -> Unit = {},
+    onOpenAnnouncements: () -> Unit = {},
+    onRefreshInbox: (() -> Unit)? = null,
 ) {
     val ext = MatherramTheme.colors
     val role = account.roleEnum
@@ -117,6 +119,18 @@ fun HomeScreen(
         MatherramHeaderBanner(
             subtitle = "${account.displayName.ifBlank { "@${account.username}" }} · ${role.labelEs}",
             actions = {
+                if (onRefreshInbox != null) {
+                    IconButton(
+                        onClick = onRefreshInbox,
+                        modifier = Modifier.testTag("home_sync_inbox_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Sincronizar pendientes",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
                 IconButton(
                     onClick = { showNotificationsDialog = true },
                     modifier = Modifier.testTag("home_notifications_button"),
@@ -134,7 +148,7 @@ fun HomeScreen(
                         },
                     ) {
                         Icon(
-                            imageVector = if (unreadNotificationCount > 0) Icons.Default.NotificationsActive else Icons.Default.Notifications,
+                            imageVector = if (unreadNotificationCount > 0) MatherramIcons.NotificationsActive else Icons.Default.Notifications,
                             contentDescription = "Avisos",
                             tint = if (unreadNotificationCount > 0) ext.brandRed else MaterialTheme.colorScheme.onSurface,
                         )
@@ -154,7 +168,7 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
             ) {
                 Icon(
-                    imageVector = Icons.Default.WarningAmber,
+                    imageVector = MatherramIcons.WarningAmber,
                     contentDescription = null,
                     tint = ext.statusReview,
                     modifier = Modifier.size(18.dp),
@@ -178,7 +192,7 @@ fun HomeScreen(
                 horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
             ) {
                 Icon(
-                    imageVector = Icons.Default.CloudUpload,
+                    imageVector = MatherramIcons.CloudUpload,
                     contentDescription = null,
                     tint = ext.statusReview,
                     modifier = Modifier.size(18.dp),
@@ -192,6 +206,62 @@ fun HomeScreen(
                 if (isOnline) {
                     TextButton(onClick = { onSyncPendingDraft(firstDraft) }) {
                         Text("Subir ahora", color = ext.brandRed)
+                    }
+                }
+            }
+        }
+
+        if (inboxBadges.pendingTasks > 0 || inboxBadges.reviewTasks > 0 || inboxBadges.unreadAnnouncements > 0) {
+            val parts = buildList {
+                if (role.canManageEmployees() && inboxBadges.reviewTasks > 0) {
+                    add("${inboxBadges.reviewTasks} entrega(s) por revisar")
+                }
+                if (inboxBadges.pendingTasks > 0) {
+                    add("${inboxBadges.pendingTasks} tarea(s) pendiente(s)")
+                }
+                if (inboxBadges.unreadAnnouncements > 0) {
+                    add("${inboxBadges.unreadAnnouncements} comunicado(s) nuevo(s)")
+                }
+            }
+            if (parts.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(ext.brandRedTint.copy(alpha = 0.65f))
+                        .clickable {
+                            if (inboxBadges.unreadAnnouncements > 0 && inboxBadges.pendingTasks == 0 && inboxBadges.reviewTasks == 0) {
+                                onOpenAnnouncements()
+                            } else {
+                                onOpenTasks()
+                            }
+                        }
+                        .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                        .testTag("home_inbox_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                ) {
+                    Icon(
+                        imageVector = MatherramIcons.Assignment,
+                        contentDescription = null,
+                        tint = ext.brandRed,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = parts.joinToString(" · "),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (inboxBadges.unreadAnnouncements > 0) {
+                        TextButton(onClick = onOpenAnnouncements) {
+                            Text("Comunicados", color = ext.brandRed)
+                        }
+                    } else {
+                        TextButton(onClick = onOpenTasks) {
+                            Text("Ver", color = ext.brandRed)
+                        }
                     }
                 }
             }
@@ -277,7 +347,7 @@ fun HomeScreen(
                                 MatherramPrimaryButton(
                                     text = "Cargar factura",
                                     onClick = onOpenPdfImport,
-                                    icon = Icons.Default.UploadFile,
+                                    icon = MatherramIcons.UploadFile,
                                     accentStyle = true,
                                     modifier = Modifier.fillMaxWidth(),
                                     testTag = "home_import_pdf_button",
@@ -300,7 +370,7 @@ fun HomeScreen(
                                 QuickActionTile(
                                     title = "Catálogo",
                                     subtitle = "Códigos y productos",
-                                    icon = Icons.Default.Inventory2,
+                                    icon = MatherramIcons.Inventory2,
                                     onClick = onOpenCatalog,
                                     modifier = Modifier
                                         .weight(1f)
@@ -314,6 +384,50 @@ fun HomeScreen(
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("home_locate_button"),
+                                )
+                            }
+
+                            val tasksBadge = if (role.canManageEmployees()) {
+                                inboxBadges.reviewTasks + inboxBadges.pendingTasks
+                            } else {
+                                inboxBadges.pendingTasks
+                            }
+                            val tasksSubtitle = when {
+                                role.canManageEmployees() && inboxBadges.reviewTasks > 0 ->
+                                    "${inboxBadges.reviewTasks} entrega(s) por revisar"
+                                inboxBadges.pendingTasks > 0 ->
+                                    "${inboxBadges.pendingTasks} pendiente(s)"
+                                else -> "Asignaciones y evidencias"
+                            }
+                            val announcementsSubtitle = if (inboxBadges.unreadAnnouncements > 0) {
+                                "${inboxBadges.unreadAnnouncements} sin leer"
+                            } else {
+                                "Avisos internos"
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                            ) {
+                                QuickActionTile(
+                                    title = "Tareas",
+                                    subtitle = tasksSubtitle,
+                                    icon = MatherramIcons.Assignment,
+                                    badgeCount = tasksBadge,
+                                    onClick = onOpenTasks,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("home_tasks_button"),
+                                )
+                                QuickActionTile(
+                                    title = "Comunicados",
+                                    subtitle = announcementsSubtitle,
+                                    icon = MatherramIcons.Campaign,
+                                    badgeCount = inboxBadges.unreadAnnouncements,
+                                    onClick = onOpenAnnouncements,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("home_announcements_button"),
                                 )
                             }
                         }
@@ -389,7 +503,7 @@ fun HomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.WarningAmber,
+                                    imageVector = MatherramIcons.WarningAmber,
                                     contentDescription = null,
                                     tint = ext.statusIncident,
                                     modifier = Modifier.size(18.dp),
@@ -523,10 +637,12 @@ private fun QuickActionTile(
     icon: ImageVector,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    badgeCount: Int = 0,
 ) {
     val ext = MatherramTheme.colors
     Row(
         modifier = modifier
+            .heightIn(min = 56.dp)
             .clip(MaterialTheme.shapes.medium)
             .background(MaterialTheme.colorScheme.surface)
             .border(1.dp, ext.divider, MaterialTheme.shapes.medium)
@@ -535,19 +651,32 @@ private fun QuickActionTile(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
     ) {
-        Box(
-            modifier = Modifier
-                .size(38.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(ext.brandRedTint),
-            contentAlignment = Alignment.Center,
+        BadgedBox(
+            badge = {
+                if (badgeCount > 0) {
+                    Badge(containerColor = ext.brandRed, contentColor = Color.White) {
+                        Text(
+                            text = if (badgeCount > 99) "99+" else "$badgeCount",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            },
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = ext.brandRed,
-                modifier = Modifier.size(20.dp),
-            )
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ext.brandRedTint),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = ext.brandRed,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -560,7 +689,7 @@ private fun QuickActionTile(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.labelSmall,
-                color = ext.textSecondary,
+                color = if (badgeCount > 0) ext.brandRed else ext.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -684,7 +813,7 @@ fun OperationalInvoiceRow(
                         modifier = Modifier.testTag("delete_invoice_button_${invoice.id}"),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.DeleteOutline,
+                            imageVector = MatherramIcons.DeleteOutline,
                             contentDescription = "Eliminar recepción",
                             tint = ext.statusIncident,
                             modifier = Modifier.size(20.dp),
@@ -749,11 +878,11 @@ fun OperationalInvoiceRow(
 }
 
 fun invoiceStatusStyle(status: InvoiceStatus) = when (status) {
-    InvoiceStatus.PENDING_VALIDATION -> StatusTone.REVIEW to Icons.Default.WarningAmber
+    InvoiceStatus.PENDING_VALIDATION -> StatusTone.REVIEW to MatherramIcons.WarningAmber
     InvoiceStatus.PENDING_RECEPTION -> StatusTone.PENDING to null
     InvoiceStatus.IN_PROGRESS -> StatusTone.REVIEW to null
     InvoiceStatus.PENDING_CLOSURE -> StatusTone.CORRECT to Icons.Default.CheckCircle
     InvoiceStatus.CLOSED_CLEAN -> StatusTone.CORRECT to Icons.Default.CheckCircle
-    InvoiceStatus.CLOSED_WITH_INCIDENTS -> StatusTone.INCIDENT to Icons.Default.WarningAmber
+    InvoiceStatus.CLOSED_WITH_INCIDENTS -> StatusTone.INCIDENT to MatherramIcons.WarningAmber
     InvoiceStatus.CANCELLED -> StatusTone.NEUTRAL to null
 }

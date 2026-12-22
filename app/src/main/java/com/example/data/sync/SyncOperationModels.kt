@@ -26,12 +26,22 @@ enum class SyncOpType {
     DELETE_UNSTARTED_INVOICE,
     DELETE_RECEPTION,
     RETRY_DRIVE_DELETIONS,
+    TASK_UPLOAD_EVIDENCE,
+    TASK_START,
+    TASK_SUBMIT,
+    ANNOUNCEMENT_READ,
     ;
 
     val isDeletionOp: Boolean
         get() = this == DELETE_UNSTARTED_INVOICE ||
             this == DELETE_RECEPTION ||
             this == RETRY_DRIVE_DELETIONS
+
+    val isTaskOrAnnouncementOp: Boolean
+        get() = this == TASK_UPLOAD_EVIDENCE ||
+            this == TASK_START ||
+            this == TASK_SUBMIT ||
+            this == ANNOUNCEMENT_READ
 }
 
 enum class SyncOpStatus {

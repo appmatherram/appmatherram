@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import com.example.ui.theme.MatherramIcons
 import android.app.Activity
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -29,25 +30,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ChevronLeft
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.CompareArrows
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.Merge
-import androidx.compose.material.icons.filled.NoteAdd
-import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.RotateRight
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.UploadFile
-import androidx.compose.material.icons.filled.ViewColumn
-import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -240,7 +224,7 @@ fun PdfImportScreen(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.PictureAsPdf,
+                                        imageVector = MatherramIcons.PictureAsPdf,
                                         contentDescription = null,
                                         tint = ext.brandRed,
                                         modifier = Modifier.size(26.dp),
@@ -268,7 +252,7 @@ fun PdfImportScreen(
                                     text = "Subir PDF",
                                     onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
                                     enabled = isOnline,
-                                    icon = Icons.Default.UploadFile,
+                                    icon = MatherramIcons.UploadFile,
                                     accentStyle = true,
                                     modifier = Modifier.fillMaxWidth(),
                                     testTag = "pdf_select_file_button",
@@ -285,7 +269,7 @@ fun PdfImportScreen(
                                             )
                                         },
                                         enabled = isOnline,
-                                        icon = Icons.Default.Code,
+                                        icon = MatherramIcons.Code,
                                         modifier = Modifier.weight(1f),
                                         testTag = "xml_select_file_button",
                                     )
@@ -312,7 +296,7 @@ fun PdfImportScreen(
                                             }
                                         },
                                         enabled = isOnline,
-                                        icon = Icons.Default.DocumentScanner,
+                                        icon = MatherramIcons.DocumentScanner,
                                         modifier = Modifier.weight(1f),
                                         testTag = "scan_document_button",
                                     )
@@ -329,7 +313,7 @@ fun PdfImportScreen(
                                             )
                                         },
                                         enabled = isOnline,
-                                        icon = Icons.Default.PhotoLibrary,
+                                        icon = MatherramIcons.PhotoLibrary,
                                         modifier = Modifier.weight(1f),
                                         testTag = "scan_gallery_pages_button",
                                     )
@@ -337,7 +321,7 @@ fun PdfImportScreen(
                                         text = "Manual",
                                         onClick = onStartManualDraft,
                                         enabled = isOnline,
-                                        icon = Icons.Default.NoteAdd,
+                                        icon = MatherramIcons.NoteAdd,
                                         modifier = Modifier.weight(1f),
                                         testTag = "manual_invoice_draft_button",
                                     )
@@ -387,7 +371,7 @@ fun PdfImportScreen(
                                             IconButton(onClick = {
                                                 scannedRotations[uri] = (rot + 90) % 360
                                             }) {
-                                                Icon(Icons.Default.RotateRight, contentDescription = "Rotar hoja ${idx + 1}")
+                                                Icon(MatherramIcons.RotateRight, contentDescription = "Rotar hoja ${idx + 1}")
                                             }
                                             if (idx > 0) {
                                                 IconButton(onClick = {
@@ -397,14 +381,14 @@ fun PdfImportScreen(
                                                     mut[idx] = tmp
                                                     scannedPageUris = mut
                                                 }) {
-                                                    Icon(Icons.Default.ChevronLeft, contentDescription = "Subir hoja")
+                                                    Icon(MatherramIcons.ChevronLeft, contentDescription = "Subir hoja")
                                                 }
                                             }
                                             IconButton(onClick = {
                                                 scannedPageUris = scannedPageUris.filterNot { it == uri }
                                                 scannedRotations.remove(uri)
                                             }) {
-                                                Icon(Icons.Default.DeleteOutline, contentDescription = "Quitar hoja", tint = ext.statusIncident)
+                                                Icon(MatherramIcons.DeleteOutline, contentDescription = "Quitar hoja", tint = ext.statusIncident)
                                             }
                                         }
                                     }
@@ -462,7 +446,7 @@ fun PdfImportScreen(
                     MatherramSecondaryButton(
                         text = "Capturar manualmente",
                         onClick = onStartManualDraft,
-                        icon = Icons.Default.NoteAdd,
+                        icon = MatherramIcons.NoteAdd,
                         modifier = Modifier.fillMaxWidth(),
                         testTag = "manual_invoice_draft_error_button",
                     )
@@ -512,7 +496,7 @@ fun PdfImportScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                                 ) {
-                                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = ext.statusIncident)
+                                    Icon(MatherramIcons.WarningAmber, contentDescription = null, tint = ext.statusIncident)
                                     Text(
                                         text = "Factura ya registrada",
                                         style = MaterialTheme.typography.titleMedium,
@@ -582,7 +566,7 @@ fun PdfImportScreen(
                                             onClick = { onChangePreviewPage(importState.previewPageIndex - 1) },
                                             enabled = importState.previewPageIndex > 0,
                                         ) {
-                                            Icon(Icons.Default.ChevronLeft, contentDescription = "Anterior")
+                                            Icon(MatherramIcons.ChevronLeft, contentDescription = "Anterior")
                                         }
                                         Text(
                                             text = "Pág. ${importState.previewPageIndex + 1} de ${draft.pageCount}",
@@ -595,7 +579,7 @@ fun PdfImportScreen(
                                             onClick = { onChangePreviewPage(importState.previewPageIndex + 1) },
                                             enabled = importState.previewPageIndex < draft.pageCount - 1,
                                         ) {
-                                            Icon(Icons.Default.ChevronRight, contentDescription = "Siguiente")
+                                            Icon(MatherramIcons.ChevronRight, contentDescription = "Siguiente")
                                         }
                                     }
                                 }
@@ -687,7 +671,7 @@ fun PdfImportScreen(
                                     if (importState.tokensByPage.isNotEmpty()) {
                                         MatherramSecondaryButton(
                                             text = "Columnas",
-                                            icon = Icons.Default.ViewColumn,
+                                            icon = MatherramIcons.ViewColumn,
                                             onClick = { showVisualMapperDialog = true },
                                             modifier = Modifier.weight(1f),
                                             testTag = "open_visual_mapper_button",
@@ -695,7 +679,7 @@ fun PdfImportScreen(
                                     }
                                     MatherramSecondaryButton(
                                         text = "Sinónimos (${customSynonyms.size})",
-                                        icon = Icons.Default.Tune,
+                                        icon = MatherramIcons.Tune,
                                         onClick = { showSynonymsDialog = true },
                                         modifier = Modifier.weight(1f),
                                         testTag = "open_synonyms_button",
@@ -737,7 +721,7 @@ fun PdfImportScreen(
                                     MatherramSecondaryButton(
                                         text = "Unir repetidos",
                                         onClick = onConsolidateDuplicates,
-                                        icon = Icons.Default.Merge,
+                                        icon = MatherramIcons.Merge,
                                     )
                                 }
                                 if (consolidation.unitConflictCodes.isNotEmpty()) {
@@ -809,7 +793,7 @@ fun PdfImportScreen(
                                         Icon(Icons.Default.Edit, contentDescription = "Editar partida", tint = ext.textSecondary)
                                     }
                                     IconButton(onClick = { onRemoveItem(item.tempId) }) {
-                                        Icon(Icons.Default.DeleteOutline, contentDescription = "Quitar partida", tint = ext.statusIncident)
+                                        Icon(MatherramIcons.DeleteOutline, contentDescription = "Quitar partida", tint = ext.statusIncident)
                                     }
                                 }
                             }
@@ -857,11 +841,11 @@ fun PdfImportScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 TextButton(onClick = { associatingItem = item }) {
-                                    Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.brandRed)
+                                    Icon(MatherramIcons.Link, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.brandRed)
                                     Text(" Catálogo", color = ext.brandRed)
                                 }
                                 TextButton(onClick = { conversionItem = item }) {
-                                    Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.textSecondary)
+                                    Icon(MatherramIcons.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.textSecondary)
                                     Text(" ×${item.conversionFactor}", color = ext.textSecondary)
                                 }
                                 TextButton(onClick = { excludeItem = item }) {
@@ -882,7 +866,7 @@ fun PdfImportScreen(
                                         )
                                     },
                                 ) {
-                                    Icon(Icons.Default.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.brandRed)
+                                    Icon(MatherramIcons.CompareArrows, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.brandRed)
                                     Text(" Comparar", color = ext.brandRed)
                                 }
                             }

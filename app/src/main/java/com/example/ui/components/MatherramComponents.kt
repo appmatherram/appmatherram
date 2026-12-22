@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import com.example.ui.theme.MatherramIcons
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,11 +31,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.CloudOff
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Inbox
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -318,7 +314,7 @@ fun ConnectivityBanner(
         horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
     ) {
         Icon(
-            imageVector = Icons.Default.CloudOff,
+            imageVector = MatherramIcons.CloudOff,
             contentDescription = "Sin conexión",
             tint = ext.statusReview,
             modifier = Modifier.size(16.dp),
@@ -472,7 +468,7 @@ fun MatherramTextField(
                     .testTag("${testTag ?: "password"}_visibility_toggle"),
             ) {
                 Icon(
-                    imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    imageVector = if (passwordVisible) MatherramIcons.VisibilityOff else MatherramIcons.Visibility,
                     contentDescription = if (passwordVisible) "Ocultar contraseña" else "Mostrar contraseña",
                     tint = ext.textSecondary,
                 )
@@ -948,7 +944,7 @@ fun EmptyStateBlock(
     title: String,
     description: String,
     modifier: Modifier = Modifier,
-    icon: ImageVector = Icons.Default.Inbox,
+    icon: ImageVector = MatherramIcons.Inbox,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
 ) {
@@ -1019,7 +1015,7 @@ fun ErrorStateBlock(
             horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
         ) {
             Icon(
-                imageVector = Icons.Default.ErrorOutline,
+                imageVector = MatherramIcons.ErrorOutline,
                 contentDescription = "Error",
                 tint = ext.statusIncident,
                 modifier = Modifier.size(20.dp),

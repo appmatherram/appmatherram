@@ -106,7 +106,16 @@ Deno.serve(async (req: Request) => {
             .eq("storage_path", storagePath)
             .eq("organization_id", staff.organizationId)
             .maybeSingle();
-          const candidateId = ev?.drive_file_id ?? "";
+          let candidateId = ev?.drive_file_id ?? "";
+          if (!candidateId) {
+            const { data: tev } = await adminClient
+              .from("task_evidences")
+              .select("drive_file_id, drive_row_id")
+              .eq("storage_path", storagePath)
+              .eq("organization_id", staff.organizationId)
+              .maybeSingle();
+            candidateId = tev?.drive_row_id ?? tev?.drive_file_id ?? "";
+          }
           if (candidateId) {
             const df = await findOrgDriveFileByAnyId(candidateId);
             if (df) {
@@ -138,11 +147,14 @@ Deno.serve(async (req: Request) => {
       let fileBytes: Uint8Array;
       let fileName = "documento";
       let mimeType = "application/octet-stream";
-      let category: "FACTURA_PDF" | "FACTURA_XML" | "EVIDENCIA_FOTO" | "REPORTE" | "RESPALDO" = "EVIDENCIA_FOTO";
+      let category: "FACTURA_PDF" | "FACTURA_XML" | "EVIDENCIA_FOTO" | "TAREA_EVIDENCIA" | "REPORTE" | "RESPALDO" = "EVIDENCIA_FOTO";
       let supplierName = "";
       let invoiceLabel = "";
       let receptionLabel = "";
+      let taskLabel = "";
       let invoiceId = "";
+      let taskId = "";
+      let taskAssignmentId = "";
       let year: number | undefined;
       let month: number | undefined;
 
@@ -159,7 +171,10 @@ Deno.serve(async (req: Request) => {
         supplierName = String(form.get("supplierName") || "");
         invoiceLabel = String(form.get("invoiceLabel") || "");
         receptionLabel = String(form.get("receptionLabel") || "");
+        taskLabel = String(form.get("taskLabel") || "");
         invoiceId = String(form.get("invoiceId") || "");
+        taskId = String(form.get("taskId") || "");
+        taskAssignmentId = String(form.get("taskAssignmentId") || "");
         const yrRaw = Number(form.get("year") || 0);
         const moRaw = Number(form.get("month") || 0);
         if (yrRaw >= 2000) year = yrRaw;
@@ -177,7 +192,10 @@ Deno.serve(async (req: Request) => {
         supplierName = String(payload.supplierName ?? "");
         invoiceLabel = String(payload.invoiceLabel ?? "");
         receptionLabel = String(payload.receptionLabel ?? "");
+        taskLabel = String(payload.taskLabel ?? "");
         invoiceId = String(payload.invoiceId ?? "");
+        taskId = String(payload.taskId ?? "");
+        taskAssignmentId = String(payload.taskAssignmentId ?? "");
         if (Number(payload.year) >= 2000) year = Number(payload.year);
         if (Number(payload.month) >= 1 && Number(payload.month) <= 12) month = Number(payload.month);
       }
@@ -189,7 +207,7 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: "El archivo excede el límite operativo de 25 MB." }, 413);
       }
 
-      const allowedCategories = ["FACTURA_PDF", "FACTURA_XML", "EVIDENCIA_FOTO", "REPORTE", "RESPALDO"];
+      const allowedCategories = ["FACTURA_PDF", "FACTURA_XML", "EVIDENCIA_FOTO", "TAREA_EVIDENCIA", "REPORTE", "RESPALDO"];
       if (!allowedCategories.includes(category)) {
         return jsonResponse({ error: "Categoría de archivo inválida." }, 400);
       }
@@ -200,6 +218,8 @@ Deno.serve(async (req: Request) => {
 
       const digestHex = await sha256Hex(fileBytes);
       const cleanInvoiceId = invoiceId.trim();
+      const cleanTaskId = taskId.trim();
+      const cleanTaskAssignmentId = taskAssignmentId.trim();
       const { data: existingDup } = await adminClient
         .from("drive_files")
         .select("id, drive_file_id, folder_path, file_name, byte_size, sha256_hash, invoice_id, reception_label")
@@ -289,6 +309,7 @@ Deno.serve(async (req: Request) => {
         supplierName,
         invoiceLabel,
         receptionLabel,
+        taskLabel: taskLabel || cleanTaskId,
       });
       const leaseFolderPaths: string[] = [];
       for (let i = 2; i < segments.length; i++) {
@@ -299,7 +320,7 @@ Deno.serve(async (req: Request) => {
         const { data: leaseData } = await adminClient.rpc("fn_acquire_drive_folder_write_lease", {
           p_org_id: staff.organizationId,
           p_folder_paths: leaseFolderPaths,
-          p_invoice_id: cleanInvoiceId || null,
+          p_invoice_id: cleanInvoiceId || cleanTaskId || null,
           p_holder_uid: staff.userId,
           p_operation_kind: "UPLOAD",
           p_ttl_seconds: 300,
@@ -333,6 +354,8 @@ Deno.serve(async (req: Request) => {
             organization_id: staff.organizationId,
             category,
             ...(cleanInvoiceId ? { invoice_id: cleanInvoiceId } : {}),
+            ...(cleanTaskId ? { task_id: cleanTaskId } : {}),
+            ...(cleanTaskAssignmentId ? { task_assignment_id: cleanTaskAssignmentId } : {}),
           },
         });
         if (!uploaded.driveFileId || !uploaded.driveFileId.trim()) {
@@ -351,7 +374,9 @@ Deno.serve(async (req: Request) => {
           sha256_hash: digestHex,
           category,
           invoice_id: cleanInvoiceId || null,
-          reception_label: receptionLabel || invoiceLabel || null,
+          task_id: cleanTaskId || null,
+          task_assignment_id: cleanTaskAssignmentId || null,
+          reception_label: receptionLabel || invoiceLabel || taskLabel || null,
           uploaded_by_uid: staff.userId,
           organization_id: staff.organizationId,
         });

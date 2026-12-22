@@ -8,6 +8,7 @@ const PROTECTED_ROOT_FOLDER_SEGMENTS = new Set([
   "matherram",
   "facturas",
   "evidencias",
+  "tareas",
   "reportes",
   "respaldos",
 ]);
@@ -20,6 +21,7 @@ export function isProtectedMatherramFolderPath(folderPath: string): boolean {
     lower === "matherram" ||
     lower === "matherram/facturas" ||
     lower === "matherram/evidencias" ||
+    lower === "matherram/tareas" ||
     lower === "matherram/reportes" ||
     lower === "matherram/respaldos"
   ) {
@@ -30,7 +32,7 @@ export function isProtectedMatherramFolderPath(folderPath: string): boolean {
   const root = parts[0]?.toLowerCase() ?? "";
   const section = parts[1]?.toLowerCase() ?? "";
   if (root !== "matherram") return true;
-  return section !== "facturas" && section !== "evidencias";
+  return section !== "facturas" && section !== "evidencias" && section !== "tareas";
 }
 
 let cachedAccessToken = "";
@@ -92,12 +94,13 @@ export function monthNameEs(monthIndex1To12: number): string {
 }
 
 export function buildCanonicalFolderSegments(params: {
-  category: "FACTURA_PDF" | "FACTURA_XML" | "EVIDENCIA_FOTO" | "REPORTE" | "RESPALDO";
+  category: "FACTURA_PDF" | "FACTURA_XML" | "EVIDENCIA_FOTO" | "TAREA_EVIDENCIA" | "REPORTE" | "RESPALDO";
   year?: number;
   month?: number;
   supplierName?: string;
   invoiceLabel?: string;
   receptionLabel?: string;
+  taskLabel?: string;
 }): string[] {
   const now = new Date();
   const yr = String(params.year ?? now.getUTCFullYear());
@@ -120,6 +123,14 @@ export function buildCanonicalFolderSegments(params: {
         yr,
         mo,
         sanitizeFolderSegment(params.receptionLabel ?? params.invoiceLabel ?? "", "RECEPCION"),
+      ];
+    case "TAREA_EVIDENCIA":
+      return [
+        "MATHERRAM",
+        "Tareas",
+        yr,
+        mo,
+        sanitizeFolderSegment(params.taskLabel ?? params.receptionLabel ?? "", "TAREA"),
       ];
     case "REPORTE":
       return ["MATHERRAM", "Reportes"];
@@ -581,7 +592,7 @@ export async function resolveDriveFolderAncestryInMatherram(
     if (cursor === rootId || (meta.name === "MATHERRAM" && !rootId)) {
       const resolvedPath = segments.join("/");
       const section = segments[1]?.toLowerCase() ?? "";
-      const verified = segments[0] === "MATHERRAM" && (section === "facturas" || section === "evidencias");
+      const verified = segments[0] === "MATHERRAM" && (section === "facturas" || section === "evidencias" || section === "tareas");
       return {
         verifiedInMatherram: verified,
         resolvedPath,
@@ -829,7 +840,7 @@ export async function listManagedEmptyFolderCandidatesForScan(
     appProperties: Record<string, string>;
   }> = [];
 
-  for (const topName of ["Facturas", "Evidencias"]) {
+  for (const topName of ["Facturas", "Evidencias", "Tareas"]) {
     const topId = await findDriveFolder(accessToken, topName, rootFolderId);
     if (topId) {
       queue.push({
@@ -943,9 +954,9 @@ export async function listManagedDocumentFilesForOrphanScan(
     return [];
   }
 
-  // Only inspect managed reception subfolders (Facturas & Evidencias), never Respaldos/Reportes or external folders
+  // Only inspect managed reception/task subfolders, never Respaldos/Reportes or external folders
   const queue: Array<{ id: string; name: string; ancestors: string[]; depth: number }> = [];
-  for (const topName of ["Facturas", "Evidencias"]) {
+  for (const topName of ["Facturas", "Evidencias", "Tareas"]) {
     const topId = await findDriveFolder(accessToken, topName, rootFolderId);
     if (topId) {
       queue.push({ id: topId, name: topName, ancestors: ["MATHERRAM", topName], depth: 0 });
