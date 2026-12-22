@@ -1,9 +1,14 @@
 package com.example.ui.screens
 
-import com.example.ui.theme.MatherramIcons
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +23,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -30,15 +34,13 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,15 +67,23 @@ import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.ErrorStateBlock
 import com.example.ui.components.HairlineSection
+import com.example.ui.components.MatherramDialogEntrance
 import com.example.ui.components.MatherramHeaderBanner
+import com.example.ui.components.MatherramOperationConfirmBanner
 import com.example.ui.components.MatherramPrimaryButton
+import com.example.ui.components.MatherramSkeletonList
 import com.example.ui.components.OperationalProgressBar
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.MatherramIcons
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
+import com.example.ui.theme.matherramPressScale
 import com.example.ui.viewmodel.UiState
+import kotlinx.coroutines.delay
 
 /**
  * Inicio operativo MATHERRAM:
@@ -108,8 +118,17 @@ fun HomeScreen(
     onRefreshInbox: (() -> Unit)? = null,
 ) {
     val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
     val role = account.roleEnum
     var showNotificationsDialog by remember { mutableStateOf(false) }
+    var syncConfirmBanner by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(syncConfirmBanner) {
+        if (syncConfirmBanner != null) {
+            delay(2500L)
+            syncConfirmBanner = null
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -121,7 +140,10 @@ fun HomeScreen(
             actions = {
                 if (onRefreshInbox != null) {
                     IconButton(
-                        onClick = onRefreshInbox,
+                        onClick = {
+                            onRefreshInbox()
+                            syncConfirmBanner = "Sincronización solicitada"
+                        },
                         modifier = Modifier.testTag("home_sync_inbox_button"),
                     ) {
                         Icon(
@@ -157,8 +179,19 @@ fun HomeScreen(
             },
         )
         ConnectivityBanner(isOnline = isOnline)
+        MatherramOperationConfirmBanner(
+            message = syncConfirmBanner,
+            onDismiss = { syncConfirmBanner = null },
+            testTag = "home_sync_confirm_banner",
+        )
 
-        if (isOnline && isQuotaExhausted) {
+        AnimatedVisibility(
+            visible = isOnline && isQuotaExhausted,
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -181,38 +214,49 @@ fun HomeScreen(
             }
         }
 
-        if (pendingDrafts.isNotEmpty()) {
-            val firstDraft = pendingDrafts.first()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(ext.statusReviewSurface)
-                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
-            ) {
-                Icon(
-                    imageVector = MatherramIcons.CloudUpload,
-                    contentDescription = null,
-                    tint = ext.statusReview,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "${pendingDrafts.size} conteo(s) pendiente(s) de subir",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = ext.statusReview,
-                    modifier = Modifier.weight(1f),
-                )
-                if (isOnline) {
-                    TextButton(onClick = { onSyncPendingDraft(firstDraft) }) {
-                        Text("Subir ahora", color = ext.brandRed)
+        AnimatedVisibility(
+            visible = pendingDrafts.isNotEmpty(),
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
+            val firstDraft = pendingDrafts.firstOrNull()
+            if (firstDraft != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(ext.statusReviewSurface)
+                        .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                ) {
+                    Icon(
+                        imageVector = MatherramIcons.CloudUpload,
+                        contentDescription = null,
+                        tint = ext.statusReview,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "${pendingDrafts.size} conteo(s) pendiente(s) de subir",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ext.statusReview,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (isOnline) {
+                        TextButton(onClick = {
+                            onSyncPendingDraft(firstDraft)
+                            syncConfirmBanner = "Subiendo conteo pendiente…"
+                        }) {
+                            Text("Subir ahora", color = ext.brandRed)
+                        }
                     }
                 }
             }
         }
 
-        if (inboxBadges.pendingTasks > 0 || inboxBadges.reviewTasks > 0 || inboxBadges.unreadAnnouncements > 0) {
-            val parts = buildList {
+        val inboxBannerParts = remember(inboxBadges, role) {
+            buildList {
                 if (role.canManageEmployees() && inboxBadges.reviewTasks > 0) {
                     add("${inboxBadges.reviewTasks} entrega(s) por revisar")
                 }
@@ -223,45 +267,51 @@ fun HomeScreen(
                     add("${inboxBadges.unreadAnnouncements} comunicado(s) nuevo(s)")
                 }
             }
-            if (parts.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(ext.brandRedTint.copy(alpha = 0.65f))
-                        .clickable {
-                            if (inboxBadges.unreadAnnouncements > 0 && inboxBadges.pendingTasks == 0 && inboxBadges.reviewTasks == 0) {
-                                onOpenAnnouncements()
-                            } else {
-                                onOpenTasks()
-                            }
+        }
+        AnimatedVisibility(
+            visible = inboxBannerParts.isNotEmpty(),
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ext.brandRedTint.copy(alpha = 0.65f))
+                    .clickable {
+                        if (inboxBadges.unreadAnnouncements > 0 && inboxBadges.pendingTasks == 0 && inboxBadges.reviewTasks == 0) {
+                            onOpenAnnouncements()
+                        } else {
+                            onOpenTasks()
                         }
-                        .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
-                        .testTag("home_inbox_banner"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
-                ) {
-                    Icon(
-                        imageVector = MatherramIcons.Assignment,
-                        contentDescription = null,
-                        tint = ext.brandRed,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = parts.joinToString(" · "),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (inboxBadges.unreadAnnouncements > 0) {
-                        TextButton(onClick = onOpenAnnouncements) {
-                            Text("Comunicados", color = ext.brandRed)
-                        }
-                    } else {
-                        TextButton(onClick = onOpenTasks) {
-                            Text("Ver", color = ext.brandRed)
-                        }
+                    }
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                    .testTag("home_inbox_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Icon(
+                    imageVector = MatherramIcons.Assignment,
+                    contentDescription = null,
+                    tint = ext.brandRed,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = inboxBannerParts.joinToString(" · "),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (inboxBadges.unreadAnnouncements > 0) {
+                    TextButton(onClick = onOpenAnnouncements) {
+                        Text("Comunicados", color = ext.brandRed)
+                    }
+                } else {
+                    TextButton(onClick = onOpenTasks) {
+                        Text("Ver", color = ext.brandRed)
                     }
                 }
             }
@@ -269,9 +319,11 @@ fun HomeScreen(
 
         when (invoicesState) {
             UiState.Loading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(strokeWidth = 2.5.dp, color = ext.brandRed)
-                }
+                MatherramSkeletonList(
+                    count = 4,
+                    modifier = Modifier.fillMaxSize(),
+                    testTag = "home_skeleton_list",
+                )
             }
             is UiState.Error -> {
                 ErrorStateBlock(message = invoicesState.message, onRetry = onRetryInvoices)
@@ -557,51 +609,53 @@ fun HomeScreen(
                 )
             },
             text = {
-                if (notifications.isEmpty()) {
-                    Text(
-                        text = "Sin avisos recientes.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = ext.textSecondary,
-                    )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(320.dp),
-                        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
-                    ) {
-                        items(notifications, key = { it.id }) { notif ->
-                            val unread = account.userId !in notif.readByUids
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(MaterialTheme.shapes.small)
-                                    .background(if (unread) ext.brandRedTint.copy(alpha = 0.6f) else ext.surfaceSubtle)
-                                    .clickable { if (unread) onMarkNotificationRead(notif.id) }
-                                    .padding(MatherramSpacing.sm)
-                                    .testTag("notification_row_${notif.id}"),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                MatherramDialogEntrance {
+                    if (notifications.isEmpty()) {
+                        Text(
+                            text = "Sin avisos recientes.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ext.textSecondary,
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(320.dp),
+                            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                        ) {
+                            items(notifications, key = { it.id }) { notif ->
+                                val unread = account.userId !in notif.readByUids
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(if (unread) ext.brandRedTint.copy(alpha = 0.6f) else ext.surfaceSubtle)
+                                        .clickable { if (unread) onMarkNotificationRead(notif.id) }
+                                        .padding(MatherramSpacing.sm)
+                                        .testTag("notification_row_${notif.id}"),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
                                 ) {
-                                    Text(
-                                        text = notif.title.ifBlank { notif.typeEnum.labelEs },
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (unread) {
-                                        StatusTag(label = "Nuevo", tone = StatusTone.INCIDENT)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = notif.title.ifBlank { notif.typeEnum.labelEs },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (unread) {
+                                            StatusTag(label = "Nuevo", tone = StatusTone.INCIDENT)
+                                        }
                                     }
+                                    Text(
+                                        text = notif.body,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ext.textSecondary,
+                                    )
                                 }
-                                Text(
-                                    text = notif.body,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = ext.textSecondary,
-                                )
                             }
                         }
                     }
@@ -640,13 +694,15 @@ private fun QuickActionTile(
     badgeCount: Int = 0,
 ) {
     val ext = MatherramTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
     Row(
         modifier = modifier
+            .matherramPressScale(interactionSource)
             .heightIn(min = 56.dp)
             .clip(MaterialTheme.shapes.medium)
             .background(MaterialTheme.colorScheme.surface)
             .border(1.dp, ext.divider, MaterialTheme.shapes.medium)
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = interactionSource, indication = androidx.compose.foundation.LocalIndication.current, onClick = onClick)
             .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.sm),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
@@ -707,6 +763,7 @@ private fun HomeMetricTile(
     alertHighlight: Boolean = false,
 ) {
     val ext = MatherramTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
     val valueColor = when {
         alertHighlight -> ext.statusIncident
         warningHighlight -> ext.statusReview
@@ -714,7 +771,8 @@ private fun HomeMetricTile(
     }
     Column(
         modifier = modifier
-            .clickable(onClick = onClick)
+            .matherramPressScale(interactionSource)
+            .clickable(interactionSource = interactionSource, indication = androidx.compose.foundation.LocalIndication.current, onClick = onClick)
             .padding(horizontal = 4.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

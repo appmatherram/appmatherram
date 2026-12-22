@@ -1,12 +1,29 @@
 package com.example.ui.components
 
-import com.example.ui.theme.MatherramIcons
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,13 +41,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +56,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -50,6 +69,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -57,6 +77,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -73,9 +95,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MatherramBrandConfig
+import com.example.ui.theme.MatherramIcons
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
+import com.example.ui.theme.matherramPressScale
 
 private const val HEADER_ASPECT_RATIO = 2156f / 532f
 
@@ -302,28 +328,43 @@ fun ConnectivityBanner(
     isOnline: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    if (isOnline) return
     val ext = MatherramTheme.colors
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(ext.statusReviewSurface)
-            .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
-            .testTag("connectivity_offline_banner"),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+    val reducedMotion = LocalReducedMotion.current
+    AnimatedVisibility(
+        visible = !isOnline,
+        enter = expandVertically(
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter),
+        ) + fadeIn(
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+        ),
+        exit = shrinkVertically(
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit),
+        ) + fadeOut(
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+        ),
+        modifier = modifier,
     ) {
-        Icon(
-            imageVector = MatherramIcons.CloudOff,
-            contentDescription = "Sin conexión",
-            tint = ext.statusReview,
-            modifier = Modifier.size(16.dp),
-        )
-        Text(
-            text = "Sin conexión · Guardando en este teléfono",
-            style = MaterialTheme.typography.labelMedium,
-            color = ext.statusReview,
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(ext.statusReviewSurface)
+                .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                .testTag("connectivity_offline_banner"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+        ) {
+            Icon(
+                imageVector = MatherramIcons.CloudOff,
+                contentDescription = "Sin conexión",
+                tint = ext.statusReview,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "Sin conexión · Guardando en este teléfono",
+                style = MaterialTheme.typography.labelMedium,
+                color = ext.statusReview,
+            )
+        }
     }
 }
 
@@ -339,16 +380,20 @@ fun MatherramPrimaryButton(
     testTag: String? = null,
 ) {
     val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val interactionSource = remember { MutableInteractionSource() }
     val containerColor = if (accentStyle) ext.brandRed else ext.softBlack
     val contentColor = if (accentStyle) ext.onBrandRed else ext.onSoftBlack
     val taggedModifier = if (testTag != null) modifier.testTag(testTag) else modifier
 
     val disabledBg = if (ext.isDark) Color(0xFF282D3B) else Color(0xFFD3D9E5)
     val disabledFg = if (ext.isDark) Color(0xFF8A92A6) else Color(0xFF474E5E)
+    val isInteractive = enabled && !loading
 
     Button(
         onClick = onClick,
-        enabled = enabled && !loading,
+        enabled = isInteractive,
+        interactionSource = interactionSource,
         shape = MaterialTheme.shapes.small,
         elevation = ButtonDefaults.buttonElevation(
             defaultElevation = 0.dp,
@@ -362,22 +407,45 @@ fun MatherramPrimaryButton(
             disabledContentColor = disabledFg,
         ),
         contentPadding = PaddingValues(horizontal = MatherramSpacing.md, vertical = 12.dp),
-        modifier = taggedModifier.heightIn(min = MatherramSpacing.minTouchTarget),
+        modifier = taggedModifier
+            .heightIn(min = MatherramSpacing.minTouchTarget)
+            .matherramPressScale(interactionSource, enabled = isInteractive),
     ) {
-        if (loading) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(18.dp),
-                strokeWidth = 2.dp,
-                color = contentColor,
-            )
-            Spacer(Modifier.width(MatherramSpacing.xs))
-        } else if (icon != null) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(MatherramSpacing.xs))
+        val leadingState = when {
+            loading -> 1
+            icon != null -> 2
+            else -> 0
+        }
+        AnimatedContent(
+            targetState = leadingState,
+            transitionSpec = {
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) togetherWith
+                    fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) using
+                    SizeTransform(clip = false)
+            },
+            label = "primary_btn_leading",
+        ) { state ->
+            when (state) {
+                1 -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = contentColor,
+                    )
+                    Spacer(Modifier.width(MatherramSpacing.xs))
+                }
+                2 -> if (icon != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(MatherramSpacing.xs))
+                    }
+                }
+                else -> Unit
+            }
         }
         Text(
             text = text,
@@ -399,6 +467,7 @@ fun MatherramSecondaryButton(
     testTag: String? = null,
 ) {
     val ext = MatherramTheme.colors
+    val interactionSource = remember { MutableInteractionSource() }
     val contentColor = if (destructive) ext.statusIncident else MaterialTheme.colorScheme.onSurface
     val borderColor = if (destructive) ext.statusIncident.copy(alpha = 0.6f) else ext.borderStrong
     val containerColor = if (destructive) ext.statusIncidentSurface else ext.surfaceSubtle
@@ -408,6 +477,7 @@ fun MatherramSecondaryButton(
     OutlinedButton(
         onClick = onClick,
         enabled = enabled,
+        interactionSource = interactionSource,
         shape = MaterialTheme.shapes.small,
         border = BorderStroke(1.dp, if (enabled) borderColor else ext.divider),
         colors = ButtonDefaults.outlinedButtonColors(
@@ -417,7 +487,9 @@ fun MatherramSecondaryButton(
             disabledContentColor = ext.textTertiary,
         ),
         contentPadding = PaddingValues(horizontal = MatherramSpacing.md, vertical = 12.dp),
-        modifier = taggedModifier.heightIn(min = MatherramSpacing.minTouchTarget),
+        modifier = taggedModifier
+            .heightIn(min = MatherramSpacing.minTouchTarget)
+            .matherramPressScale(interactionSource, enabled = enabled),
     ) {
         if (icon != null) {
             Icon(
@@ -534,7 +606,8 @@ enum class StatusTone {
 }
 
 /**
- * Etiqueta tipo cápsula moderna que combina color, icono/indicador y texto legible.
+ * Etiqueta tipo cápsula moderna que combina color, icono/indicador y texto legible,
+ * con transición suave de color y texto cuando cambia de estado.
  */
 @Composable
 fun StatusTag(
@@ -544,13 +617,24 @@ fun StatusTag(
     icon: ImageVector? = null,
 ) {
     val ext = MatherramTheme.colors
-    val (bg, fg) = when (tone) {
+    val reducedMotion = LocalReducedMotion.current
+    val (targetBg, targetFg) = when (tone) {
         StatusTone.PENDING -> ext.statusPendingSurface to ext.statusPending
         StatusTone.REVIEW -> ext.statusReviewSurface to ext.statusReview
         StatusTone.CORRECT -> ext.statusCorrectSurface to ext.statusCorrect
         StatusTone.INCIDENT -> ext.statusIncidentSurface to ext.statusIncident
         StatusTone.NEUTRAL -> ext.surfaceSubtle to ext.textPrimary
     }
+    val bg by animateColorAsState(
+        targetValue = targetBg,
+        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+        label = "status_tag_bg",
+    )
+    val fg by animateColorAsState(
+        targetValue = targetFg,
+        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+        label = "status_tag_fg",
+    )
 
     Row(
         modifier = modifier
@@ -576,13 +660,23 @@ fun StatusTag(
                     .background(fg),
             )
         }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = fg,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        AnimatedContent(
+            targetState = label,
+            transitionSpec = {
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) togetherWith
+                    fadeOut(MatherramMotion.tweenSpec(90, reducedMotion)) using
+                    SizeTransform(clip = false)
+            },
+            label = "status_tag_label",
+        ) { currentLabel ->
+            Text(
+                text = currentLabel,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -639,7 +733,7 @@ fun SectionHeader(
 }
 
 /**
- * Barra de progreso redondeada (5dp).
+ * Barra de progreso redondeada (5dp) con interpolación suave de avance y color.
  */
 @Composable
 fun OperationalProgressBar(
@@ -648,7 +742,18 @@ fun OperationalProgressBar(
     barColor: Color = MatherramTheme.colors.brandRed,
 ) {
     val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
     val clamped = progress.coerceIn(0f, 1f)
+    val animatedProgress by animateFloatAsState(
+        targetValue = clamped,
+        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.ProgressMs, reducedMotion, MatherramMotion.EaseStandard),
+        label = "op_progress_fraction",
+    )
+    val animatedColor by animateColorAsState(
+        targetValue = barColor,
+        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+        label = "op_progress_color",
+    )
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -658,10 +763,10 @@ fun OperationalProgressBar(
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth(clamped)
+                .fillMaxWidth(animatedProgress.coerceIn(0f, 1f))
                 .height(5.dp)
                 .clip(CircleShape)
-                .background(barColor),
+                .background(animatedColor),
         )
     }
 }
@@ -707,7 +812,7 @@ fun StructuredPanel(
 }
 
 /**
- * Pestañas horizontales modernas con indicador inferior redondeado en rojo institucional.
+ * Pestañas horizontales modernas con indicador inferior animado en rojo institucional.
  */
 @Composable
 fun MatherramUnderlineTabs(
@@ -717,6 +822,7 @@ fun MatherramUnderlineTabs(
     modifier: Modifier = Modifier,
 ) {
     val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -725,12 +831,22 @@ fun MatherramUnderlineTabs(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
+                .horizontalScroll(androidx.compose.foundation.rememberScrollState())
                 .padding(horizontal = MatherramSpacing.md),
             horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.lg),
         ) {
             options.forEach { (key, label) ->
                 val selected = key == selectedKey
+                val indicatorWidth by animateDpAsState(
+                    targetValue = if (selected) 30.dp else 0.dp,
+                    animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+                    label = "tab_indicator_width",
+                )
+                val textColor by animateColorAsState(
+                    targetValue = if (selected) MaterialTheme.colorScheme.onSurface else ext.textSecondary,
+                    animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+                    label = "tab_text_color",
+                )
                 Column(
                     modifier = Modifier
                         .clickable { onSelect(key) }
@@ -745,16 +861,16 @@ fun MatherramUnderlineTabs(
                         style = MaterialTheme.typography.labelLarge.copy(
                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         ),
-                        color = if (selected) MaterialTheme.colorScheme.onSurface else ext.textSecondary,
+                        color = textColor,
                         maxLines = 1,
                     )
                     Spacer(Modifier.height(10.dp))
                     Box(
                         modifier = Modifier
-                            .width(28.dp)
+                            .width(indicatorWidth)
                             .height(3.dp)
                             .clip(CircleShape)
-                            .background(if (selected) ext.brandRed else Color.Transparent),
+                            .background(if (indicatorWidth > 0.dp) ext.brandRed else Color.Transparent),
                     )
                 }
             }
@@ -764,7 +880,7 @@ fun MatherramUnderlineTabs(
 }
 
 /**
- * Selector segmentado suave estilo cápsula.
+ * Selector segmentado suave estilo cápsula con transición animada.
  */
 @Composable
 fun MatherramSegmentedControl(
@@ -774,6 +890,7 @@ fun MatherramSegmentedControl(
     modifier: Modifier = Modifier,
 ) {
     val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -785,16 +902,28 @@ fun MatherramSegmentedControl(
     ) {
         options.forEach { (key, label) ->
             val selected = key == selectedKey
+            val bgColor by animateColorAsState(
+                targetValue = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+                animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+                label = "segment_bg",
+            )
+            val borderColor by animateColorAsState(
+                targetValue = if (selected) ext.borderStrong else Color.Transparent,
+                animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+                label = "segment_border",
+            )
+            val textColor by animateColorAsState(
+                targetValue = if (selected) MaterialTheme.colorScheme.onSurface else ext.textSecondary,
+                animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+                label = "segment_text",
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(9.dp))
-                    .background(if (selected) MaterialTheme.colorScheme.surface else Color.Transparent)
-                    .then(
-                        if (selected) Modifier.border(1.dp, ext.borderStrong, RoundedCornerShape(9.dp))
-                        else Modifier,
-                    )
+                    .background(bgColor)
+                    .border(1.dp, borderColor, RoundedCornerShape(9.dp))
                     .clickable { onSelect(key) }
                     .padding(horizontal = MatherramSpacing.xs, vertical = 6.dp)
                     .testTag("segment_$key"),
@@ -805,7 +934,7 @@ fun MatherramSegmentedControl(
                     style = MaterialTheme.typography.labelMedium.copy(
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     ),
-                    color = if (selected) MaterialTheme.colorScheme.onSurface else ext.textSecondary,
+                    color = textColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -815,7 +944,7 @@ fun MatherramSegmentedControl(
 }
 
 /**
- * Filtros horizontales estilo pill con objetivo táctil >= 48dp.
+ * Filtros horizontales estilo pill con transición animada y objetivo táctil >= 48dp.
  */
 @Composable
 fun FilterChipBar(
@@ -825,15 +954,28 @@ fun FilterChipBar(
     modifier: Modifier = Modifier,
 ) {
     val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
     ) {
         options.forEach { (key, label) ->
             val selected = key == selectedKey
-            val bg = if (selected) ext.brandRed else MaterialTheme.colorScheme.surface
-            val fg = if (selected) ext.onBrandRed else MaterialTheme.colorScheme.onSurface
-            val borderCol = if (selected) ext.brandRed else ext.borderStrong
+            val bg by animateColorAsState(
+                targetValue = if (selected) ext.brandRed else MaterialTheme.colorScheme.surface,
+                animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+                label = "chip_bg",
+            )
+            val fg by animateColorAsState(
+                targetValue = if (selected) ext.onBrandRed else MaterialTheme.colorScheme.onSurface,
+                animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+                label = "chip_fg",
+            )
+            val borderCol by animateColorAsState(
+                targetValue = if (selected) ext.brandRed else ext.borderStrong,
+                animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+                label = "chip_border",
+            )
             Box(
                 modifier = Modifier
                     .heightIn(min = 48.dp)
@@ -878,6 +1020,7 @@ fun MatherramBottomNavBar(
     modifier: Modifier = Modifier,
 ) {
     val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
     val currentOnSelect by rememberUpdatedState(onSelect)
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -895,7 +1038,26 @@ fun MatherramBottomNavBar(
                 destinations.forEach { dest ->
                     key(dest.route) {
                         val isSelected = currentRoute == dest.route
-                        val tint = if (isSelected) ext.brandRed else ext.textSecondary
+                        val tint by animateColorAsState(
+                            targetValue = if (isSelected) ext.brandRed else ext.textSecondary,
+                            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+                            label = "nav_tint",
+                        )
+                        val pillBg by animateColorAsState(
+                            targetValue = if (isSelected) ext.brandRedTint else Color.Transparent,
+                            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+                            label = "nav_pill_bg",
+                        )
+                        val pillHorizontalPadding by animateDpAsState(
+                            targetValue = if (isSelected) 16.dp else 10.dp,
+                            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+                            label = "nav_pill_padding",
+                        )
+                        val iconScale by animateFloatAsState(
+                            targetValue = if (isSelected && !reducedMotion) 1.06f else 1f,
+                            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+                            label = "nav_icon_scale",
+                        )
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -910,15 +1072,20 @@ fun MatherramBottomNavBar(
                             Box(
                                 modifier = Modifier
                                     .clip(CircleShape)
-                                    .background(if (isSelected) ext.brandRedTint else Color.Transparent)
-                                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                                    .background(pillBg)
+                                    .padding(horizontal = pillHorizontalPadding, vertical = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
                                     imageVector = dest.icon,
                                     contentDescription = dest.label,
                                     tint = tint,
-                                    modifier = Modifier.size(22.dp),
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .graphicsLayer {
+                                            scaleX = iconScale
+                                            scaleY = iconScale
+                                        },
                                 )
                             }
                             Spacer(Modifier.height(2.dp))
@@ -1063,11 +1230,13 @@ fun MatherramConfirmDialog(
             )
         },
         text = {
-            Text(
-                text = body,
-                style = MaterialTheme.typography.bodyMedium,
-                color = ext.textSecondary,
-            )
+            MatherramDialogEntrance {
+                Text(
+                    text = body,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ext.textSecondary,
+                )
+            }
         },
         confirmButton = {
             TextButton(
@@ -1094,4 +1263,211 @@ fun MatherramConfirmDialog(
             }
         },
     )
+}
+
+/**
+ * Entrada sutil y natural para el contenido de diálogos modales (sin rebotes ni bloqueos).
+ */
+@Composable
+fun MatherramDialogEntrance(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val reducedMotion = LocalReducedMotion.current
+    val visibleState = remember {
+        androidx.compose.animation.core.MutableTransitionState(reducedMotion).apply {
+            targetState = true
+        }
+    }
+    AnimatedVisibility(
+        visibleState = visibleState,
+        enter = fadeIn(
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter),
+        ) + scaleIn(
+            initialScale = if (reducedMotion) 1f else 0.96f,
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter),
+        ),
+        modifier = modifier,
+    ) {
+        content()
+    }
+}
+
+/**
+ * Barra de progreso indeterminada ligera para operaciones activas (extracción, sincronización, subida).
+ */
+@Composable
+fun MatherramIndeterminateProgressBar(
+    modifier: Modifier = Modifier,
+    barColor: Color = MatherramTheme.colors.brandRed,
+) {
+    val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    if (reducedMotion) {
+        Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(CircleShape)
+                .background(barColor.copy(alpha = 0.65f)),
+        )
+    } else {
+        LinearProgressIndicator(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(CircleShape),
+            color = barColor,
+            trackColor = ext.surfaceSubtle,
+        )
+    }
+}
+
+/**
+ * Bloque skeleton discreto sin shaders pesados, optimizado para teléfonos de gama baja/media.
+ */
+@Composable
+fun MatherramSkeletonBox(
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(8.dp),
+) {
+    val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val alpha = if (reducedMotion) {
+        0.65f
+    } else {
+        val transition = rememberInfiniteTransition(label = "skeleton_pulse")
+        val animatedAlpha by transition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 0.85f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = MatherramMotion.SkeletonPulseMs, easing = MatherramMotion.EaseStandard),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "skeleton_alpha",
+        )
+        animatedAlpha
+    }
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .graphicsLayer { this.alpha = alpha }
+            .background(ext.divider),
+    )
+}
+
+@Composable
+fun MatherramSkeletonCard(
+    modifier: Modifier = Modifier,
+) {
+    val ext = MatherramTheme.colors
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = MatherramSpacing.md)
+            .clip(MaterialTheme.shapes.medium)
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, ext.divider, MaterialTheme.shapes.medium)
+            .padding(MatherramSpacing.md),
+        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MatherramSkeletonBox(modifier = Modifier.width(120.dp).height(16.dp))
+            MatherramSkeletonBox(modifier = Modifier.width(78.dp).height(20.dp), shape = CircleShape)
+        }
+        MatherramSkeletonBox(modifier = Modifier.fillMaxWidth(0.76f).height(14.dp))
+        MatherramSkeletonBox(modifier = Modifier.fillMaxWidth().height(5.dp), shape = CircleShape)
+        MatherramSkeletonBox(modifier = Modifier.fillMaxWidth(0.48f).height(12.dp))
+    }
+}
+
+@Composable
+fun MatherramSkeletonList(
+    count: Int = 4,
+    modifier: Modifier = Modifier,
+    testTag: String = "skeleton_loading_list",
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = MatherramSpacing.md)
+            .testTag(testTag),
+        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+    ) {
+        repeat(count.coerceIn(1, 8)) {
+            MatherramSkeletonCard()
+        }
+    }
+}
+
+/**
+ * Confirmación visual clara para guardar, sincronizar o completar tareas.
+ */
+@Composable
+fun MatherramOperationConfirmBanner(
+    message: String?,
+    modifier: Modifier = Modifier,
+    isError: Boolean = false,
+    onDismiss: (() -> Unit)? = null,
+    testTag: String = "operation_confirm_banner",
+) {
+    val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
+    val visible = !message.isNullOrBlank()
+    AnimatedVisibility(
+        visible = visible,
+        enter = expandVertically(
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter),
+        ) + fadeIn(
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+        ),
+        exit = shrinkVertically(
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit),
+        ) + fadeOut(
+            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+        ),
+        modifier = modifier,
+    ) {
+        val bg = if (isError) ext.statusIncidentSurface else ext.statusCorrectSurface
+        val fg = if (isError) ext.statusIncident else ext.statusCorrect
+        val icon = if (isError) MatherramIcons.ErrorOutline else Icons.Default.CheckCircle
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(bg)
+                .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                .testTag(testTag),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = message.orEmpty(),
+                style = MaterialTheme.typography.labelLarge,
+                color = fg,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (onDismiss != null) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Cerrar aviso",
+                        tint = fg,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+    }
 }

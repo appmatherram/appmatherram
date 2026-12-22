@@ -3,6 +3,11 @@ package com.example.ui.screens
 import com.example.ui.theme.MatherramIcons
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -25,7 +30,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -56,14 +60,19 @@ import com.example.domain.model.UserAccount
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.ErrorStateBlock
+import com.example.ui.components.MatherramIndeterminateProgressBar
+import com.example.ui.components.MatherramOperationConfirmBanner
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSecondaryButton
 import com.example.ui.components.MatherramSegmentedControl
+import com.example.ui.components.MatherramSkeletonList
 import com.example.ui.components.MatherramTextField
 import com.example.ui.components.MatherramTopBar
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.CatalogAndSearchViewModel
@@ -182,60 +191,63 @@ fun CatalogScreen(
         )
         ConnectivityBanner(isOnline = isOnline)
 
+        val reducedMotion = LocalReducedMotion.current
+        AnimatedVisibility(
+            visible = catalogSyncStatus.phase == CatalogSyncPhase.UPDATING,
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
+            MatherramIndeterminateProgressBar()
+        }
+
         val bannerLabel = catalogSyncStatus.employeeBannerLabel
-        if (bannerLabel.isNotBlank() &&
+        val showSyncBanner = bannerLabel.isNotBlank() &&
             (catalogSyncStatus.phase == CatalogSyncPhase.UPDATING ||
                 catalogSyncStatus.phase == CatalogSyncPhase.ERROR ||
                 catalogSyncStatus.phase == CatalogSyncPhase.OFFLINE_LOCAL)
+        AnimatedVisibility(
+            visible = showSyncBanner,
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
         ) {
-            val isError = catalogSyncStatus.phase == CatalogSyncPhase.ERROR
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(if (isError) ext.statusIncidentSurface else ext.surfaceSubtle)
-                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = bannerLabel,
-                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (isError) ext.statusIncident else ext.textSecondary,
-                    modifier = Modifier.weight(1f),
-                )
-                if (isError && isOnline) {
-                    TextButton(
-                        onClick = { catalogViewModel.syncCatalogIncrementalNow(forceFull = true) },
-                        modifier = Modifier.testTag("catalog_retry_sync_button"),
-                    ) {
-                        Text("Reintentar", color = ext.brandRed)
+            Column {
+                val isError = catalogSyncStatus.phase == CatalogSyncPhase.ERROR
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (isError) ext.statusIncidentSurface else ext.surfaceSubtle)
+                        .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = bannerLabel,
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (isError) ext.statusIncident else ext.textSecondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (isError && isOnline) {
+                        TextButton(
+                            onClick = { catalogViewModel.syncCatalogIncrementalNow(forceFull = true) },
+                            modifier = Modifier.testTag("catalog_retry_sync_button"),
+                        ) {
+                            Text("Reintentar", color = ext.brandRed)
+                        }
                     }
                 }
+                HorizontalDivider(color = ext.divider)
             }
-            HorizontalDivider(color = ext.divider)
         }
 
-        if (!statusMessage.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(ext.statusCorrectSurface)
-                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = statusMessage.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ext.statusCorrect,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = { catalogViewModel.clearStatusMessage() }) {
-                    Text("OK", color = ext.brandRed)
-                }
-            }
-            HorizontalDivider(color = ext.divider)
-        }
+        MatherramOperationConfirmBanner(
+            message = statusMessage,
+            onDismiss = { catalogViewModel.clearStatusMessage() },
+            testTag = "catalog_status_confirm_banner",
+        )
 
         Column(
             modifier = Modifier
@@ -309,9 +321,11 @@ fun CatalogScreen(
 
         when {
             displayedState is UiState.Loading -> {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = ext.brandRed)
-                }
+                MatherramSkeletonList(
+                    count = 5,
+                    modifier = Modifier.fillMaxSize(),
+                    testTag = "catalog_skeleton_list",
+                )
             }
             displayedState is UiState.Error -> {
                 ErrorStateBlock(

@@ -7,6 +7,11 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,7 +45,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -81,6 +85,8 @@ import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.HairlineSection
 import com.example.ui.components.MatherramConfirmDialog
+import com.example.ui.components.MatherramDialogEntrance
+import com.example.ui.components.MatherramIndeterminateProgressBar
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSecondaryButton
 import com.example.ui.components.MatherramSegmentedControl
@@ -89,6 +95,8 @@ import com.example.ui.components.MatherramTopBar
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.MainViewModel
@@ -352,56 +360,71 @@ fun CountCaptureScreen(
         }
 
         if (postSaveSuccess) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.surface)
-                    .padding(MatherramSpacing.lg),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally,
+            val reducedMotion = LocalReducedMotion.current
+            val postSaveVisible = remember {
+                MutableTransitionState(reducedMotion).apply { targetState = true }
+            }
+            AnimatedVisibility(
+                visibleState = postSaveVisible,
+                enter = fadeIn(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) +
+                    scaleIn(
+                        initialScale = if (reducedMotion) 1f else 0.96f,
+                        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter),
+                    ),
+                modifier = Modifier.fillMaxSize(),
             ) {
-                Box(
+                Column(
                     modifier = Modifier
-                        .size(64.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(ext.statusCorrectSurface),
-                    contentAlignment = Alignment.Center,
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(MatherramSpacing.lg)
+                        .testTag("count_post_save_panel"),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.CheckCircle,
-                        contentDescription = "Movimiento registrado",
-                        tint = ext.statusCorrect,
-                        modifier = Modifier.size(34.dp),
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(ext.statusCorrectSurface),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Movimiento registrado",
+                            tint = ext.statusCorrect,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(MatherramSpacing.md))
+                    Text(
+                        text = if (isOnline) "Conteo guardado" else "Guardado en este teléfono",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Spacer(Modifier.height(MatherramSpacing.xs))
+                    Text(
+                        text = "${item.productCode} · ${item.description}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = ext.textSecondary,
+                    )
+                    Spacer(Modifier.height(MatherramSpacing.lg))
+                    MatherramPrimaryButton(
+                        text = "Escanear siguiente",
+                        icon = MatherramIcons.QrCodeScanner,
+                        onClick = onScanNext,
+                        accentStyle = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "count_scan_next_button",
+                    )
+                    Spacer(Modifier.height(MatherramSpacing.xs))
+                    MatherramSecondaryButton(
+                        text = "Volver a la factura",
+                        onClick = onNavigateBack,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "count_back_to_invoice_button",
                     )
                 }
-                Spacer(Modifier.height(MatherramSpacing.md))
-                Text(
-                    text = if (isOnline) "Conteo guardado" else "Guardado en este teléfono",
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Spacer(Modifier.height(MatherramSpacing.xs))
-                Text(
-                    text = "${item.productCode} · ${item.description}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = ext.textSecondary,
-                )
-                Spacer(Modifier.height(MatherramSpacing.lg))
-                MatherramPrimaryButton(
-                    text = "Escanear siguiente",
-                    icon = MatherramIcons.QrCodeScanner,
-                    onClick = onScanNext,
-                    accentStyle = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    testTag = "count_scan_next_button",
-                )
-                Spacer(Modifier.height(MatherramSpacing.xs))
-                MatherramSecondaryButton(
-                    text = "Volver a la factura",
-                    onClick = onNavigateBack,
-                    modifier = Modifier.fillMaxWidth(),
-                    testTag = "count_back_to_invoice_button",
-                )
             }
             return
         }
@@ -563,9 +586,12 @@ fun CountCaptureScreen(
             }
 
             SectionHeader(title = "¿Dónde se guardará?")
+            val reducedMotion = LocalReducedMotion.current
             HairlineSection {
                 Column(
-                    modifier = Modifier.padding(MatherramSpacing.md),
+                    modifier = Modifier
+                        .padding(MatherramSpacing.md)
+                        .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)),
                     verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
                 ) {
                     if (receivedQty == null || receivedQty <= 0) {
@@ -1080,9 +1106,11 @@ private fun WarehouseAllocationCard(
         !allocation.reusedFromPhotoId.isNullOrBlank() ||
         !allocation.uploadedStoragePath.isNullOrBlank()
 
+    val reducedMotion = LocalReducedMotion.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion))
             .clip(MaterialTheme.shapes.small)
             .background(ext.surfaceSubtle)
             .border(1.dp, if (hasPhoto || allocation.quantity == 0) ext.borderStrong else ext.statusIncident, MaterialTheme.shapes.small)
@@ -1195,12 +1223,12 @@ private fun WarehouseAllocationCard(
             }
 
             if (isCompressing) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = ext.brandRed)
-                    Text("Optimizando foto…", style = MaterialTheme.typography.labelSmall)
+                    MatherramIndeterminateProgressBar()
+                    Text("Optimizando foto…", style = MaterialTheme.typography.labelSmall, color = ext.textSecondary)
                 }
             } else if (!allocation.compressedPhotoPath.isNullOrBlank()) {
                 Row(
@@ -1267,12 +1295,13 @@ private fun WarehousePickerDialog(
         shape = MaterialTheme.shapes.large,
         title = { Text("Elegir bodega (M1–M1000)", style = MaterialTheme.typography.titleMedium) },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 420.dp),
-                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
-            ) {
+            MatherramDialogEntrance {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                ) {
                 MatherramTextField(
                     value = query,
                     onValueChange = { query = it },
@@ -1321,6 +1350,7 @@ private fun WarehousePickerDialog(
                         }
                     }
                 }
+            }
             }
         },
         confirmButton = {},

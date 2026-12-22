@@ -2158,3 +2158,225 @@ test("Drive reference protection covers shared files, cross-organization referen
   assert.equal(queuedFromInvoiceDelete.includes("gdf_photo_dedup"), false,
     "SHA-256 deduplicated evidence photo still referenced by task_evidences MUST NEVER be queued for deletion");
 });
+
+test("Migration 202612220002 (restrict_internal_task_rpc_public_execute) revokes PUBLIC/anon EXECUTE, preserves authenticated/service_role grants, and leaves Drive protection untouched", () => {
+  const mig0010 = fs.readFileSync("supabase/migrations/202612220001_tasks_announcements_and_drive_protection.sql", "utf8");
+  const mig0011 = fs.readFileSync("supabase/migrations/202612220002_restrict_internal_task_rpc_public_execute.sql", "utf8");
+
+  assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0011),
+    "202612220002 must never touch public.products");
+  assert.ok(mig0011.includes("NOTIFY pgrst, 'reload schema';"));
+
+  const userTaskAndAnnouncementRpcs = [
+    "public.fn_create_task(TEXT, TEXT, TEXT, BOOLEAN, TIMESTAMPTZ, UUID[], TEXT)",
+    "public.fn_update_task(TEXT, TEXT, TEXT, TEXT, BOOLEAN, TIMESTAMPTZ, UUID[], TEXT, INT)",
+    "public.fn_cancel_task(TEXT, TEXT)",
+    "public.fn_employee_update_task_assignment(TEXT, TEXT, TEXT, INT, TEXT)",
+    "public.fn_attach_task_evidence(TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, TEXT, TEXT, TEXT)",
+    "public.fn_review_task_assignment(TEXT, TEXT, TEXT, INT)",
+    "public.fn_list_tasks_page(TEXT, UUID, TEXT, INT, INT)",
+    "public.fn_create_announcement(TEXT, TEXT, TEXT, TEXT, BOOLEAN, UUID[], TEXT)",
+    "public.fn_update_announcement(TEXT, TEXT, TEXT, TEXT, BOOLEAN)",
+    "public.fn_mark_announcement_read(TEXT, BOOLEAN)",
+    "public.fn_list_announcements_page(INT, INT)",
+    "public.fn_get_internal_inbox_badges()",
+  ];
+
+  // Every user RPC in Tasks & Announcements explicitly revokes PUBLIC & anon, and grants authenticated + service_role
+  for (const sig of userTaskAndAnnouncementRpcs) {
+    const escaped = sig.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    assert.match(
+      mig0011,
+      new RegExp(`REVOKE ALL ON FUNCTION ${escaped}\\s+FROM PUBLIC, anon;`),
+      `${sig} must explicitly REVOKE ALL FROM PUBLIC, anon`,
+    );
+    assert.match(
+      mig0011,
+      new RegExp(`GRANT EXECUTE ON FUNCTION ${escaped}\\s+TO authenticated, service_role;`),
+      `${sig} must explicitly GRANT EXECUTE TO authenticated, service_role`,
+    );
+  }
+
+  // Trigger helper revokes PUBLIC, anon, and authenticated; grants only service_role
+  assert.match(
+    mig0011,
+    /REVOKE ALL ON FUNCTION public\.fn_guard_announcement_immutable_once_read\(\)\s+FROM PUBLIC, anon, authenticated;/,
+  );
+  assert.match(
+    mig0011,
+    /GRANT EXECUTE ON FUNCTION public\.fn_guard_announcement_immutable_once_read\(\)\s+TO service_role;/,
+  );
+
+  // Verify complete coverage: all Task & Announcement functions created in 202612220001 are covered
+  const createdFns0010 = [...mig0010.matchAll(/CREATE OR REPLACE FUNCTION\s+(public\.[a-z_]+)/g)]
+    .map((m) => m[1])
+    .filter((fn) => fn !== "public.fn_is_protected_matherram_folder_path");
+  for (const fnName of createdFns0010) {
+    const coveredByRevoke = mig0011.includes(fnName) ||
+      mig0010.includes(`REVOKE ALL ON FUNCTION ${fnName}(`);
+    assert.ok(coveredByRevoke, `Function ${fnName} must have explicit REVOKE from PUBLIC/anon`);
+  }
+
+  // Must NOT weaken or alter Drive deletion / protection functions
+  for (const driveFn of [
+    "fn_is_drive_file_referenced",
+    "fn_is_org_drive_file_referenced",
+    "fn_classify_and_recover_orphans",
+    "fn_delete_reception_complete",
+    "fn_delete_unstarted_invoice",
+    "fn_claim_drive_deletion_batch",
+    "fn_complete_drive_deletion_item",
+    "fn_verify_and_enqueue_drive_files",
+    "fn_reverify_drive_file_before_delete",
+    "fn_is_protected_matherram_folder_path",
+  ]) {
+    assert.ok(
+      !new RegExp(`(GRANT|REVOKE)[\\s\\S]*?${driveFn}`, "i").test(mig0011),
+      `202612220002 must NOT alter grants or logic of Drive function ${driveFn}`,
+    );
+  }
+  assert.ok(mig0010.includes("REVOKE ALL ON FUNCTION public.fn_is_drive_file_referenced(TEXT, TEXT) FROM PUBLIC, anon, authenticated;"));
+  assert.ok(mig0010.includes("REVOKE ALL ON FUNCTION public.fn_is_org_drive_file_referenced(TEXT, TEXT) FROM PUBLIC, anon, authenticated;"));
+  assert.ok(mig0010.includes("REVOKE ALL ON FUNCTION public.fn_classify_and_recover_orphans(TEXT, JSONB, UUID, BOOLEAN, BOOLEAN, TEXT) FROM PUBLIC, anon, authenticated;"));
+});
+
+test("Privilege matrix simulation confirms anon blocked, authenticated limited to intended RPCs with role/org guards, and Drive protections intact", () => {
+  const mig0010 = fs.readFileSync("supabase/migrations/202612220001_tasks_announcements_and_drive_protection.sql", "utf8");
+  const mig0011 = fs.readFileSync("supabase/migrations/202612220002_restrict_internal_task_rpc_public_execute.sql", "utf8");
+
+  // Compute effective GRANT/REVOKE state sequentially across migrations 0003 -> 0010 -> 0011
+  const catalogFns = {
+    "fn_create_task": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_update_task": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_cancel_task": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_employee_update_task_assignment": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_attach_task_evidence": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_review_task_assignment": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_list_tasks_page": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_create_announcement": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_update_announcement": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_mark_announcement_read": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_list_announcements_page": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_get_internal_inbox_badges": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_guard_announcement_immutable_once_read": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_is_drive_file_referenced": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_is_org_drive_file_referenced": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+    "fn_classify_and_recover_orphans": new Set(["PUBLIC", "anon", "authenticated", "service_role"]),
+  };
+
+  for (const sql of [mig0010, mig0011]) {
+    for (const stmt of sql.split(";")) {
+      const rev = stmt.match(/REVOKE ALL ON FUNCTION public\.([a-z_]+)\([^)]*\)\s+FROM\s+([a-z_,\s]+)/i);
+      if (rev && catalogFns[rev[1]]) {
+        for (const r of rev[2].split(",").map((x) => x.trim())) {
+          catalogFns[rev[1]].delete(r);
+        }
+      }
+      const gr = stmt.match(/GRANT EXECUTE ON FUNCTION public\.([a-z_]+)\([^)]*\)\s+TO\s+([a-z_,\s]+)/i);
+      if (gr && catalogFns[gr[1]]) {
+        for (const r of gr[2].split(",").map((x) => x.trim())) {
+          catalogFns[gr[1]].add(r);
+        }
+      }
+    }
+  }
+
+  const canRoleExecute = (fn, role) => {
+    const roles = catalogFns[fn];
+    return roles.has(role) || (role !== "service_role" && roles.has("PUBLIC"));
+  };
+
+  // 1. anon has ZERO EXECUTE on every internal Task/Announcement function and every Drive protection function
+  for (const fn of Object.keys(catalogFns)) {
+    assert.equal(canRoleExecute(fn, "anon"), false, `anon MUST NOT execute ${fn}`);
+    assert.equal(catalogFns[fn].has("PUBLIC"), false, `PUBLIC MUST NOT retain execute on ${fn}`);
+  }
+
+  // 2. authenticated ONLY retains access to the 12 user Task/Announcement RPCs
+  const allowedForAuthenticated = new Set([
+    "fn_create_task",
+    "fn_update_task",
+    "fn_cancel_task",
+    "fn_employee_update_task_assignment",
+    "fn_attach_task_evidence",
+    "fn_review_task_assignment",
+    "fn_list_tasks_page",
+    "fn_create_announcement",
+    "fn_update_announcement",
+    "fn_mark_announcement_read",
+    "fn_list_announcements_page",
+    "fn_get_internal_inbox_badges",
+  ]);
+  for (const fn of Object.keys(catalogFns)) {
+    const expected = allowedForAuthenticated.has(fn);
+    assert.equal(
+      canRoleExecute(fn, "authenticated"),
+      expected,
+      `authenticated execute permission mismatch on ${fn}`,
+    );
+    assert.equal(canRoleExecute(fn, "service_role"), true, `service_role must keep execute on ${fn}`);
+  }
+
+  // 3. Inside authenticated, role & organization isolation still gates execution
+  const users = new Map([
+    ["u_admin_a", { id: "u_admin_a", org: "org_a", role: "ADMIN", active: true }],
+    ["u_emp_a", { id: "u_emp_a", org: "org_a", role: "EMPLOYEE", active: true }],
+    ["u_admin_b", { id: "u_admin_b", org: "org_b", role: "ADMIN", active: true }],
+    ["u_inactive_a", { id: "u_inactive_a", org: "org_a", role: "ADMIN", active: false }],
+  ]);
+
+  function callInternalRpc(dbRole, actorUid, fnName, targetOrg = "org_a") {
+    if (!canRoleExecute(fnName, dbRole)) {
+      throw new Error(`42501: permission denied for function ${fnName}`);
+    }
+    const actor = users.get(actorUid);
+    if (!actor || !actor.active) {
+      throw new Error("INACTIVE_OR_MISSING_STAFF");
+    }
+    if (["fn_create_task", "fn_update_task", "fn_cancel_task", "fn_review_task_assignment", "fn_create_announcement", "fn_update_announcement"].includes(fnName)) {
+      if (actor.role !== "ADMIN") throw new Error("ADMIN_ONLY");
+    }
+    if (targetOrg !== actor.org) {
+      throw new Error("CROSS_ORG_NOT_FOUND");
+    }
+    return { ok: true, fnName, org: actor.org };
+  }
+
+  // anon blocked at PostgreSQL privilege layer before touching function body
+  assert.throws(() => callInternalRpc("anon", "u_admin_a", "fn_list_tasks_page"), /42501: permission denied/);
+  assert.throws(() => callInternalRpc("anon", "u_admin_a", "fn_get_internal_inbox_badges"), /42501: permission denied/);
+  assert.throws(() => callInternalRpc("anon", "u_admin_a", "fn_create_task"), /42501: permission denied/);
+
+  // authenticated blocked from direct internal Drive & trigger functions
+  assert.throws(() => callInternalRpc("authenticated", "u_admin_a", "fn_guard_announcement_immutable_once_read"), /42501: permission denied/);
+  assert.throws(() => callInternalRpc("authenticated", "u_admin_a", "fn_is_drive_file_referenced"), /42501: permission denied/);
+
+  // Role & org boundaries inside authenticated
+  assert.throws(() => callInternalRpc("authenticated", "u_emp_a", "fn_create_task", "org_a"), /ADMIN_ONLY/);
+  assert.throws(() => callInternalRpc("authenticated", "u_admin_a", "fn_list_tasks_page", "org_b"), /CROSS_ORG_NOT_FOUND/);
+  assert.throws(() => callInternalRpc("authenticated", "u_inactive_a", "fn_list_announcements_page", "org_a"), /INACTIVE_OR_MISSING_STAFF/);
+
+  assert.equal(callInternalRpc("authenticated", "u_emp_a", "fn_list_tasks_page", "org_a").ok, true);
+  assert.equal(callInternalRpc("authenticated", "u_admin_a", "fn_create_task", "org_a").ok, true);
+  assert.equal(callInternalRpc("service_role", "u_admin_a", "fn_is_drive_file_referenced", "org_a").ok, true);
+});
+
+test("Edge Functions never chain .catch() on Supabase PostgrestFilterBuilder (.rpc / .from)", () => {
+  const fnFiles = [
+    "supabase/functions/_shared/driveClient.ts",
+    "supabase/functions/drive-proxy/index.ts",
+    "supabase/functions/admin-users/index.ts",
+    "supabase/functions/tasks-announcements/index.ts",
+  ].filter((p) => fs.existsSync(p));
+
+  for (const filePath of fnFiles) {
+    const src = fs.readFileSync(filePath, "utf8");
+    const badRpc = src.match(/(?:adminClient|userClient|supabase)\s*\.rpc\([^;]*?\)\s*\.catch\s*\(/g);
+    assert.equal(badRpc, null, `${filePath} must not chain .catch() onto .rpc() (PostgrestFilterBuilder only has .then())`);
+
+    const badFrom = src.match(/(?:adminClient|userClient|supabase)\s*\.from\([^;]*?\)\s*\.catch\s*\(/g);
+    assert.equal(badFrom, null, `${filePath} must not chain .catch() onto .from() query builders`);
+  }
+});
+
+

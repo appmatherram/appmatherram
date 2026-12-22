@@ -223,12 +223,15 @@ export async function ensureDriveFolderHierarchy(
       : { exists: true, trashed: false };
 
     if (driveCheck.exists && !driveCheck.trashed) {
-      await adminClient
-        .from("drive_folders_cache")
-        .update({ last_write_at: new Date().toISOString() })
-        .eq("organization_id", organizationId)
-        .in("folder_path", hierarchyPaths)
-        .catch(() => {});
+      try {
+        await adminClient
+          .from("drive_folders_cache")
+          .update({ last_write_at: new Date().toISOString() })
+          .eq("organization_id", organizationId)
+          .in("folder_path", hierarchyPaths);
+      } catch {
+        // Best-effort timestamp touch
+      }
 
       const { data: cachedEntries } = await adminClient
         .from("drive_folders_cache")
@@ -285,12 +288,15 @@ export async function ensureDriveFolderHierarchy(
 
     if (cachedStep?.drive_folder_id && !cachedStep.deletion_locked_at) {
       currentParentId = cachedStep.drive_folder_id;
-      await adminClient
-        .from("drive_folders_cache")
-        .update({ last_write_at: new Date().toISOString() })
-        .eq("organization_id", organizationId)
-        .eq("folder_path", runningPath)
-        .catch(() => {});
+      try {
+        await adminClient
+          .from("drive_folders_cache")
+          .update({ last_write_at: new Date().toISOString() })
+          .eq("organization_id", organizationId)
+          .eq("folder_path", runningPath);
+      } catch {
+        // Best-effort timestamp touch
+      }
       folderEntries.push({ folder_path: runningPath, drive_folder_id: cachedStep.drive_folder_id });
       continue;
     }

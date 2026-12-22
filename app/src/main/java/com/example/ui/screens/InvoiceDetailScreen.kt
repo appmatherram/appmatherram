@@ -3,6 +3,7 @@ package com.example.ui.screens
 import com.example.ui.theme.MatherramIcons
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,7 +27,6 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -65,12 +65,15 @@ import com.example.ui.components.ErrorStateBlock
 import com.example.ui.components.HairlineSection
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSecondaryButton
+import com.example.ui.components.MatherramSkeletonList
 import com.example.ui.components.MatherramTextField
 import com.example.ui.components.MatherramTopBar
 import com.example.ui.components.MatherramUnderlineTabs
 import com.example.ui.components.OperationalProgressBar
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.CatalogAndSearchViewModel
@@ -173,9 +176,11 @@ fun InvoiceDetailScreen(
                     onRetry = onNavigateBack,
                 )
             } else {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(strokeWidth = 2.dp, color = ext.brandRed)
-                }
+                MatherramSkeletonList(
+                    count = 4,
+                    modifier = Modifier.weight(1f),
+                    testTag = "invoice_detail_skeleton_list",
+                )
             }
             return
         }
@@ -190,9 +195,12 @@ fun InvoiceDetailScreen(
                 .padding(top = MatherramSpacing.sm, bottom = MatherramSpacing.xs),
             verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
         ) {
+            val reducedMotion = LocalReducedMotion.current
             HairlineSection(backgroundColor = ext.surfaceSubtle.copy(alpha = 0.55f)) {
                 Column(
-                    modifier = Modifier.padding(MatherramSpacing.md),
+                    modifier = Modifier
+                        .padding(MatherramSpacing.md)
+                        .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)),
                     verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                 ) {
                     Row(
@@ -308,9 +316,11 @@ fun InvoiceDetailScreen(
         Box(modifier = Modifier.weight(1f)) {
             when (itemsState) {
                 UiState.Loading -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(strokeWidth = 2.dp, color = ext.brandRed)
-                    }
+                    MatherramSkeletonList(
+                        count = 4,
+                        modifier = Modifier.fillMaxSize(),
+                        testTag = "invoice_detail_skeleton_list",
+                    )
                 }
                 is UiState.Error -> {
                     ErrorStateBlock(message = itemsState.message)

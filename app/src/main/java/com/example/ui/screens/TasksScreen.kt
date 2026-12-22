@@ -7,11 +7,20 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,10 +43,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,6 +66,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -81,14 +91,22 @@ import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.FilterChipBar
 import com.example.ui.components.HairlineSection
+import com.example.ui.components.MatherramDialogEntrance
+import com.example.ui.components.MatherramIndeterminateProgressBar
+import com.example.ui.components.MatherramOperationConfirmBanner
 import com.example.ui.components.MatherramPrimaryButton
+import com.example.ui.components.MatherramSkeletonList
 import com.example.ui.components.MatherramTopBar
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MatherramIcons
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
+import com.example.ui.theme.matherramPressScale
 import com.example.ui.viewmodel.TasksAnnouncementsViewModel
+import kotlinx.coroutines.delay
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -116,6 +134,10 @@ fun TasksScreen(
     val assigneeFilterUid by tasksViewModel.assigneeFilterUid.collectAsStateWithLifecycle()
     val backendMigrationPending by tasksViewModel.backendMigrationPending.collectAsStateWithLifecycle()
 
+    val reducedMotion = LocalReducedMotion.current
+    val feedbackMessage by tasksViewModel.feedbackMessage.collectAsStateWithLifecycle()
+    var inlineConfirmText by remember { mutableStateOf<String?>(null) }
+
     var selectedTask by remember { mutableStateOf<TaskItem?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var editingTask by remember { mutableStateOf<TaskItem?>(null) }
@@ -130,6 +152,19 @@ fun TasksScreen(
 
     LaunchedEffect(account.uid) {
         tasksViewModel.refreshTasks(account)
+    }
+
+    LaunchedEffect(feedbackMessage) {
+        if (!feedbackMessage.isNullOrBlank()) {
+            inlineConfirmText = feedbackMessage
+        }
+    }
+
+    LaunchedEffect(inlineConfirmText) {
+        if (!inlineConfirmText.isNullOrBlank()) {
+            delay(2600L)
+            inlineConfirmText = null
+        }
     }
 
     // Mantiene la tarea seleccionada sincronizada tras refrescos
@@ -193,7 +228,10 @@ fun TasksScreen(
             onNavigateBack = onNavigateBack,
             actions = {
                 IconButton(
-                    onClick = { tasksViewModel.refreshTasks(account, forceProbe = true) },
+                    onClick = {
+                        tasksViewModel.refreshTasks(account, forceProbe = true)
+                        inlineConfirmText = "Sincronizando tareas…"
+                    },
                     modifier = Modifier.testTag("tasks_refresh_button"),
                 ) {
                     Icon(
@@ -217,7 +255,33 @@ fun TasksScreen(
             },
         )
         ConnectivityBanner(isOnline = isOnline)
-        if (backendMigrationPending) {
+        AnimatedVisibility(
+            visible = isSaving || (isLoading && tasks.isNotEmpty()),
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
+            MatherramIndeterminateProgressBar()
+        }
+        val confirmIsError = inlineConfirmText?.let { msg ->
+            msg.contains("Error", ignoreCase = true) ||
+                msg.contains("No se pudo", ignoreCase = true) ||
+                msg.contains("falta", ignoreCase = true)
+        } == true
+        MatherramOperationConfirmBanner(
+            message = inlineConfirmText,
+            isError = confirmIsError,
+            onDismiss = { inlineConfirmText = null },
+            testTag = "tasks_confirm_banner",
+        )
+        AnimatedVisibility(
+            visible = backendMigrationPending,
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -298,9 +362,11 @@ fun TasksScreen(
         }
 
         if (isLoading && tasks.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = ext.brandRed)
-            }
+            MatherramSkeletonList(
+                count = 4,
+                modifier = Modifier.weight(1f),
+                testTag = "tasks_skeleton_list",
+            )
         } else {
             val visibleTasks = remember(tasks, isAdmin, account.uid) {
                 if (isAdmin) tasks else tasks.filter { it.assignmentForUser(account.uid) != null }
@@ -445,20 +511,22 @@ fun TasksScreen(
             onDismissRequest = { cancellingTask = null },
             title = { Text("Cancelar tarea") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm)) {
-                    Text(
-                        text = "Esta acción quedará registrada en auditoría para \"${taskToCancel.title}\".",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ext.textSecondary,
-                    )
-                    OutlinedTextField(
-                        value = reason,
-                        onValueChange = { reason = it },
-                        label = { Text("Motivo de cancelación") },
-                        singleLine = false,
-                        minLines = 2,
-                        modifier = Modifier.fillMaxWidth().testTag("task_cancel_reason_input"),
-                    )
+                MatherramDialogEntrance {
+                    Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm)) {
+                        Text(
+                            text = "Esta acción quedará registrada en auditoría para \"${taskToCancel.title}\".",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary,
+                        )
+                        OutlinedTextField(
+                            value = reason,
+                            onValueChange = { reason = it },
+                            label = { Text("Motivo de cancelación") },
+                            singleLine = false,
+                            minLines = 2,
+                            modifier = Modifier.fillMaxWidth().testTag("task_cancel_reason_input"),
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -494,13 +562,21 @@ private fun TaskSummaryCard(
         task.status == TaskStatus.ACTIVE &&
         (if (isAdmin) task.pendingCount > 0 else myAssignment?.status?.isEditableByEmployee == true)
 
+    val reducedMotion = LocalReducedMotion.current
+    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .matherramPressScale(interactionSource)
+            .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion))
             .clip(MaterialTheme.shapes.medium)
             .background(MaterialTheme.colorScheme.surface)
             .border(1.dp, if (overdue) ext.statusIncident else ext.divider, MaterialTheme.shapes.medium)
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            )
             .padding(MatherramSpacing.md)
             .testTag("task_card_${task.id}"),
         verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
@@ -624,6 +700,9 @@ private fun TaskDetailDialog(
     val ext = MatherramTheme.colors
     var reviewTarget by remember { mutableStateOf<Pair<TaskAssignment, Boolean>?>(null) }
 
+    val reducedMotion = LocalReducedMotion.current
+    var historyExpanded by remember(task.id) { mutableStateOf(false) }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -638,13 +717,14 @@ private fun TaskDetailDialog(
             }
         },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
-            ) {
+            MatherramDialogEntrance {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                ) {
                 if (task.description.isNotBlank()) {
                     Text(task.description, style = MaterialTheme.typography.bodyMedium)
                 }
@@ -698,6 +778,7 @@ private fun TaskDetailDialog(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion))
                             .clip(MaterialTheme.shapes.small)
                             .background(ext.surfaceSubtle)
                             .border(1.dp, ext.divider, MaterialTheme.shapes.small)
@@ -857,15 +938,48 @@ private fun TaskDetailDialog(
 
                 if (task.events.isNotEmpty()) {
                     HorizontalDivider(color = ext.divider)
-                    Text("Historial", style = MaterialTheme.typography.titleSmall)
-                    task.events.take(10).forEach { ev ->
-                        Text(
-                            text = "• ${ev.actorName}: ${ev.comment ?: ev.eventType} (${formatShortIso(ev.createdAtIso)})",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ext.textSecondary,
+                    val chevronRotation by animateFloatAsState(
+                        targetValue = if (historyExpanded) 180f else 0f,
+                        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
+                        label = "history_chevron_rotation",
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable { historyExpanded = !historyExpanded }
+                            .padding(horizontal = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Historial (${task.events.size})", style = MaterialTheme.typography.titleSmall)
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = if (historyExpanded) "Ocultar historial" else "Mostrar historial",
+                            tint = ext.textSecondary,
+                            modifier = Modifier.graphicsLayer { rotationZ = chevronRotation },
                         )
                     }
+                    AnimatedVisibility(
+                        visible = historyExpanded,
+                        enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)) +
+                            fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                        exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                            fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            task.events.take(10).forEach { ev ->
+                                Text(
+                                    text = "• ${ev.actorName}: ${ev.comment ?: ev.eventType} (${formatShortIso(ev.createdAtIso)})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ext.textSecondary,
+                                )
+                            }
+                        }
+                    }
                 }
+            }
             }
         },
         confirmButton = {
@@ -990,92 +1104,94 @@ private fun TaskEditorDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 440.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
-            ) {
-                OutlinedTextField(
-                    value = taskTitle,
-                    onValueChange = { taskTitle = it },
-                    label = { Text("Título de la tarea") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().testTag("task_editor_title_input"),
-                )
-                OutlinedTextField(
-                    value = taskDesc,
-                    onValueChange = { taskDesc = it },
-                    label = { Text("Instrucciones / descripción") },
-                    minLines = 2,
-                    modifier = Modifier.fillMaxWidth().testTag("task_editor_desc_input"),
-                )
-                Text("Prioridad", style = MaterialTheme.typography.labelMedium)
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                    FilterChipBar(
-                        options = TaskPriority.entries.map { it.name to it.labelEs },
-                        selectedKey = priority.name,
-                        onSelect = { key -> priority = TaskPriority.fromRaw(key) },
-                    )
-                }
-                Text("Vencimiento", style = MaterialTheme.typography.labelMedium)
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                    val dueOpts = buildList {
-                        if (initialTask?.dueAtIso != null) add("KEEP" to "Mantener actual")
-                        add("NONE" to "Sin límite")
-                        add("TODAY" to "Hoy 18:00")
-                        add("TOMORROW" to "Mañana 18:00")
-                        add("DAYS3" to "En 3 días")
-                    }
-                    FilterChipBar(
-                        options = dueOpts,
-                        selectedKey = duePreset,
-                        onSelect = { duePreset = it },
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+            MatherramDialogEntrance {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 440.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                 ) {
-                    Text("Requiere evidencia fotográfica", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = requiresPhoto, onCheckedChange = { requiresPhoto = it })
-                }
-
-                Text("Asignar a empleados (${selectedUids.size})", style = MaterialTheme.typography.labelMedium)
-                staffMembers.forEach { member ->
-                    val checked = member.uid in selectedUids
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 48.dp)
-                            .clickable {
-                                selectedUids = if (checked) selectedUids - member.uid else selectedUids + member.uid
-                            },
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(
-                            checked = checked,
-                            onCheckedChange = { isChecked ->
-                                selectedUids = if (isChecked) selectedUids + member.uid else selectedUids - member.uid
-                            },
-                        )
-                        Text(
-                            text = "${member.displayName} (${member.roleEnum.labelEs})",
-                            style = MaterialTheme.typography.bodyMedium,
+                    OutlinedTextField(
+                        value = taskTitle,
+                        onValueChange = { taskTitle = it },
+                        label = { Text("Título de la tarea") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("task_editor_title_input"),
+                    )
+                    OutlinedTextField(
+                        value = taskDesc,
+                        onValueChange = { taskDesc = it },
+                        label = { Text("Instrucciones / descripción") },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth().testTag("task_editor_desc_input"),
+                    )
+                    Text("Prioridad", style = MaterialTheme.typography.labelMedium)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        FilterChipBar(
+                            options = TaskPriority.entries.map { it.name to it.labelEs },
+                            selectedKey = priority.name,
+                            onSelect = { key -> priority = TaskPriority.fromRaw(key) },
                         )
                     }
-                }
+                    Text("Vencimiento", style = MaterialTheme.typography.labelMedium)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        val dueOpts = buildList {
+                            if (initialTask?.dueAtIso != null) add("KEEP" to "Mantener actual")
+                            add("NONE" to "Sin límite")
+                            add("TODAY" to "Hoy 18:00")
+                            add("TOMORROW" to "Mañana 18:00")
+                            add("DAYS3" to "En 3 días")
+                        }
+                        FilterChipBar(
+                            options = dueOpts,
+                            selectedKey = duePreset,
+                            onSelect = { duePreset = it },
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Requiere evidencia fotográfica", style = MaterialTheme.typography.bodyMedium)
+                        Switch(checked = requiresPhoto, onCheckedChange = { requiresPhoto = it })
+                    }
 
-                if (initialTask != null) {
-                    OutlinedTextField(
-                        value = auditReason,
-                        onValueChange = { auditReason = it },
-                        label = { Text("Motivo de modificación (auditoría)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("task_editor_reason_input"),
-                    )
+                    Text("Asignar a empleados (${selectedUids.size})", style = MaterialTheme.typography.labelMedium)
+                    staffMembers.forEach { member ->
+                        val checked = member.uid in selectedUids
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    selectedUids = if (checked) selectedUids - member.uid else selectedUids + member.uid
+                                },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { isChecked ->
+                                    selectedUids = if (isChecked) selectedUids + member.uid else selectedUids - member.uid
+                                },
+                            )
+                            Text(
+                                text = "${member.displayName} (${member.roleEnum.labelEs})",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+
+                    if (initialTask != null) {
+                        OutlinedTextField(
+                            value = auditReason,
+                            onValueChange = { auditReason = it },
+                            label = { Text("Motivo de modificación (auditoría)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth().testTag("task_editor_reason_input"),
+                        )
+                    }
                 }
             }
         },

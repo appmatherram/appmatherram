@@ -1,9 +1,17 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,7 +35,6 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,15 +67,23 @@ import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.FilterChipBar
 import com.example.ui.components.HairlineSection
+import com.example.ui.components.MatherramDialogEntrance
+import com.example.ui.components.MatherramIndeterminateProgressBar
+import com.example.ui.components.MatherramOperationConfirmBanner
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSegmentedControl
+import com.example.ui.components.MatherramSkeletonList
 import com.example.ui.components.MatherramTopBar
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MatherramIcons
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
+import com.example.ui.theme.matherramPressScale
 import com.example.ui.viewmodel.TasksAnnouncementsViewModel
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -90,6 +105,10 @@ fun AnnouncementsScreen(
     val isSaving by tasksViewModel.isSaving.collectAsStateWithLifecycle()
     val backendMigrationPending by tasksViewModel.backendMigrationPending.collectAsStateWithLifecycle()
 
+    val reducedMotion = LocalReducedMotion.current
+    val feedbackMessage by tasksViewModel.feedbackMessage.collectAsStateWithLifecycle()
+    var inlineConfirmText by remember { mutableStateOf<String?>(null) }
+
     var filterTab by remember { mutableStateOf("ALL") }
     var selectedAnnouncement by remember { mutableStateOf<AnnouncementItem?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -101,6 +120,19 @@ fun AnnouncementsScreen(
 
     LaunchedEffect(account.uid) {
         tasksViewModel.refreshAnnouncements(account)
+    }
+
+    LaunchedEffect(feedbackMessage) {
+        if (!feedbackMessage.isNullOrBlank()) {
+            inlineConfirmText = feedbackMessage
+        }
+    }
+
+    LaunchedEffect(inlineConfirmText) {
+        if (!inlineConfirmText.isNullOrBlank()) {
+            delay(2600L)
+            inlineConfirmText = null
+        }
     }
 
     LaunchedEffect(announcements) {
@@ -134,7 +166,10 @@ fun AnnouncementsScreen(
             onNavigateBack = onNavigateBack,
             actions = {
                 IconButton(
-                    onClick = { tasksViewModel.refreshAnnouncements(account, forceProbe = true) },
+                    onClick = {
+                        tasksViewModel.refreshAnnouncements(account, forceProbe = true)
+                        inlineConfirmText = "Sincronizando comunicados…"
+                    },
                     modifier = Modifier.testTag("announcements_refresh_button"),
                 ) {
                     Icon(
@@ -158,7 +193,33 @@ fun AnnouncementsScreen(
             },
         )
         ConnectivityBanner(isOnline = isOnline)
-        if (backendMigrationPending) {
+        AnimatedVisibility(
+            visible = isSaving || (isLoading && announcements.isEmpty()),
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
+            MatherramIndeterminateProgressBar()
+        }
+        val confirmIsError = inlineConfirmText?.let { msg ->
+            msg.contains("Error", ignoreCase = true) ||
+                msg.contains("No se pudo", ignoreCase = true) ||
+                msg.contains("falta", ignoreCase = true)
+        } == true
+        MatherramOperationConfirmBanner(
+            message = inlineConfirmText,
+            isError = confirmIsError,
+            onDismiss = { inlineConfirmText = null },
+            testTag = "announcements_confirm_banner",
+        )
+        AnimatedVisibility(
+            visible = backendMigrationPending,
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -176,7 +237,13 @@ fun AnnouncementsScreen(
             }
         }
 
-        if (!isAdmin && unreadCount > 0) {
+        AnimatedVisibility(
+            visible = !isAdmin && unreadCount > 0,
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -212,9 +279,11 @@ fun AnnouncementsScreen(
         }
 
         if (isLoading && announcements.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = ext.brandRed)
-            }
+            MatherramSkeletonList(
+                count = 4,
+                modifier = Modifier.weight(1f),
+                testTag = "announcements_skeleton_list",
+            )
         } else if (filteredList.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(MatherramSpacing.md), contentAlignment = Alignment.Center) {
                 HairlineSection {
@@ -271,13 +340,14 @@ fun AnnouncementsScreen(
                 }
             },
             text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
-                ) {
+                MatherramDialogEntrance {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                    ) {
                     Text(ann.message, style = MaterialTheme.typography.bodyMedium)
                     Text(
                         text = "Publicado por ${ann.createdByName} · ${formatAnnDate(ann.createdAtIso)}",
@@ -346,6 +416,7 @@ fun AnnouncementsScreen(
                             }
                         }
                     }
+                    }
                 }
             },
             confirmButton = {
@@ -402,9 +473,13 @@ private fun AnnouncementCard(
 ) {
     val ext = MatherramTheme.colors
     val unread = announcement.needsUserAction && !isAdmin
+    val reducedMotion = LocalReducedMotion.current
+    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .matherramPressScale(interactionSource)
+            .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion))
             .clip(MaterialTheme.shapes.medium)
             .background(MaterialTheme.colorScheme.surface)
             .border(
@@ -416,7 +491,11 @@ private fun AnnouncementCard(
                 },
                 shape = MaterialTheme.shapes.medium,
             )
-            .clickable(onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick,
+            )
             .padding(MatherramSpacing.md)
             .testTag("announcement_card_${announcement.id}"),
         verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
@@ -516,13 +595,16 @@ private fun AnnouncementEditorDialog(
         onDismissRequest = onDismiss,
         title = { Text(dialogTitle) },
         text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 420.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
-            ) {
+            val reducedMotion = LocalReducedMotion.current
+            MatherramDialogEntrance {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion))
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                ) {
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
@@ -582,6 +664,7 @@ private fun AnnouncementEditorDialog(
                         }
                     }
                 }
+            }
             }
         },
         confirmButton = {

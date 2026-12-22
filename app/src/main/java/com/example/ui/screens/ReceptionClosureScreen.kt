@@ -1,6 +1,12 @@
 package com.example.ui.screens
 
 import com.example.ui.theme.MatherramIcons
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +56,7 @@ import com.example.domain.model.UserRole
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.HairlineSection
+import com.example.ui.components.MatherramIndeterminateProgressBar
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSecondaryButton
 import com.example.ui.components.MatherramTextField
@@ -59,6 +66,8 @@ import com.example.ui.components.OperationalProgressBar
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.MainViewModel
@@ -386,10 +395,13 @@ fun ReceptionClosureScreen(
 
             if (!currentInvoice.statusEnum.isTerminal() && account.roleEnum.canCloseReceptions()) {
                 item {
+                    val reducedMotion = LocalReducedMotion.current
                     SectionHeader(title = "Cierre de recepción")
                     HairlineSection {
                         Column(
-                            modifier = Modifier.padding(MatherramSpacing.md),
+                            modifier = Modifier
+                                .padding(MatherramSpacing.md)
+                                .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)),
                             verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
                         ) {
                             if (readiness.blockingReasons.isEmpty()) {
@@ -480,12 +492,24 @@ fun ReceptionClosureScreen(
                 val isDeletingThis = isDeletingReception || currentInvoice.id in deletingInvoiceIds
                 val hasPendingRetries = pendingDeletionOps.isNotEmpty() || serverPendingDriveDeletions.isNotEmpty()
                 item {
+                    val reducedMotion = LocalReducedMotion.current
                     SectionHeader(title = "Administrar folio")
                     HairlineSection {
                         Column(
-                            modifier = Modifier.padding(MatherramSpacing.md),
+                            modifier = Modifier
+                                .padding(MatherramSpacing.md)
+                                .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)),
                             verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                         ) {
+                            AnimatedVisibility(
+                                visible = isDeletingThis || isRetryingDeletions,
+                                enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                                    fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                                exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                                    fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                            ) {
+                                MatherramIndeterminateProgressBar()
+                            }
                             Text(
                                 text = "Elimina este folio en transacción segura, conserva auditoría y borra archivos de Drive no compartidos.",
                                 style = MaterialTheme.typography.bodySmall,

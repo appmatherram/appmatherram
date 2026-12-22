@@ -16,6 +16,13 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -39,6 +46,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
@@ -85,6 +93,7 @@ import com.example.domain.model.ItemCountStatus
 import com.example.domain.model.UserAccount
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
+import com.example.ui.components.MatherramDialogEntrance
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSecondaryButton
 import com.example.ui.components.MatherramSegmentedControl
@@ -93,6 +102,8 @@ import com.example.ui.components.MatherramTopBar
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
 import com.example.ui.components.StructuredPanel
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.MainViewModel
@@ -150,15 +161,24 @@ fun BarcodeScannerScreen(
         hasCameraPermission = granted
     }
 
+    val reducedMotion = LocalReducedMotion.current
     var torchEnabled by remember { mutableStateOf(false) }
     var scannerPaused by remember { mutableStateOf(false) }
     var lastScanEpochMs by remember { mutableLongStateOf(0L) }
+    var scanConfirmedCode by remember { mutableStateOf<String?>(null) }
     var showInvoicePicker by remember { mutableStateOf(false) }
     var showManualInput by remember { mutableStateOf(false) }
     var showDescriptionSearch by remember { mutableStateOf(false) }
     var unknownScannedCode by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var blockedAlertMessage by remember { mutableStateOf<String?>(null) }
     var alreadyCountedItem by remember { mutableStateOf<InvoiceItem?>(null) }
+
+    LaunchedEffect(scanConfirmedCode) {
+        if (scanConfirmedCode != null) {
+            delay(MatherramMotion.ScanConfirmMs.toLong() + 140L)
+            scanConfirmedCode = null
+        }
+    }
 
     var toneGenerator by remember { mutableStateOf<ToneGenerator?>(null) }
     LaunchedEffect(prefs.scannerBeepEnabled) {
@@ -208,6 +228,7 @@ fun BarcodeScannerScreen(
         if (clean.isBlank()) return
 
         triggerFeedback()
+        scanConfirmedCode = clean
         scannerPaused = true
 
         scope.launch {
@@ -379,11 +400,56 @@ fun BarcodeScannerScreen(
                     )
                 }
 
+                val reticleColor by animateColorAsState(
+                    targetValue = if (scanConfirmedCode != null) ext.statusCorrect else ext.brandRed,
+                    animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+                    label = "scanner_reticle_color",
+                )
                 ScannerReticleOverlay(
-                    accentColor = ext.brandRed,
-                    paused = scannerPaused,
+                    accentColor = reticleColor,
+                    paused = scannerPaused && scanConfirmedCode == null,
                     modifier = Modifier.fillMaxSize(),
                 )
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = scanConfirmedCode != null,
+                    enter = fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                        scaleIn(
+                            initialScale = if (reducedMotion) 1f else 0.92f,
+                            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.ScanConfirmMs, reducedMotion, MatherramMotion.EaseEnter),
+                        ),
+                    exit = fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = MatherramSpacing.lg),
+                ) {
+                    Surface(
+                        color = ext.statusCorrectSurface.copy(alpha = 0.96f),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, ext.statusCorrect),
+                        modifier = Modifier.testTag("scanner_scan_confirm_pill"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = "Código detectado",
+                                tint = ext.statusCorrect,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Detectado · ${scanConfirmedCode.orEmpty()}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ext.statusCorrect,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
 
                 // Indicador superior translúcido de folio + linterna
                 Row(
@@ -449,7 +515,13 @@ fun BarcodeScannerScreen(
                             .padding(MatherramSpacing.md),
                         verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                     ) {
-                        if (scannerPaused) {
+                        AnimatedVisibility(
+                            visible = scannerPaused,
+                            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)) +
+                                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                        ) {
                             MatherramPrimaryButton(
                                 text = "Reanudar escáner",
                                 icon = MatherramIcons.QrCodeScanner,
@@ -584,19 +656,21 @@ fun BarcodeScannerScreen(
             shape = MaterialTheme.shapes.large,
             title = { Text("Código manual", style = MaterialTheme.typography.titleLarge) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
-                    Text(
-                        text = "Escribe el código respetando ceros iniciales y guiones.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ext.textSecondary,
-                    )
-                    MatherramTextField(
-                        value = codeInput,
-                        onValueChange = { codeInput = it },
-                        label = "Código de barras o clave",
-                        placeholder = "Ej. 7501206600123",
-                        testTag = "manual_code_input",
-                    )
+                MatherramDialogEntrance {
+                    Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                        Text(
+                            text = "Escribe el código respetando ceros iniciales y guiones.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary,
+                        )
+                        MatherramTextField(
+                            value = codeInput,
+                            onValueChange = { codeInput = it },
+                            label = "Código de barras o clave",
+                            placeholder = "Ej. 7501206600123",
+                            testTag = "manual_code_input",
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -795,7 +869,11 @@ fun BarcodeScannerScreen(
                 )
             },
             title = { Text("Producto no disponible", style = MaterialTheme.typography.titleLarge) },
-            text = { Text(blockedAlertMessage.orEmpty(), style = MaterialTheme.typography.bodyMedium) },
+            text = {
+                MatherramDialogEntrance {
+                    Text(blockedAlertMessage.orEmpty(), style = MaterialTheme.typography.bodyMedium)
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     blockedAlertMessage = null
@@ -818,18 +896,20 @@ fun BarcodeScannerScreen(
             shape = MaterialTheme.shapes.large,
             title = { Text("Producto ya contado", style = MaterialTheme.typography.titleLarge) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
-                    Text(
-                        text = "${item.productCode} · ${item.description}",
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                    Text(
-                        text = "Ya fue contado por ${item.countedByName ?: "otro compañero"} " +
-                            "(${item.receivedQuantity ?: 0} de ${item.expectedQuantity} pzas). " +
-                            "Si necesitas ajustar la cantidad, solicita una corrección desde la factura.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = ext.textSecondary,
-                    )
+                MatherramDialogEntrance {
+                    Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                        Text(
+                            text = "${item.productCode} · ${item.description}",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            text = "Ya fue contado por ${item.countedByName ?: "otro compañero"} " +
+                                "(${item.receivedQuantity ?: 0} de ${item.expectedQuantity} pzas). " +
+                                "Si necesitas ajustar la cantidad, solicita una corrección desde la factura.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = ext.textSecondary,
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -898,7 +978,8 @@ private fun UnknownBarcodeDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm)) {
+            MatherramDialogEntrance {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm)) {
                 Text(
                     text = "Este código no está en las partidas de ${invoice.folio}.",
                     style = MaterialTheme.typography.bodySmall,
@@ -979,6 +1060,7 @@ private fun UnknownBarcodeDialog(
                         singleLine = false,
                     )
                 }
+            }
             }
         },
         confirmButton = {

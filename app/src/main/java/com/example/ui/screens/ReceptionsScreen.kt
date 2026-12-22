@@ -1,11 +1,14 @@
 package com.example.ui.screens
 
-import com.example.ui.theme.MatherramIcons
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -20,7 +23,6 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,9 +49,15 @@ import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.ErrorStateBlock
 import com.example.ui.components.FilterChipBar
+import com.example.ui.components.MatherramDialogEntrance
+import com.example.ui.components.MatherramIndeterminateProgressBar
 import com.example.ui.components.MatherramPrimaryButton
+import com.example.ui.components.MatherramSkeletonList
 import com.example.ui.components.MatherramTextField
 import com.example.ui.components.MatherramTopBar
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.MatherramIcons
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.DeletionFeedbackSummary
@@ -76,6 +84,7 @@ fun ReceptionsScreen(
     onDismissDeletionSummary: (() -> Unit)? = null,
 ) {
     val ext = MatherramTheme.colors
+    val reducedMotion = LocalReducedMotion.current
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf("ALL") }
     var deleteTarget by remember { mutableStateOf<Invoice?>(null) }
@@ -157,8 +166,22 @@ fun ReceptionsScreen(
         }
         HorizontalDivider(color = ext.divider)
 
+        AnimatedVisibility(
+            visible = isRetryingDeletions || deletingInvoiceIds.isNotEmpty(),
+            enter = fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
+            MatherramIndeterminateProgressBar(barColor = ext.statusIncident)
+        }
+
         val totalQueuedDeletions = pendingDeletionOps.size + serverPendingDriveDeletions.size
-        if (account.roleEnum.canDeleteUnstartedInvoices() && totalQueuedDeletions > 0) {
+        AnimatedVisibility(
+            visible = account.roleEnum.canDeleteUnstartedInvoices() && totalQueuedDeletions > 0,
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
             val latestDeletionError = pendingDeletionOps.firstNotNullOfOrNull { it.lastError?.takeIf { e -> e.isNotBlank() } }
                 ?: serverPendingDriveDeletions.firstNotNullOfOrNull { it.lastError?.takeIf { e -> e.isNotBlank() } }
             Row(
@@ -217,85 +240,94 @@ fun ReceptionsScreen(
             }
         }
 
-        if (lastDeletionSummary != null && account.roleEnum.canDeleteUnstartedInvoices()) {
-            val hasProblem = lastDeletionSummary.unlinkedDocuments.isNotEmpty() ||
-                !lastDeletionSummary.physicalDeletionComplete ||
-                lastDeletionSummary.pendingQueueCount > 0 ||
-                lastDeletionSummary.pendingFolderQueueCount > 0 ||
-                lastDeletionSummary.queuedOffline
-            val bgColor = if (hasProblem) ext.statusReviewSurface else ext.statusCorrectSurface
-            val borderColor = if (hasProblem) ext.statusReview.copy(alpha = 0.45f) else ext.statusCorrect.copy(alpha = 0.4f)
-            val titleColor = if (hasProblem) ext.statusIncident else ext.statusCorrect
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
-                    .clip(MaterialTheme.shapes.small)
-                    .background(bgColor)
-                    .border(1.dp, borderColor, MaterialTheme.shapes.small)
-                    .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs)
-                    .testTag("receptions_deletion_result_banner"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
-            ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = buildString {
-                            append(lastDeletionSummary.folio)
-                            append(" · ")
-                            append(
-                                when {
-                                    lastDeletionSummary.queuedOffline -> "En cola offline"
-                                    lastDeletionSummary.physicalDeletionComplete -> "Borrado físico verificado"
-                                    else -> "Borrado físico incompleto o con advertencia"
-                                },
-                            )
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = titleColor,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = buildString {
-                            append("Eliminados de Drive: ${lastDeletionSummary.driveFilesDeleted} · Pendientes: ${lastDeletionSummary.pendingQueueCount}")
-                            if (lastDeletionSummary.foldersDeleted > 0 ||
-                                lastDeletionSummary.pendingFolderQueueCount > 0 ||
-                                lastDeletionSummary.foldersPendingReview > 0
-                            ) {
-                                append(" · Carpetas: ${lastDeletionSummary.foldersDeleted} eliminadas, ${lastDeletionSummary.pendingFolderQueueCount} pendientes")
-                                if (lastDeletionSummary.foldersPendingReview > 0) {
-                                    append(", ${lastDeletionSummary.foldersPendingReview} en revisión")
+        AnimatedVisibility(
+            visible = lastDeletionSummary != null && account.roleEnum.canDeleteUnstartedInvoices(),
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
+            val summary = lastDeletionSummary
+            if (summary != null) {
+                val hasProblem = summary.unlinkedDocuments.isNotEmpty() ||
+                    !summary.physicalDeletionComplete ||
+                    summary.pendingQueueCount > 0 ||
+                    summary.pendingFolderQueueCount > 0 ||
+                    summary.queuedOffline
+                val bgColor = if (hasProblem) ext.statusReviewSurface else ext.statusCorrectSurface
+                val borderColor = if (hasProblem) ext.statusReview.copy(alpha = 0.45f) else ext.statusCorrect.copy(alpha = 0.4f)
+                val titleColor = if (hasProblem) ext.statusIncident else ext.statusCorrect
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(bgColor)
+                        .border(1.dp, borderColor, MaterialTheme.shapes.small)
+                        .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs)
+                        .testTag("receptions_deletion_result_banner"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = buildString {
+                                append(summary.folio)
+                                append(" · ")
+                                append(
+                                    when {
+                                        summary.queuedOffline -> "En cola offline"
+                                        summary.physicalDeletionComplete -> "Borrado físico verificado"
+                                        else -> "Borrado físico incompleto o con advertencia"
+                                    },
+                                )
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = titleColor,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = buildString {
+                                append("Eliminados de Drive: ${summary.driveFilesDeleted} · Pendientes: ${summary.pendingQueueCount}")
+                                if (summary.foldersDeleted > 0 ||
+                                    summary.pendingFolderQueueCount > 0 ||
+                                    summary.foldersPendingReview > 0
+                                ) {
+                                    append(" · Carpetas: ${summary.foldersDeleted} eliminadas, ${summary.pendingFolderQueueCount} pendientes")
+                                    if (summary.foldersPendingReview > 0) {
+                                        append(", ${summary.foldersPendingReview} en revisión")
+                                    }
                                 }
-                            }
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    if (lastDeletionSummary.unlinkedDocuments.isNotEmpty()) {
-                        Text(
-                            text = "Vínculos faltantes (${lastDeletionSummary.unlinkedDocuments.size}): ${lastDeletionSummary.unlinkedDocuments.joinToString("; ")}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ext.statusIncident,
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
-                    } else if (!lastDeletionSummary.warningMessage.isNullOrBlank()) {
-                        Text(
-                            text = lastDeletionSummary.warningMessage,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ext.statusIncident,
-                        )
+                        if (summary.unlinkedDocuments.isNotEmpty()) {
+                            Text(
+                                text = "Vínculos faltantes (${summary.unlinkedDocuments.size}): ${summary.unlinkedDocuments.joinToString("; ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.statusIncident,
+                            )
+                        } else if (!summary.warningMessage.isNullOrBlank()) {
+                            Text(
+                                text = summary.warningMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.statusIncident,
+                            )
+                        }
                     }
-                }
-                if (onDismissDeletionSummary != null) {
-                    IconButton(
-                        onClick = onDismissDeletionSummary,
-                        modifier = Modifier.testTag("dismiss_deletion_result_banner_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Cerrar resumen de eliminación",
-                            tint = ext.textSecondary,
-                        )
+                    if (onDismissDeletionSummary != null) {
+                        IconButton(
+                            onClick = onDismissDeletionSummary,
+                            modifier = Modifier.testTag("dismiss_deletion_result_banner_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Cerrar resumen de eliminación",
+                                tint = ext.textSecondary,
+                            )
+                        }
                     }
                 }
             }
@@ -303,9 +335,11 @@ fun ReceptionsScreen(
 
         when (invoicesState) {
             UiState.Loading -> {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(strokeWidth = 2.5.dp, color = ext.brandRed)
-                }
+                MatherramSkeletonList(
+                    count = 4,
+                    modifier = Modifier.fillMaxSize(),
+                    testTag = "receptions_skeleton_list",
+                )
             }
             is UiState.Error -> {
                 ErrorStateBlock(message = invoicesState.message, onRetry = onRetry)
@@ -405,31 +439,33 @@ fun ReceptionsScreen(
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
-                    Text(
-                        text = if (targetToDelete.isUnstarted) {
-                            "Esta factura aún no inicia recepción. Se eliminará junto con su PDF/XML si ningún otro registro los usa, conservando auditoría."
-                        } else {
-                            "Recepción ${targetToDelete.statusEnum.labelEs.lowercase()}. Se eliminarán conteos, incidencias y archivos de Drive no referenciados, conservando auditoría."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ext.textSecondary,
-                    )
-                    if (!isOnline) {
+                MatherramDialogEntrance {
+                    Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
                         Text(
-                            text = "Sin conexión: la eliminación se guardará en cola persistente para ejecutarse automáticamente al volver la red.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ext.statusReview,
+                            text = if (targetToDelete.isUnstarted) {
+                                "Esta factura aún no inicia recepción. Se eliminará junto con su PDF/XML si ningún otro registro los usa, conservando auditoría."
+                            } else {
+                                "Recepción ${targetToDelete.statusEnum.labelEs.lowercase()}. Se eliminarán conteos, incidencias y archivos de Drive no referenciados, conservando auditoría."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary,
+                        )
+                        if (!isOnline) {
+                            Text(
+                                text = "Sin conexión: la eliminación se guardará en cola persistente para ejecutarse automáticamente al volver la red.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.statusReview,
+                            )
+                        }
+                        MatherramTextField(
+                            value = deleteReason,
+                            onValueChange = { deleteReason = it },
+                            label = "Motivo obligatorio (mín. 4 caracteres)",
+                            placeholder = "Ej. Factura duplicada",
+                            singleLine = false,
+                            testTag = "delete_reception_reason_input",
                         )
                     }
-                    MatherramTextField(
-                        value = deleteReason,
-                        onValueChange = { deleteReason = it },
-                        label = "Motivo obligatorio (mín. 4 caracteres)",
-                        placeholder = "Ej. Factura duplicada",
-                        singleLine = false,
-                        testTag = "delete_reception_reason_input",
-                    )
                 }
             },
             confirmButton = {

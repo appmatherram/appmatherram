@@ -317,15 +317,19 @@ Deno.serve(async (req: Request) => {
       }
       let writeLeaseToken = "";
       if (leaseFolderPaths.length > 0) {
-        const { data: leaseData } = await adminClient.rpc("fn_acquire_drive_folder_write_lease", {
-          p_org_id: staff.organizationId,
-          p_folder_paths: leaseFolderPaths,
-          p_invoice_id: cleanInvoiceId || cleanTaskId || null,
-          p_holder_uid: staff.userId,
-          p_operation_kind: "UPLOAD",
-          p_ttl_seconds: 300,
-        }).catch(() => ({ data: null }));
-        writeLeaseToken = String((leaseData as Record<string, unknown> | null)?.lease_token ?? "").trim();
+        try {
+          const { data: leaseData } = await adminClient.rpc("fn_acquire_drive_folder_write_lease", {
+            p_org_id: staff.organizationId,
+            p_folder_paths: leaseFolderPaths,
+            p_invoice_id: cleanInvoiceId || cleanTaskId || null,
+            p_holder_uid: staff.userId,
+            p_operation_kind: "UPLOAD",
+            p_ttl_seconds: 300,
+          });
+          writeLeaseToken = String((leaseData as Record<string, unknown> | null)?.lease_token ?? "").trim();
+        } catch {
+          writeLeaseToken = "";
+        }
       }
 
       try {
@@ -335,11 +339,15 @@ Deno.serve(async (req: Request) => {
           staff.organizationId,
         );
         if (writeLeaseToken && folderEntries.length > 0) {
-          await adminClient.rpc("fn_bind_drive_folder_write_lease_ids", {
-            p_lease_token: writeLeaseToken,
-            p_org_id: staff.organizationId,
-            p_folder_entries: folderEntries,
-          }).catch(() => {});
+          try {
+            await adminClient.rpc("fn_bind_drive_folder_write_lease_ids", {
+              p_lease_token: writeLeaseToken,
+              p_org_id: staff.organizationId,
+              p_folder_entries: folderEntries,
+            });
+          } catch {
+            // Best-effort lease folder ID binding
+          }
         }
 
         const accessToken = await getDriveAccessToken();
@@ -384,18 +392,22 @@ Deno.serve(async (req: Request) => {
           // Compensate ONLY the newly created Google Drive object (never a deduplicated/reused file)
           if (uploaded.driveFileId !== existingDup?.drive_file_id) {
             await deletePrivateFileFromDrive(uploaded.driveFileId).catch(async () => {
-              await adminClient.from("drive_deletion_queue").insert({
-                id: `ddq_${crypto.randomUUID().replace(/-/g, "")}`,
-                drive_file_id: uploaded.driveFileId,
-                drive_row_id: null,
-                organization_id: staff.organizationId,
-                source_invoice_id: cleanInvoiceId || null,
-                source_folio: receptionLabel || invoiceLabel || "COMPENSACION",
-                reason: `Compensación por fallo al registrar drive_files: ${insertErr.message}`.slice(0, 240),
-                requested_by_uid: staff.userId,
-                requested_by_name: staff.displayName,
-                status: "PENDING",
-              }).catch(() => {});
+              try {
+                await adminClient.from("drive_deletion_queue").insert({
+                  id: `ddq_${crypto.randomUUID().replace(/-/g, "")}`,
+                  drive_file_id: uploaded.driveFileId,
+                  drive_row_id: null,
+                  organization_id: staff.organizationId,
+                  source_invoice_id: cleanInvoiceId || null,
+                  source_folio: receptionLabel || invoiceLabel || "COMPENSACION",
+                  reason: `Compensación por fallo al registrar drive_files: ${insertErr.message}`.slice(0, 240),
+                  requested_by_uid: staff.userId,
+                  requested_by_name: staff.displayName,
+                  status: "PENDING",
+                });
+              } catch {
+                // Best-effort compensation enqueue
+              }
             });
           }
           throw new Error(`No se pudo registrar drive_files: ${insertErr.message}`);
@@ -412,10 +424,14 @@ Deno.serve(async (req: Request) => {
         }, 201);
       } finally {
         if (writeLeaseToken) {
-          await adminClient.rpc("fn_release_drive_folder_write_lease", {
-            p_lease_token: writeLeaseToken,
-            p_org_id: staff.organizationId,
-          }).catch(() => {});
+          try {
+            await adminClient.rpc("fn_release_drive_folder_write_lease", {
+              p_lease_token: writeLeaseToken,
+              p_org_id: staff.organizationId,
+            });
+          } catch {
+            // Best-effort lease release
+          }
         }
       }
     }
@@ -867,25 +883,29 @@ Deno.serve(async (req: Request) => {
         foldersPendingReview > 0 ||
         pendingFolderQueueCount > 0
       ) {
-        await adminClient.rpc("fn_record_drive_folder_cleanup_audit", {
-          p_org_id: staff.organizationId,
-          p_actor_uid: staff.userId,
-          p_action: auditContext.action,
-          p_target_id: auditContext.targetId,
-          p_reason: auditContext.reason,
-          p_deleted_count: foldersDeleted,
-          p_pending_count: pendingFolderQueueCount,
-          p_skipped_count: foldersSkipped,
-          p_details: {
-            cleanup_mode: mode,
-            deleted_folder_paths: deletedFolderPaths,
-            skipped_reasons: skippedReasons.slice(0, 25),
-            pending_errors: folderErrors.slice(0, 25),
-            manual_review_paths: manualReviewPaths.slice(0, 25),
-            manual_review_reasons: manualReviewReasons.slice(0, 25),
-          },
-          p_manual_review_count: foldersPendingReview,
-        }).catch(() => {});
+        try {
+          await adminClient.rpc("fn_record_drive_folder_cleanup_audit", {
+            p_org_id: staff.organizationId,
+            p_actor_uid: staff.userId,
+            p_action: auditContext.action,
+            p_target_id: auditContext.targetId,
+            p_reason: auditContext.reason,
+            p_deleted_count: foldersDeleted,
+            p_pending_count: pendingFolderQueueCount,
+            p_skipped_count: foldersSkipped,
+            p_details: {
+              cleanup_mode: mode,
+              deleted_folder_paths: deletedFolderPaths,
+              skipped_reasons: skippedReasons.slice(0, 25),
+              pending_errors: folderErrors.slice(0, 25),
+              manual_review_paths: manualReviewPaths.slice(0, 25),
+              manual_review_reasons: manualReviewReasons.slice(0, 25),
+            },
+            p_manual_review_count: foldersPendingReview,
+          });
+        } catch {
+          // Best-effort folder cleanup audit logging
+        }
       }
 
       return {
@@ -1008,21 +1028,25 @@ Deno.serve(async (req: Request) => {
             pendingFolderQueueCount: totalFolderPending,
             folderErrors: ["Limpieza de carpetas en espera de confirmar borrado físico de archivos."],
           };
-          await adminClient.rpc("fn_record_drive_folder_cleanup_audit", {
-            p_org_id: staff.organizationId,
-            p_actor_uid: staff.userId,
-            p_action: "DRIVE_EMPTY_FOLDERS_DEFERRED",
-            p_target_id: invoiceId,
-            p_reason: reason,
-            p_deleted_count: 0,
-            p_pending_count: totalFolderPending,
-            p_skipped_count: 0,
-            p_details: {
-              pending_errors: ["En espera de confirmar eliminación física de PDF/XML/evidencias en Google Drive."],
-              candidate_paths: candidateFolders.map((c) => c.folder_path),
-            },
-            p_manual_review_count: 0,
-          }).catch(() => {});
+          try {
+            await adminClient.rpc("fn_record_drive_folder_cleanup_audit", {
+              p_org_id: staff.organizationId,
+              p_actor_uid: staff.userId,
+              p_action: "DRIVE_EMPTY_FOLDERS_DEFERRED",
+              p_target_id: invoiceId,
+              p_reason: reason,
+              p_deleted_count: 0,
+              p_pending_count: totalFolderPending,
+              p_skipped_count: 0,
+              p_details: {
+                pending_errors: ["En espera de confirmar eliminación física de PDF/XML/evidencias en Google Drive."],
+                candidate_paths: candidateFolders.map((c) => c.folder_path),
+              },
+              p_manual_review_count: 0,
+            });
+          } catch {
+            // Best-effort deferred audit logging
+          }
         }
       }
 
@@ -1163,21 +1187,25 @@ Deno.serve(async (req: Request) => {
             pendingFolderQueueCount: totalFolderPending,
             folderErrors: ["Limpieza de carpetas en espera de confirmar borrado físico de archivos."],
           };
-          await adminClient.rpc("fn_record_drive_folder_cleanup_audit", {
-            p_org_id: staff.organizationId,
-            p_actor_uid: staff.userId,
-            p_action: "DRIVE_EMPTY_FOLDERS_DEFERRED",
-            p_target_id: invoiceId,
-            p_reason: reason,
-            p_deleted_count: 0,
-            p_pending_count: totalFolderPending,
-            p_skipped_count: 0,
-            p_details: {
-              pending_errors: ["En espera de confirmar eliminación física de PDF/XML/evidencias en Google Drive."],
-              candidate_paths: candidateFolders.map((c) => c.folder_path),
-            },
-            p_manual_review_count: 0,
-          }).catch(() => {});
+          try {
+            await adminClient.rpc("fn_record_drive_folder_cleanup_audit", {
+              p_org_id: staff.organizationId,
+              p_actor_uid: staff.userId,
+              p_action: "DRIVE_EMPTY_FOLDERS_DEFERRED",
+              p_target_id: invoiceId,
+              p_reason: reason,
+              p_deleted_count: 0,
+              p_pending_count: totalFolderPending,
+              p_skipped_count: 0,
+              p_details: {
+                pending_errors: ["En espera de confirmar eliminación física de PDF/XML/evidencias en Google Drive."],
+                candidate_paths: candidateFolders.map((c) => c.folder_path),
+              },
+              p_manual_review_count: 0,
+            });
+          } catch {
+            // Best-effort deferred audit logging
+          }
         }
       }
 
@@ -1275,14 +1303,18 @@ Deno.serve(async (req: Request) => {
       if (queueResult.discoveredParentIds.length > 0) {
         const extraFolders = await resolveAndExpandCandidateFolders([], queueResult.discoveredParentIds);
         if (extraFolders.length > 0) {
-          await adminClient.rpc("fn_enqueue_drive_folder_cleanup", {
-            p_org_id: staff.organizationId,
-            p_folders: extraFolders,
-            p_source_invoice_id: null,
-            p_source_folio: "REINTENTO_ARCHIVOS",
-            p_reason: "Carpetas descubiertas al completar reintento de archivos",
-            p_actor_uid: staff.userId,
-          }).catch(() => {});
+          try {
+            await adminClient.rpc("fn_enqueue_drive_folder_cleanup", {
+              p_org_id: staff.organizationId,
+              p_folders: extraFolders,
+              p_source_invoice_id: null,
+              p_source_folio: "REINTENTO_ARCHIVOS",
+              p_reason: "Carpetas descubiertas al completar reintento de archivos",
+              p_actor_uid: staff.userId,
+            });
+          } catch {
+            // Best-effort enqueue
+          }
         }
       }
 

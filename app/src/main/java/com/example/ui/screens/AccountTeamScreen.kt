@@ -3,6 +3,12 @@ package com.example.ui.screens
 import com.example.ui.theme.MatherramIcons
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,6 +73,7 @@ import com.example.security.FIRESTORE_SAFE_DAILY_WRITE_BUDGET
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.HairlineSection
 import com.example.ui.components.MatherramConfirmDialog
+import com.example.ui.components.MatherramIndeterminateProgressBar
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSecondaryButton
 import com.example.ui.components.MatherramSegmentedControl
@@ -76,6 +83,8 @@ import com.example.ui.components.MatherramUnderlineTabs
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.CatalogAndSearchViewModel
@@ -172,6 +181,19 @@ fun AccountTeamScreen(
             subtitle = "@${account.username} · ${account.roleEnum.labelEs}",
         )
         ConnectivityBanner(isOnline = isOnline)
+        val reducedMotion = LocalReducedMotion.current
+        val hasActiveSystemJob = isBackingUpToDrive || isPruningStorage || isRetryingDeletions ||
+            isRecoveringOrphans || isCleaningEmptyFolders || isMigratingCatalog ||
+            syncStatus.phase == CatalogSyncPhase.UPDATING
+        AnimatedVisibility(
+            visible = hasActiveSystemJob,
+            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+        ) {
+            MatherramIndeterminateProgressBar()
+        }
 
         if (isAdmin) {
             MatherramUnderlineTabs(
@@ -584,7 +606,9 @@ fun AccountTeamScreen(
                     )
                     HairlineSection {
                         Column(
-                            modifier = Modifier.padding(MatherramSpacing.md),
+                            modifier = Modifier
+                                .padding(MatherramSpacing.md)
+                                .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)),
                             verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
                         ) {
                             Row(
@@ -853,7 +877,9 @@ fun AccountTeamScreen(
                         SectionHeader(title = "Catálogo en este equipo")
                         HairlineSection {
                             Column(
-                                modifier = Modifier.padding(MatherramSpacing.md),
+                                modifier = Modifier
+                                    .padding(MatherramSpacing.md)
+                                    .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)),
                                 verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
                             ) {
                                 val versionLabel = when {

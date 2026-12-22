@@ -5,9 +5,16 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -97,7 +104,9 @@ import com.example.ui.screens.ReceptionClosureScreen
 import com.example.ui.screens.ReceptionsScreen
 import com.example.ui.screens.ReportsHistoryScreen
 import com.example.ui.screens.TasksScreen
+import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.MatherramAppTheme
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.CatalogAndSearchViewModel
@@ -125,6 +134,25 @@ private object Routes {
     fun invoiceDetail(invoiceId: String) = "invoice_detail/$invoiceId"
     fun countCapture(invoiceId: String, itemId: String) = "count_capture/$invoiceId/$itemId"
     fun receptionClosure(invoiceId: String) = "reception_closure/$invoiceId"
+
+    val topLevelOrder = listOf(HOME, RECEPTIONS, SCANNER, REPORTS, ACCOUNT)
+
+    fun isTopLevel(route: String?): Boolean = route != null && route in topLevelOrder
+
+    fun topLevelIndex(route: String?): Int = topLevelOrder.indexOf(route)
+
+    fun hierarchyDepth(route: String?): Int = when {
+        route == null -> 0
+        isTopLevel(route) -> 0
+        route == PDF_IMPORT ||
+            route == CATALOG ||
+            route == LOCATE_MERCHANDISE ||
+            route == TASKS ||
+            route == ANNOUNCEMENTS -> 1
+        route.startsWith("invoice_detail") -> 2
+        route.startsWith("count_capture") || route.startsWith("reception_closure") -> 3
+        else -> 1
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -205,91 +233,103 @@ private fun MatherramAppRoot(
     }
 
     val user = currentUser
-    if (user == null || isBootstrappingAdmin) {
-        AuthScreen(
-            firestore = firestore,
-            auth = auth,
-            preferencesStore = preferencesStore,
-            onAuthSuccess = { /* observeUnifiedAuthSession actualiza automáticamente el usuario activo */ },
-            onBootstrappingChanged = { isBootstrappingAdmin = it },
-        )
-        return
-    }
+    val reducedMotion = LocalReducedMotion.current
+    val showAuth = user == null || isBootstrappingAdmin
 
-    val derivedUsername = remember(user.uid, user.username, user.email) {
-        user.username.ifBlank {
-            user.email.substringBefore("@").let(::normalizeUsername)
-        }
-    }
-
-    // Reinstancia completamente la jerarquía autenticada y los ViewModels al cambiar de cuenta
-    key(user.uid) {
-        val mainFactory = remember(user.uid) {
-            viewModelFactory {
-                initializer {
-                    MainViewModel(
-                        currentUserId = user.uid,
-                        userRepository = UserRepository(firestore, auth, appContext),
-                        receptionRepository = receptionRepo,
-                        operationsRepository = operationsRepo,
-                        catalogRepository = catalogRepo,
-                        pdfExtractor = pdfExtractor,
-                        reportExporter = reportExporter,
-                        preferencesStore = preferencesStore,
-                        networkMonitor = networkMonitor,
-                        appContext = appContext,
-                        realtimeClient = realtimeClient,
-                    )
+    AnimatedContent(
+        targetState = showAuth to (user?.uid ?: ""),
+        transitionSpec = {
+            fadeIn(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) togetherWith
+                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit))
+        },
+        label = "auth_root_transition",
+    ) { (needsAuth, activeUid) ->
+        val stableUser = user
+        if (needsAuth || stableUser == null || stableUser.uid != activeUid) {
+            AuthScreen(
+                firestore = firestore,
+                auth = auth,
+                preferencesStore = preferencesStore,
+                onAuthSuccess = { /* observeUnifiedAuthSession actualiza automáticamente el usuario activo */ },
+                onBootstrappingChanged = { isBootstrappingAdmin = it },
+            )
+        } else {
+            val derivedUsername = remember(stableUser.uid, stableUser.username, stableUser.email) {
+                stableUser.username.ifBlank {
+                    stableUser.email.substringBefore("@").let(::normalizeUsername)
                 }
             }
-        }
-        val mainViewModel: MainViewModel = viewModel(
-            key = "main_${user.uid}",
-            factory = mainFactory,
-        )
 
-        val catalogFactory = remember(user.uid, mainViewModel) {
-            viewModelFactory {
-                initializer {
-                    CatalogAndSearchViewModel(
-                        currentUser = { mainViewModel.currentAccount.value },
-                        isOnline = mainViewModel.isOnline,
-                        catalogRepository = catalogRepo,
-                        operationsRepository = operationsRepo,
-                        preferencesStore = preferencesStore,
-                        appContext = appContext,
-                    )
+            // Reinstancia completamente la jerarquía autenticada y los ViewModels al cambiar de cuenta
+            key(stableUser.uid) {
+                val mainFactory = remember(stableUser.uid) {
+                    viewModelFactory {
+                        initializer {
+                            MainViewModel(
+                                currentUserId = stableUser.uid,
+                                userRepository = UserRepository(firestore, auth, appContext),
+                                receptionRepository = receptionRepo,
+                                operationsRepository = operationsRepo,
+                                catalogRepository = catalogRepo,
+                                pdfExtractor = pdfExtractor,
+                                reportExporter = reportExporter,
+                                preferencesStore = preferencesStore,
+                                networkMonitor = networkMonitor,
+                                appContext = appContext,
+                                realtimeClient = realtimeClient,
+                            )
+                        }
+                    }
                 }
+                val mainViewModel: MainViewModel = viewModel(
+                    key = "main_${stableUser.uid}",
+                    factory = mainFactory,
+                )
+
+                val catalogFactory = remember(stableUser.uid, mainViewModel) {
+                    viewModelFactory {
+                        initializer {
+                            CatalogAndSearchViewModel(
+                                currentUser = { mainViewModel.currentAccount.value },
+                                isOnline = mainViewModel.isOnline,
+                                catalogRepository = catalogRepo,
+                                operationsRepository = operationsRepo,
+                                preferencesStore = preferencesStore,
+                                appContext = appContext,
+                            )
+                        }
+                    }
+                }
+                val catalogViewModel: CatalogAndSearchViewModel = viewModel(
+                    key = "catalog_${stableUser.uid}",
+                    factory = catalogFactory,
+                )
+
+                val tasksFactory = remember(stableUser.uid, mainViewModel, tasksRepo) {
+                    viewModelFactory {
+                        initializer {
+                            TasksAnnouncementsViewModel(
+                                appContext = appContext,
+                                currentAccountProvider = { mainViewModel.currentAccount.value },
+                                repository = tasksRepo,
+                            )
+                        }
+                    }
+                }
+                val tasksViewModel: TasksAnnouncementsViewModel = viewModel(
+                    key = "tasks_${stableUser.uid}",
+                    factory = tasksFactory,
+                )
+
+                AuthenticatedMatherramShell(
+                    derivedUsername = derivedUsername,
+                    userUid = stableUser.uid,
+                    viewModel = mainViewModel,
+                    catalogViewModel = catalogViewModel,
+                    tasksViewModel = tasksViewModel,
+                )
             }
         }
-        val catalogViewModel: CatalogAndSearchViewModel = viewModel(
-            key = "catalog_${user.uid}",
-            factory = catalogFactory,
-        )
-
-        val tasksFactory = remember(user.uid, mainViewModel, tasksRepo) {
-            viewModelFactory {
-                initializer {
-                    TasksAnnouncementsViewModel(
-                        appContext = appContext,
-                        currentAccountProvider = { mainViewModel.currentAccount.value },
-                        repository = tasksRepo,
-                    )
-                }
-            }
-        }
-        val tasksViewModel: TasksAnnouncementsViewModel = viewModel(
-            key = "tasks_${user.uid}",
-            factory = tasksFactory,
-        )
-
-        AuthenticatedMatherramShell(
-            derivedUsername = derivedUsername,
-            userUid = user.uid,
-            viewModel = mainViewModel,
-            catalogViewModel = catalogViewModel,
-            tasksViewModel = tasksViewModel,
-        )
     }
 }
 
@@ -554,6 +594,7 @@ internal fun OperationalWorkspaceScaffold(
         }
     }
 
+    val reducedMotion = LocalReducedMotion.current
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavRail = maxWidth >= 600.dp
 
@@ -562,7 +603,19 @@ internal fun OperationalWorkspaceScaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             containerColor = MaterialTheme.colorScheme.background,
             bottomBar = {
-                if (showChrome && !useNavRail) {
+                AnimatedVisibility(
+                    visible = showChrome && !useNavRail,
+                    enter = expandVertically(
+                        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter),
+                    ) + fadeIn(
+                        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+                    ),
+                    exit = shrinkVertically(
+                        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit),
+                    ) + fadeOut(
+                        animationSpec = MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion),
+                    ),
+                ) {
                     MatherramBottomNavBar(
                         destinations = destinations,
                         currentRoute = currentRoute,
@@ -610,10 +663,71 @@ internal fun OperationalWorkspaceScaffold(
                     navController = navController,
                     startDestination = Routes.HOME,
                     modifier = Modifier.weight(1f),
-                    enterTransition = { fadeIn(animationSpec = tween(120)) },
-                    exitTransition = { fadeOut(animationSpec = tween(90)) },
-                    popEnterTransition = { fadeIn(animationSpec = tween(120)) },
-                    popExitTransition = { fadeOut(animationSpec = tween(90)) },
+                    enterTransition = {
+                        val fromRoute = initialState.destination.route
+                        val toRoute = targetState.destination.route
+                        when {
+                            reducedMotion -> fadeIn(tween(0))
+                            Routes.isTopLevel(fromRoute) && Routes.isTopLevel(toRoute) -> {
+                                val forward = Routes.topLevelIndex(toRoute) >= Routes.topLevelIndex(fromRoute)
+                                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, false, MatherramMotion.EaseEnter)) +
+                                    slideInHorizontally(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, false, MatherramMotion.EaseEnter)) {
+                                        if (forward) it / 24 else -it / 24
+                                    }
+                            }
+                            else -> {
+                                val forward = Routes.hierarchyDepth(toRoute) >= Routes.hierarchyDepth(fromRoute)
+                                slideInHorizontally(MatherramMotion.tweenSpec(MatherramMotion.EmphasizedMs, false, MatherramMotion.EaseEnter)) {
+                                    if (forward) it / 5 else -it / 10
+                                } + fadeIn(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, false, MatherramMotion.EaseEnter))
+                            }
+                        }
+                    },
+                    exitTransition = {
+                        val fromRoute = initialState.destination.route
+                        val toRoute = targetState.destination.route
+                        when {
+                            reducedMotion -> fadeOut(tween(0))
+                            Routes.isTopLevel(fromRoute) && Routes.isTopLevel(toRoute) -> {
+                                val forward = Routes.topLevelIndex(toRoute) >= Routes.topLevelIndex(fromRoute)
+                                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, false, MatherramMotion.EaseExit)) +
+                                    slideOutHorizontally(MatherramMotion.tweenSpec(MatherramMotion.FastMs, false, MatherramMotion.EaseExit)) {
+                                        if (forward) -it / 24 else it / 24
+                                    }
+                            }
+                            else -> {
+                                slideOutHorizontally(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, false, MatherramMotion.EaseExit)) {
+                                    -it / 12
+                                } + fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, false, MatherramMotion.EaseExit))
+                            }
+                        }
+                    },
+                    popEnterTransition = {
+                        val fromRoute = initialState.destination.route
+                        val toRoute = targetState.destination.route
+                        when {
+                            reducedMotion -> fadeIn(tween(0))
+                            Routes.isTopLevel(fromRoute) && Routes.isTopLevel(toRoute) ->
+                                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, false, MatherramMotion.EaseEnter))
+                            else ->
+                                slideInHorizontally(MatherramMotion.tweenSpec(MatherramMotion.EmphasizedMs, false, MatherramMotion.EaseEnter)) {
+                                    -it / 10
+                                } + fadeIn(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, false, MatherramMotion.EaseEnter))
+                        }
+                    },
+                    popExitTransition = {
+                        val fromRoute = initialState.destination.route
+                        val toRoute = targetState.destination.route
+                        when {
+                            reducedMotion -> fadeOut(tween(0))
+                            Routes.isTopLevel(fromRoute) && Routes.isTopLevel(toRoute) ->
+                                fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, false, MatherramMotion.EaseExit))
+                            else ->
+                                slideOutHorizontally(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, false, MatherramMotion.EaseExit)) {
+                                    it / 4
+                                } + fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, false, MatherramMotion.EaseExit))
+                        }
+                    },
                 ) {
                     composable(Routes.HOME) {
                         HomeScreen(

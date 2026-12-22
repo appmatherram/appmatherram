@@ -7,6 +7,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -24,6 +31,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,6 +79,7 @@ import com.example.domain.model.UserAccount
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.ErrorStateBlock
 import com.example.ui.components.HairlineSection
+import com.example.ui.components.MatherramIndeterminateProgressBar
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSecondaryButton
 import com.example.ui.components.MatherramTextField
@@ -78,6 +87,8 @@ import com.example.ui.components.MatherramTopBar
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.MatherramMotion
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.CatalogAndSearchViewModel
@@ -201,8 +212,24 @@ fun PdfImportScreen(
             return
         }
 
-        when (importState) {
-            PdfImportState.Idle -> {
+        val reducedMotion = LocalReducedMotion.current
+        val stageKey = when (importState) {
+            PdfImportState.Idle -> 0
+            is PdfImportState.Extracting -> 1
+            is PdfImportState.Error -> 2
+            is PdfImportState.Review -> 3
+        }
+        AnimatedContent(
+            targetState = stageKey,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            transitionSpec = {
+                fadeIn(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) togetherWith
+                    fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit))
+            },
+            label = "pdf_import_stage",
+        ) { currentStage ->
+            when (currentStage) {
+                0 -> {
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
@@ -407,40 +434,44 @@ fun PdfImportScreen(
                         }
                     }
                 }
-            }
-
-            is PdfImportState.Extracting -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        modifier = Modifier.padding(MatherramSpacing.xl),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.md),
+                }
+                1 -> {
+                    val extractingState = importState as? PdfImportState.Extracting ?: return@AnimatedContent
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        CircularProgressIndicator(strokeWidth = 3.dp, color = ext.brandRed)
-                        Text(
-                            text = importState.statusMessage,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        Text(
-                            text = "Leyendo códigos y comparando con tu catálogo…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ext.textSecondary,
-                        )
+                        Column(
+                            modifier = Modifier.padding(MatherramSpacing.xl),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.md),
+                        ) {
+                            CircularProgressIndicator(strokeWidth = 3.dp, color = ext.brandRed)
+                            MatherramIndeterminateProgressBar(
+                                modifier = Modifier.widthIn(max = 260.dp),
+                            )
+                            Text(
+                                text = extractingState.statusMessage,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Leyendo códigos y comparando con tu catálogo…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ext.textSecondary,
+                            )
+                        }
                     }
                 }
-            }
 
-            is PdfImportState.Error -> {
-                Column(
-                    modifier = Modifier.padding(MatherramSpacing.md),
-                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
-                ) {
-                    ErrorStateBlock(
-                        message = importState.message,
+                2 -> {
+                    val errorState = importState as? PdfImportState.Error ?: return@AnimatedContent
+                    Column(
+                        modifier = Modifier.padding(MatherramSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                    ) {
+                        ErrorStateBlock(
+                            message = errorState.message,
                         onRetry = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
                     )
                     MatherramSecondaryButton(
@@ -455,28 +486,30 @@ fun PdfImportScreen(
                         onClick = onReset,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    }
                 }
-            }
 
-            is PdfImportState.Review -> {
-                val draft = importState.draft
-                val duplicate = importState.duplicateMatch
-                val consolidation = importState.consolidation
-                val doubtfulCount = draft.items.count { it.doubtfulData && !it.excludedNonInventory }
-                val totalExpectedPieces = draft.items.filter { !it.excludedNonInventory }.sumOf { it.expectedQuantity }
+                else -> {
+                    val reviewState = importState as? PdfImportState.Review ?: return@AnimatedContent
+                    val draft = reviewState.draft
+                    val duplicate = reviewState.duplicateMatch
+                    val consolidation = reviewState.consolidation
+                    val doubtfulCount = draft.items.count { it.doubtfulData && !it.excludedNonInventory }
+                    val totalExpectedPieces = draft.items.filter { !it.excludedNonInventory }.sumOf { it.expectedQuantity }
 
-                var folioInput by remember(draft.fileSha256) { mutableStateOf(draft.folio) }
-                var supplierInput by remember(draft.fileSha256) { mutableStateOf(draft.supplierName) }
-                var dateInput by remember(draft.fileSha256) { mutableStateOf(draft.invoiceDate) }
-                var uuidInput by remember(draft.fileSha256) { mutableStateOf(draft.fiscalUuid.orEmpty()) }
+                    var folioInput by remember(draft.fileSha256) { mutableStateOf(draft.folio) }
+                    var supplierInput by remember(draft.fileSha256) { mutableStateOf(draft.supplierName) }
+                    var dateInput by remember(draft.fileSha256) { mutableStateOf(draft.invoiceDate) }
+                    var uuidInput by remember(draft.fileSha256) { mutableStateOf(draft.fiscalUuid.orEmpty()) }
 
-                val canProceedDuplicate = duplicate == null ||
-                    (account.roleEnum.canManageSettings() && settings.allowAdminDuplicateOverride && duplicateOverrideReason.trim().length >= 8)
-                val validHeader = folioInput.isNotBlank() && supplierInput.isNotBlank() && dateInput.isNotBlank() &&
-                    draft.items.any { !it.excludedNonInventory } && draft.items.none { !it.excludedNonInventory && it.productCode.isBlank() }
+                    val canProceedDuplicate = duplicate == null ||
+                        (account.roleEnum.canManageSettings() && settings.allowAdminDuplicateOverride && duplicateOverrideReason.trim().length >= 8)
+                    val validHeader = folioInput.isNotBlank() && supplierInput.isNotBlank() && dateInput.isNotBlank() &&
+                        draft.items.any { !it.excludedNonInventory } && draft.items.none { !it.excludedNonInventory && it.productCode.isBlank() }
 
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
+                    Column(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(top = MatherramSpacing.xs, bottom = MatherramSpacing.lg),
                     verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                 ) {
@@ -532,13 +565,19 @@ fun PdfImportScreen(
                                 actionLabel = if (showPdfPreview) "Ocultar" else "Mostrar",
                                 onActionClick = { showPdfPreview = !showPdfPreview },
                             )
-                            if (showPdfPreview) {
+                            AnimatedVisibility(
+                                visible = showPdfPreview,
+                                enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)) +
+                                    fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                                exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
+                                    fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                            ) {
                                 HairlineSection {
-                                    val bmp = importState.previewBitmap
+                                    val bmp = reviewState.previewBitmap
                                     if (bmp != null) {
                                         Image(
                                             bitmap = bmp.asImageBitmap(),
-                                            contentDescription = "Página ${importState.previewPageIndex + 1}",
+                                            contentDescription = "Página ${reviewState.previewPageIndex + 1}",
                                             contentScale = ContentScale.FillWidth,
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -563,21 +602,21 @@ fun PdfImportScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                     ) {
                                         IconButton(
-                                            onClick = { onChangePreviewPage(importState.previewPageIndex - 1) },
-                                            enabled = importState.previewPageIndex > 0,
+                                            onClick = { onChangePreviewPage(reviewState.previewPageIndex - 1) },
+                                            enabled = reviewState.previewPageIndex > 0,
                                         ) {
                                             Icon(MatherramIcons.ChevronLeft, contentDescription = "Anterior")
                                         }
                                         Text(
-                                            text = "Pág. ${importState.previewPageIndex + 1} de ${draft.pageCount}",
+                                            text = "Pág. ${reviewState.previewPageIndex + 1} de ${draft.pageCount}",
                                             style = MaterialTheme.typography.labelMedium,
                                             color = ext.textSecondary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         IconButton(
-                                            onClick = { onChangePreviewPage(importState.previewPageIndex + 1) },
-                                            enabled = importState.previewPageIndex < draft.pageCount - 1,
+                                            onClick = { onChangePreviewPage(reviewState.previewPageIndex + 1) },
+                                            enabled = reviewState.previewPageIndex < draft.pageCount - 1,
                                         ) {
                                             Icon(MatherramIcons.ChevronRight, contentDescription = "Siguiente")
                                         }
@@ -643,21 +682,21 @@ fun PdfImportScreen(
                                     style = MatherramTheme.opTypography.tableNumber,
                                     color = ext.textSecondary,
                                 )
-                                importState.appliedRule?.let { rule ->
+                                reviewState.appliedRule?.let { rule ->
                                     Text(
                                         text = "Plantilla aplicada: ${rule.supplierRfc} (${rule.templateId})",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = ext.statusCorrect,
                                     )
                                 }
-                                if (!importState.ruleRejectedReason.isNullOrBlank()) {
+                                if (!reviewState.ruleRejectedReason.isNullOrBlank()) {
                                     Text(
-                                        text = importState.ruleRejectedReason,
+                                        text = reviewState.ruleRejectedReason,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = ext.statusReview,
                                     )
                                 }
-                                importState.extractionWarnings.forEach { warn ->
+                                reviewState.extractionWarnings.forEach { warn ->
                                     Text(
                                         text = "• $warn",
                                         style = MaterialTheme.typography.bodySmall,
@@ -668,7 +707,7 @@ fun PdfImportScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                                 ) {
-                                    if (importState.tokensByPage.isNotEmpty()) {
+                                    if (reviewState.tokensByPage.isNotEmpty()) {
                                         MatherramSecondaryButton(
                                             text = "Columnas",
                                             icon = MatherramIcons.ViewColumn,
@@ -685,9 +724,9 @@ fun PdfImportScreen(
                                         testTag = "open_synonyms_button",
                                     )
                                 }
-                                if (importState.deletedLinesAudit.isNotEmpty()) {
+                                if (reviewState.deletedLinesAudit.isNotEmpty()) {
                                     Text(
-                                        text = "Quitadas: ${importState.deletedLinesAudit.size}",
+                                        text = "Quitadas: ${reviewState.deletedLinesAudit.size}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = ext.textSecondary,
                                     )
@@ -880,6 +919,13 @@ fun PdfImportScreen(
                 ) {
                     Column(modifier = Modifier.navigationBarsPadding()) {
                         HorizontalDivider(color = ext.divider)
+                        AnimatedVisibility(
+                            visible = reviewState.isSaving,
+                            enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                            exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
+                        ) {
+                            MatherramIndeterminateProgressBar()
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -894,8 +940,8 @@ fun PdfImportScreen(
                                         if (duplicate != null) duplicateOverrideReason.trim() else null,
                                     )
                                 },
-                                enabled = isOnline && validHeader && canProceedDuplicate && !importState.isSaving,
-                                loading = importState.isSaving,
+                                enabled = isOnline && validHeader && canProceedDuplicate && !reviewState.isSaving,
+                                loading = reviewState.isSaving,
                                 icon = Icons.Default.Check,
                                 accentStyle = true,
                                 modifier = Modifier.fillMaxWidth(),
@@ -909,13 +955,15 @@ fun PdfImportScreen(
                                         if (duplicate != null) duplicateOverrideReason.trim() else null,
                                     )
                                 },
-                                enabled = isOnline && validHeader && canProceedDuplicate && !importState.isSaving,
+                                enabled = isOnline && validHeader && canProceedDuplicate && !reviewState.isSaving,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
                 }
+                }
             }
+        }
         }
     }
 
