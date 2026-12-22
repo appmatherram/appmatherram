@@ -2379,4 +2379,278 @@ test("Edge Functions never chain .catch() on Supabase PostgrestFilterBuilder (.r
   }
 });
 
+test("Migration 202612220003, driveClient, drive-proxy, and Android UI enforce ownership recovery, automatic leaf cleanup, and non-technical Spanish copy", () => {
+  const mig0012 = fs.readFileSync("supabase/migrations/202612220003_recover_folder_ownership_and_auto_cleanup.sql", "utf8");
+  const driveTs = fs.readFileSync("supabase/functions/_shared/driveClient.ts", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+  const edgeKt = fs.readFileSync("app/src/main/java/com/example/data/remote/GoogleDriveEdgeClient.kt", "utf8");
+  const teamKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/AccountTeamScreen.kt", "utf8");
+  const receptionsKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/ReceptionsScreen.kt", "utf8");
+  const closureKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/ReceptionClosureScreen.kt", "utf8");
+  const tasksKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/TasksScreen.kt", "utf8");
+  const annKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/AnnouncementsScreen.kt", "utf8");
+  const importKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/BulkImportWizardDialog.kt", "utf8");
+  const vmKt = fs.readFileSync("app/src/main/java/com/example/ui/viewmodel/MainViewModel.kt", "utf8");
+
+  // 1. Product catalog untouched and service_role-only security on all 202612220003 recovery/cleanup RPCs
+  assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0012));
+  assert.ok(mig0012.includes("CREATE OR REPLACE FUNCTION public.fn_recover_drive_folder_ownership"));
+  assert.ok(mig0012.includes("CREATE OR REPLACE FUNCTION public.fn_format_friendly_matherram_folder_name"));
+  assert.ok(mig0012.includes("p_self_cleanup_invoice_id TEXT DEFAULT NULL"));
+
+  const serverOnly0012 = [
+    "public.fn_recover_drive_folder_ownership(TEXT, JSONB, UUID)",
+    "public.fn_has_active_or_recent_folder_write(TEXT, TEXT, TEXT, TEXT, INT, TEXT)",
+    "public.fn_claim_drive_folder_cleanup_batch(TEXT, TEXT[], INT, BOOLEAN, UUID, TEXT, INT, TEXT)",
+    "public.fn_reverify_drive_folder_before_delete(TEXT, TEXT, TEXT, UUID, TEXT, INT, TEXT)",
+    "public.fn_confirm_drive_folder_lock_for_delete(TEXT, TEXT, TEXT, BIGINT, UUID, TEXT, INT, TEXT)",
+    "public.fn_classify_empty_drive_folders(TEXT, JSONB, UUID, BOOLEAN, BOOLEAN, TEXT)",
+  ];
+  for (const sig of serverOnly0012) {
+    assert.ok(
+      mig0012.includes(`REVOKE ALL ON FUNCTION ${sig} FROM PUBLIC, anon, authenticated;`),
+      `${sig} must revoke execution from PUBLIC, anon, authenticated`,
+    );
+    assert.ok(
+      mig0012.includes(`GRANT EXECUTE ON FUNCTION ${sig} TO service_role;`),
+      `${sig} must grant execution strictly to service_role`,
+    );
+  }
+
+  // 2. Drive client stamps appProperties on new & reused folders and checks children before modifiedTime quiescence
+  assert.ok(driveTs.includes("patchDriveFolderAppProperties"));
+  assert.ok(driveTs.includes("inspectDriveFolderMetadataForScan"));
+  assert.ok(driveTs.includes("formatFriendlyFolderName"));
+  const childrenIdx = driveTs.indexOf("const children1 = await countDirectFolderChildrenAllPages");
+  const modIdx = driveTs.indexOf("Date.now() - modMs < quietMs");
+  assert.ok(childrenIdx > 0 && modIdx > childrenIdx, "Occupied check must run BEFORE modifiedTime cooldown check so occupied folders never hit false MANUAL_REVIEW");
+
+  // 3. drive-proxy runs historical recovery, selfCleanupInvoiceId on file/invoice deletes, and returns friendly item arrays
+  assert.ok(proxyTs.includes("recoverAndPatchFolderOwnership"));
+  assert.ok(proxyTs.includes("selfCleanupInvoiceId"));
+  assert.ok(proxyTs.includes("emptyFolderItems"));
+  assert.ok(proxyTs.includes("manualReviewItems"));
+  assert.ok(proxyTs.includes("deletedFolderItems"));
+  assert.ok(proxyTs.includes("recoveredOwnershipCount"));
+
+  // 4. Android models & non-technical UI copy hygiene
+  assert.ok(edgeKt.includes("data class FolderCleanupItem"));
+  assert.ok(edgeKt.includes("fun formatFriendlyDriveFolderName"));
+  assert.ok(vmKt.includes("deletedFolderNames"));
+  assert.ok(vmKt.includes("manualReviewFolders"));
+
+  assert.ok(teamKt.includes("empty_folders_toggle_list"));
+  assert.ok(teamKt.includes("empty_folders_manual_review_card"));
+  assert.ok(!teamKt.includes("Vista previa · Carpetas vacías en Drive"));
+  assert.ok(!teamKt.includes("Protegidas (raíz MATHERRAM, principales u otra organización)"));
+  assert.ok(!receptionsKt.includes("Borrado físico verificado"));
+  assert.ok(!receptionsKt.includes("cola persistente"));
+  assert.ok(!closureKt.includes("en transacción segura"));
+  assert.ok(!closureKt.includes("En cola persistente"));
+  assert.ok(!tasksKt.includes("202612220001"));
+  assert.ok(!annKt.includes("202612220001"));
+  assert.ok(!importKt.includes("Guardando productos en Supabase"));
+  assert.ok(!importKt.includes("Guardando productos en Firestore"));
+});
+
+test("Legacy ownership recovery + immediate new-folder cleanup simulation handles old tagged/recoverable/unverified/shared/foreign/concurrent cases safely", () => {
+  const actorOrg = "org_matherram_main";
+  const nowMs = Date.UTC(2026, 11, 22, 8, 0, 0);
+
+  // Google Drive state
+  const driveFolders = new Map([
+    // Case 1: Legacy empty folder WITHOUT Drive appProperties, BUT invoice history exists in Supabase -> recoverable & cleans up!
+    ["fld_legacy_recoverable", {
+      id: "fld_legacy_recoverable",
+      name: "PRUEBA-DRIVE-001_inv_7cb7e525465d4e34",
+      path: "MATHERRAM/Facturas/2026/12_Diciembre/INVOICE DRAFT/PRUEBA-DRIVE-001_inv_7cb7e525465d4e34",
+      shared: false,
+      ownedByMe: true,
+      appProperties: {},
+      children: [],
+      modifiedMs: nowMs - 3_600_000,
+      version: 2,
+    }],
+    // Case 2: Legacy empty folder WITHOUT Drive appProperties AND NO trustworthy Supabase link -> MUST stay in MANUAL_REVIEW!
+    ["fld_legacy_unknown", {
+      id: "fld_legacy_unknown",
+      name: "PRUEBA-DRIVE-001_inv_d0d04473f7a84a52",
+      path: "MATHERRAM/Facturas/2026/12_Diciembre/INVOICE DRAFT/PRUEBA-DRIVE-001_inv_d0d04473f7a84a52",
+      shared: false,
+      ownedByMe: true,
+      appProperties: {},
+      children: [],
+      modifiedMs: nowMs - 3_600_000,
+      version: 2,
+    }],
+    // Case 3: Shared folder without ownership -> MUST stay safe in MANUAL_REVIEW
+    ["fld_shared_ext", {
+      id: "fld_shared_ext",
+      name: "COMPARTIDA_EXTERNA",
+      path: "MATHERRAM/Facturas/2026/12_Diciembre/COMPARTIDA_EXTERNA",
+      shared: true,
+      ownedByMe: false,
+      appProperties: {},
+      children: [],
+      modifiedMs: nowMs - 3_600_000,
+      version: 1,
+    }],
+    // Case 4: Foreign org folder -> MUST NEVER be recovered or deleted
+    ["fld_foreign_org", {
+      id: "fld_foreign_org",
+      name: "OTRA_SUCURSAL_inv_99999999",
+      path: "MATHERRAM/Facturas/2026/12_Diciembre/OTRA_SUCURSAL_inv_99999999",
+      shared: false,
+      ownedByMe: true,
+      appProperties: { app: "MATHERRAM", organization_id: "org_other_branch" },
+      children: [],
+      modifiedMs: nowMs - 3_600_000,
+      version: 1,
+    }],
+    // Case 5: Shared parent folder still containing another active sibling folder -> SKIPPED (not false MANUAL_REVIEW)
+    ["fld_shared_parent", {
+      id: "fld_shared_parent",
+      name: "INVOICE DRAFT",
+      path: "MATHERRAM/Facturas/2026/12_Diciembre/INVOICE DRAFT",
+      shared: false,
+      ownedByMe: true,
+      appProperties: { app: "MATHERRAM", organization_id: actorOrg },
+      children: [{ id: "fld_legacy_unknown", trashed: false }],
+      modifiedMs: nowMs - 10_000,
+      version: 3,
+    }],
+  ]);
+
+  const driveFoldersCache = new Map();
+  const auditLogs = [
+    { organization_id: actorOrg, target_id: "inv_7cb7e525465d4e34", metadata: { folio: "PRUEBA-DRIVE-001" } },
+  ];
+  const writeLeases = [];
+
+  function friendlyName(name) {
+    return name.replace(/_(inv|tsk|rec)_[0-9a-zA-Z-]+$/i, "").trim() || name;
+  }
+
+  function recoverOwnership(candidates) {
+    const recovered = [];
+    const unverified = [];
+    for (const c of candidates) {
+      if (c.shared || !c.ownedByMe) {
+        unverified.push({ id: c.id, name: friendlyName(c.name), reason: "Carpeta compartida o sin propiedad exclusiva" });
+        continue;
+      }
+      if (c.appProperties?.organization_id && c.appProperties.organization_id !== actorOrg) {
+        unverified.push({ id: c.id, name: friendlyName(c.name), reason: "Pertenece a otra organización" });
+        continue;
+      }
+      const match = c.name.match(/(inv_[0-9a-zA-Z-]{6,})/);
+      const invId = match ? match[1] : null;
+      const provenInAudit = invId && auditLogs.some((a) => a.organization_id === actorOrg && a.target_id === invId);
+      const alreadyTagged = c.appProperties?.app === "MATHERRAM" && c.appProperties?.organization_id === actorOrg;
+      if (!alreadyTagged && !provenInAudit) {
+        unverified.push({ id: c.id, name: friendlyName(c.name), reason: "No se pudo comprobar que esta carpeta pertenece a MATHERRAM" });
+        continue;
+      }
+      // Stamp Drive appProperties & register in cache
+      c.appProperties = { app: "MATHERRAM", organization_id: actorOrg, recovered_ownership: "true" };
+      driveFoldersCache.set(c.id, { organization_id: actorOrg, folder_path: c.path, last_write_at_ms: nowMs - 3_600_000 });
+      recovered.push({ id: c.id, name: friendlyName(c.name) });
+    }
+    return { recovered, unverified };
+  }
+
+  // Test 1: Recovery recovers ONLY the folder with trustworthy org history and leaves unknown/shared/foreign safe
+  const rec = recoverOwnership([
+    driveFolders.get("fld_legacy_recoverable"),
+    driveFolders.get("fld_legacy_unknown"),
+    driveFolders.get("fld_shared_ext"),
+    driveFolders.get("fld_foreign_org"),
+  ]);
+  assert.deepEqual(rec.recovered.map((x) => x.id), ["fld_legacy_recoverable"]);
+  assert.equal(rec.recovered[0].name, "PRUEBA-DRIVE-001");
+  assert.deepEqual(driveFolders.get("fld_legacy_recoverable").appProperties, {
+    app: "MATHERRAM",
+    organization_id: actorOrg,
+    recovered_ownership: "true",
+  });
+  assert.equal(rec.unverified.length, 3);
+  assert.equal(rec.unverified[0].name, "PRUEBA-DRIVE-001");
+  assert.equal(rec.unverified[0].reason, "No se pudo comprobar que esta carpeta pertenece a MATHERRAM");
+
+  // Test 2: Creating a new invoice folder stamps ownership immediately & deleting the invoice right afterward
+  // automatically deletes its dedicated empty folder (without 120s cooldown stall), while leaving occupied parent as SKIPPED
+  const newLeaf = {
+    id: "fld_new_inv_clean",
+    name: "F-NUEVA-500_inv_new500aa",
+    path: "MATHERRAM/Facturas/2026/12_Diciembre/TRUPER/F-NUEVA-500_inv_new500aa",
+    sourceInvoiceId: "inv_new500aa",
+    shared: false,
+    ownedByMe: true,
+    appProperties: { app: "MATHERRAM", organization_id: actorOrg },
+    children: [{ id: "file_pdf_500", trashed: false }],
+    modifiedMs: nowMs - 3_000, // Created/modified 3 seconds ago
+    lastWriteInvoiceId: "inv_new500aa",
+    version: 1,
+  };
+  driveFolders.set(newLeaf.id, newLeaf);
+  driveFoldersCache.set(newLeaf.id, { organization_id: actorOrg, folder_path: newLeaf.path, last_write_at_ms: nowMs - 3_000 });
+
+  function deleteInvoiceWithAutoFolderCleanup(invId, leafId, parentId) {
+    const leaf = driveFolders.get(leafId);
+    // Delete invoice's physical files
+    leaf.children = [];
+    const deletedFolders = [];
+    const skippedFolders = [];
+    const manualReviewFolders = [];
+
+    for (const fid of [leafId, parentId]) {
+      const f = driveFolders.get(fid);
+      if (!f) continue;
+      // 1. Live children check FIRST
+      if (f.children.length > 0) {
+        skippedFolders.push({ id: f.id, reason: "Tiene contenido" });
+        continue;
+      }
+      // 2. Active lease check ALWAYS blocks
+      const activeLease = writeLeases.some((w) => w.folderId === f.id && !w.released);
+      if (activeLease) {
+        manualReviewFolders.push({ id: f.id, name: friendlyName(f.name), reason: "Hay una subida en curso en esta carpeta." });
+        continue;
+      }
+      // 3. Dedicated leaf self-cleanup allowed without 120s cooldown; non-dedicated requires manual check
+      const isSelfLeaf = f.sourceInvoiceId === invId && f.path.split("/").length === 6;
+      if (!isSelfLeaf) {
+        skippedFolders.push({ id: f.id, reason: "Carpeta compartida" });
+        continue;
+      }
+      driveFolders.delete(f.id);
+      driveFoldersCache.delete(f.id);
+      deletedFolders.push(friendlyName(f.name));
+    }
+    return { deletedFolders, skippedFolders, manualReviewFolders };
+  }
+
+  const autoRes = deleteInvoiceWithAutoFolderCleanup("inv_new500aa", "fld_new_inv_clean", "fld_shared_parent");
+  assert.deepEqual(autoRes.deletedFolders, ["F-NUEVA-500"], "Newly emptied invoice folder must auto-clean immediately");
+  assert.equal(driveFolders.has("fld_new_inv_clean"), false);
+  assert.equal(autoRes.skippedFolders[0].id, "fld_shared_parent", "Occupied shared parent must be SKIPPED, not MANUAL_REVIEW");
+  assert.equal(autoRes.manualReviewFolders.length, 0);
+
+  // Test 3: Same auto-cleanup with an active concurrent write lease protects folder in MANUAL_REVIEW
+  const leasedLeaf = {
+    ...newLeaf,
+    id: "fld_new_inv_leased",
+    name: "F-CONCURRENTE-501_inv_race501",
+    path: "MATHERRAM/Facturas/2026/12_Diciembre/TRUPER/F-CONCURRENTE-501_inv_race501",
+    sourceInvoiceId: "inv_race501",
+  };
+  driveFolders.set(leasedLeaf.id, leasedLeaf);
+  writeLeases.push({ folderId: "fld_new_inv_leased", released: false });
+  const raceRes = deleteInvoiceWithAutoFolderCleanup("inv_race501", "fld_new_inv_leased", "fld_shared_parent");
+  assert.equal(raceRes.deletedFolders.length, 0);
+  assert.equal(raceRes.manualReviewFolders.length, 1);
+  assert.equal(driveFolders.has("fld_new_inv_leased"), true, "Leased folder must stay intact in MANUAL_REVIEW");
+});
+
+
 

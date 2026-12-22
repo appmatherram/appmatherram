@@ -5,14 +5,18 @@ import {
   deletePrivateFileFromDrive,
   downloadPrivateFileFromDrive,
   ensureDriveFolderHierarchy,
+  formatFriendlyFolderName,
   getDriveAccessToken,
   getDriveStorageQuota,
   getFileParentIdsFromDrive,
   inspectDriveFolderForSafeDeletion,
+  inspectDriveFolderMetadataForScan,
+  isDedicatedLeafFolderPath,
   isDriveOAuthConfigured,
   isProtectedMatherramFolderPath,
   listManagedDocumentFilesForOrphanScan,
   listManagedEmptyFolderCandidatesForScan,
+  patchDriveFolderAppProperties,
   resolveDriveFolderAncestryInMatherram,
   uploadPrivateFileToDrive,
   verifyPrivateFileExistsInDrive,
@@ -640,11 +644,73 @@ Deno.serve(async (req: Request) => {
       defer_reason: string | null;
     };
 
+    type FolderCleanupItemInfo = {
+      id: string;
+      name: string;
+      path: string;
+      reason: string;
+    };
+
+    const recoverAndPatchFolderOwnership = async (
+      rawFolders: Array<Record<string, unknown>>,
+    ): Promise<{ recoveredCount: number; patchedIds: Set<string>; recoveredIds: Set<string> }> => {
+      const recoveredIds = new Set<string>();
+      const patchedIds = new Set<string>();
+      if (rawFolders.length === 0) {
+        return { recoveredCount: 0, patchedIds, recoveredIds };
+      }
+      try {
+        const { data: recData, error: recErr } = await adminClient.rpc("fn_recover_drive_folder_ownership", {
+          p_org_id: staff.organizationId,
+          p_candidates: rawFolders,
+          p_actor_uid: staff.userId,
+        });
+        if (recErr || !recData) {
+          return { recoveredCount: 0, patchedIds, recoveredIds };
+        }
+        const items = Array.isArray(recData.recovered_items)
+          ? (recData.recovered_items as Array<Record<string, unknown>>)
+          : [];
+        for (const it of items) {
+          const fid = String(it.drive_folder_id ?? "").trim();
+          if (fid) recoveredIds.add(fid);
+        }
+        if (isDriveOAuthConfigured() && items.some((it) => Boolean(it.needs_drive_patch))) {
+          try {
+            const accessToken = await getDriveAccessToken();
+            for (const it of items) {
+              const fid = String(it.drive_folder_id ?? "").trim();
+              if (!fid || !Boolean(it.needs_drive_patch)) continue;
+              const patchRes = await patchDriveFolderAppProperties(
+                accessToken,
+                fid,
+                staff.organizationId,
+                "MANAGED_FOLDER",
+              );
+              if (patchRes.patched) {
+                patchedIds.add(fid);
+              }
+            }
+          } catch {
+            // Best-effort Drive metadata tagging
+          }
+        }
+        return {
+          recoveredCount: Number(recData.newly_linked_count ?? recData.recovered_count ?? 0),
+          patchedIds,
+          recoveredIds,
+        };
+      } catch {
+        return { recoveredCount: 0, patchedIds, recoveredIds };
+      }
+    };
+
     const processDriveFolderCleanupQueue = async (
       targetFolderIds: string[] | null,
       force: boolean,
       auditContext: { action: string; targetId: string; reason: string },
       mode: "AUTO" | "ADMIN_CONFIRMED" = "AUTO",
+      selfCleanupInvoiceId: string | null = null,
     ): Promise<{
       processed: number;
       foldersDeleted: number;
@@ -654,9 +720,11 @@ Deno.serve(async (req: Request) => {
       pendingFolderQueueCount: number;
       folderErrors: string[];
       deletedFolderPaths: string[];
+      deletedFolderItems: FolderCleanupItemInfo[];
       skippedReasons: string[];
       manualReviewPaths: string[];
       manualReviewReasons: string[];
+      manualReviewItems: FolderCleanupItemInfo[];
     }> => {
       const { data: claimedRaw, error: claimErr } = await adminClient.rpc("fn_claim_drive_folder_cleanup_batch", {
         p_org_id: staff.organizationId,
@@ -666,6 +734,7 @@ Deno.serve(async (req: Request) => {
         p_actor_uid: staff.userId,
         p_mode: mode,
         p_quiet_window_seconds: 120,
+        p_self_cleanup_invoice_id: selfCleanupInvoiceId,
       });
       if (claimErr) {
         throw new Error(`No se pudo consultar la cola de carpetas vacías: ${claimErr.message}`);
@@ -678,18 +747,32 @@ Deno.serve(async (req: Request) => {
       let foldersPendingReview = 0;
       const folderErrors: string[] = [];
       const deletedFolderPaths: string[] = [];
+      const deletedFolderItems: FolderCleanupItemInfo[] = [];
       const skippedReasons: string[] = [];
       const manualReviewPaths: string[] = [];
       const manualReviewReasons: string[] = [];
+      const manualReviewItems: FolderCleanupItemInfo[] = [];
       const oauthReady = isDriveOAuthConfigured();
+
+      const pushManualReview = (folderId: string, folderName: string, folderPath: string, reasonText: string) => {
+        foldersPendingReview++;
+        if (!manualReviewPaths.includes(folderPath)) manualReviewPaths.push(folderPath);
+        manualReviewReasons.push(`${folderPath}: ${reasonText}`);
+        if (!manualReviewItems.some((m) => m.id === folderId)) {
+          manualReviewItems.push({
+            id: folderId,
+            name: formatFriendlyFolderName(folderName, folderPath),
+            path: folderPath,
+            reason: reasonText,
+          });
+        }
+      };
 
       for (const item of claimed) {
         if (!item.can_delete) {
           const reasonLabel = item.defer_reason?.trim() || "Omitida por verificación previa";
           if (item.manual_review) {
-            foldersPendingReview++;
-            if (!manualReviewPaths.includes(item.folder_path)) manualReviewPaths.push(item.folder_path);
-            manualReviewReasons.push(`${item.folder_path}: ${reasonLabel}`);
+            pushManualReview(item.drive_folder_id, item.folder_name, item.folder_path, reasonLabel);
           } else if (reasonLabel.toLowerCase().includes("pendientes")) {
             pendingFolderDeletions++;
             folderErrors.push(`${item.folder_path}: ${reasonLabel}`);
@@ -723,13 +806,67 @@ Deno.serve(async (req: Request) => {
             p_actor_uid: staff.userId,
             p_mode: mode,
             p_quiet_window_seconds: 120,
+            p_self_cleanup_invoice_id: selfCleanupInvoiceId,
           });
+
+          if (reverifyRes?.inspect_only) {
+            const inspectShared = await inspectDriveFolderForSafeDeletion({
+              driveFolderId: item.drive_folder_id,
+              expectedFolderPath: item.folder_path,
+              expectedOrgId: staff.organizationId,
+              hasTrustedDbCacheMatch: Boolean(reverifyRes?.has_cache_lock),
+              minQuietAgeMs: 120_000,
+              bypassRecentModifiedCheckForVerifiedLeaf: false,
+              sourceInvoiceId: item.source_invoice_id,
+            });
+            if (inspectShared.alreadyGone) {
+              await adminClient.rpc("fn_complete_drive_folder_cleanup_item", {
+                p_queue_id: item.id,
+                p_success: true,
+                p_error: null,
+                p_skipped: false,
+                p_actor_uid: staff.userId,
+                p_manual_review: false,
+              });
+              foldersSkipped++;
+              if (inspectShared.reason) skippedReasons.push(`${item.folder_path}: ${inspectShared.reason}`);
+            } else if (
+              inspectShared.activeChildCount > 0 ||
+              inspectShared.trashedChildCount > 0 ||
+              !inspectShared.requiresManualReview && !inspectShared.safeToDelete
+            ) {
+              const skipMsg = inspectShared.reason || "Conservada porque contiene archivos o subcarpetas";
+              await adminClient.rpc("fn_complete_drive_folder_cleanup_item", {
+                p_queue_id: item.id,
+                p_success: false,
+                p_error: skipMsg,
+                p_skipped: true,
+                p_actor_uid: staff.userId,
+                p_manual_review: false,
+              });
+              foldersSkipped++;
+              skippedReasons.push(`${item.folder_path}: ${skipMsg}`);
+            } else {
+              const reviewMsg = !inspectShared.safeToDelete && inspectShared.reason
+                ? inspectShared.reason
+                : "Carpeta compartida vacía; requiere confirmación del administrador";
+              await adminClient.rpc("fn_complete_drive_folder_cleanup_item", {
+                p_queue_id: item.id,
+                p_success: false,
+                p_error: reviewMsg,
+                p_skipped: false,
+                p_actor_uid: staff.userId,
+                p_manual_review: true,
+              });
+              pushManualReview(item.drive_folder_id, item.folder_name, item.folder_path, reviewMsg);
+            }
+            continue;
+          }
+
           if (reverifyErr || !reverifyRes?.can_delete) {
             const msg = String(reverifyRes?.reason ?? reverifyErr?.message ?? "Reverificación de BD rechazó borrado de carpeta.");
             if (reverifyRes?.manual_review) {
-              foldersPendingReview++;
-              if (!manualReviewPaths.includes(item.folder_path)) manualReviewPaths.push(item.folder_path);
-              manualReviewReasons.push(`${item.folder_path}: ${msg}`);
+              pushManualReview(item.drive_folder_id, item.folder_name, item.folder_path, msg);
             } else if (reverifyRes?.defer) {
               pendingFolderDeletions++;
               folderErrors.push(`${item.folder_path}: ${msg}`);
@@ -747,12 +884,21 @@ Deno.serve(async (req: Request) => {
             .eq("drive_folder_id", item.drive_folder_id)
             .maybeSingle();
 
+          const allowLeafBypass = Boolean(
+            selfCleanupInvoiceId &&
+            item.source_invoice_id === selfCleanupInvoiceId &&
+            reverifyRes?.is_self_leaf_cleanup &&
+            isDedicatedLeafFolderPath(item.folder_path, item.source_invoice_id),
+          );
+
           const inspection = await inspectDriveFolderForSafeDeletion({
             driveFolderId: item.drive_folder_id,
             expectedFolderPath: item.folder_path,
             expectedOrgId: staff.organizationId,
             hasTrustedDbCacheMatch: Boolean(cacheRow),
             minQuietAgeMs: 120_000,
+            bypassRecentModifiedCheckForVerifiedLeaf: allowLeafBypass,
+            sourceInvoiceId: item.source_invoice_id,
           });
 
           if (inspection.alreadyGone) {
@@ -770,7 +916,7 @@ Deno.serve(async (req: Request) => {
           }
 
           if (!inspection.safeToDelete) {
-            const stopReason = inspection.reason || "Carpeta no vacía o sin garantía contra escrituras concurrentes.";
+            const stopReason = inspection.reason || "Carpeta no vacía o pendiente de verificación";
             await adminClient.rpc("fn_complete_drive_folder_cleanup_item", {
               p_queue_id: item.id,
               p_success: false,
@@ -780,9 +926,7 @@ Deno.serve(async (req: Request) => {
               p_manual_review: inspection.requiresManualReview,
             });
             if (inspection.requiresManualReview) {
-              foldersPendingReview++;
-              if (!manualReviewPaths.includes(item.folder_path)) manualReviewPaths.push(item.folder_path);
-              manualReviewReasons.push(`${item.folder_path}: ${stopReason}`);
+              pushManualReview(item.drive_folder_id, item.folder_name, item.folder_path, stopReason);
             } else {
               foldersSkipped++;
               skippedReasons.push(`${item.folder_path}: ${stopReason}`);
@@ -799,17 +943,16 @@ Deno.serve(async (req: Request) => {
             p_actor_uid: staff.userId,
             p_mode: mode,
             p_quiet_window_seconds: 120,
+            p_self_cleanup_invoice_id: selfCleanupInvoiceId,
           });
           if (lockConfirmErr || !lockConfirmRes?.can_delete) {
             const msg = String(
               lockConfirmRes?.reason ??
               lockConfirmErr?.message ??
-              "Escritura concurrente detectada inmediatamente antes de eliminar carpeta en Drive.",
+              "Otro usuario modificó la carpeta justo antes de borrarla; se conserva para revisión.",
             );
             if (lockConfirmRes?.manual_review) {
-              foldersPendingReview++;
-              if (!manualReviewPaths.includes(item.folder_path)) manualReviewPaths.push(item.folder_path);
-              manualReviewReasons.push(`${item.folder_path}: ${msg}`);
+              pushManualReview(item.drive_folder_id, item.folder_name, item.folder_path, msg);
             } else {
               foldersSkipped++;
               skippedReasons.push(`${item.folder_path}: ${msg}`);
@@ -828,7 +971,14 @@ Deno.serve(async (req: Request) => {
               p_manual_review: false,
             });
             foldersDeleted++;
-            deletedFolderPaths.push(inspection.resolvedPath || item.folder_path);
+            const cleanPath = inspection.resolvedPath || item.folder_path;
+            deletedFolderPaths.push(cleanPath);
+            deletedFolderItems.push({
+              id: item.drive_folder_id,
+              name: formatFriendlyFolderName(item.folder_name, cleanPath),
+              path: cleanPath,
+              reason: "Carpeta vacía eliminada automáticamente",
+            });
           } else if (delRes.notFound) {
             await adminClient.rpc("fn_complete_drive_folder_cleanup_item", {
               p_queue_id: item.id,
@@ -841,7 +991,7 @@ Deno.serve(async (req: Request) => {
             foldersSkipped++;
             skippedReasons.push(`${item.folder_path}: Carpeta ya no existía en Drive`);
           } else {
-            const msg = `Google Drive no confirmó eliminación de la carpeta ${item.folder_path}.`;
+            const msg = `No se pudo confirmar la eliminación de la carpeta ${formatFriendlyFolderName(item.folder_name, item.folder_path)}.`;
             await adminClient.rpc("fn_complete_drive_folder_cleanup_item", {
               p_queue_id: item.id,
               p_success: false,
@@ -917,9 +1067,11 @@ Deno.serve(async (req: Request) => {
         pendingFolderQueueCount,
         folderErrors,
         deletedFolderPaths,
+        deletedFolderItems,
         skippedReasons,
         manualReviewPaths,
         manualReviewReasons,
+        manualReviewItems,
       };
     };
 
@@ -991,11 +1143,20 @@ Deno.serve(async (req: Request) => {
         pendingFolderQueueCount: 0,
         folderErrors: [] as string[],
         deletedFolderPaths: [] as string[],
+        deletedFolderItems: [] as FolderCleanupItemInfo[],
         skippedReasons: [] as string[],
         manualReviewPaths: [] as string[],
         manualReviewReasons: [] as string[],
+        manualReviewItems: [] as FolderCleanupItemInfo[],
       };
       if (candidateFolders.length > 0) {
+        await recoverAndPatchFolderOwnership(
+          candidateFolders.map((c) => ({
+            ...c,
+            source_invoice_id: invoiceId,
+            matherram_folder_verified: true,
+          })),
+        );
         const { data: enqueueFolderRes } = await adminClient.rpc("fn_enqueue_drive_folder_cleanup", {
           p_org_id: staff.organizationId,
           p_folders: candidateFolders,
@@ -1013,7 +1174,7 @@ Deno.serve(async (req: Request) => {
             action: "DRIVE_EMPTY_FOLDERS_CLEANUP",
             targetId: invoiceId,
             reason: `Limpieza automática tras eliminar factura ${String(rpcRes?.folio ?? invoiceId)}: ${reason}`,
-          }, "AUTO");
+          }, "AUTO", invoiceId);
         } else {
           const { count: activeFolderCount } = await adminClient
             .from("drive_folder_deletion_queue")
@@ -1026,7 +1187,7 @@ Deno.serve(async (req: Request) => {
             ...folderResult,
             pendingFolderDeletions: deferredPending,
             pendingFolderQueueCount: totalFolderPending,
-            folderErrors: ["Limpieza de carpetas en espera de confirmar borrado físico de archivos."],
+            folderErrors: ["Limpieza de carpetas en espera de confirmar borrado de archivos."],
           };
           try {
             await adminClient.rpc("fn_record_drive_folder_cleanup_audit", {
@@ -1078,7 +1239,9 @@ Deno.serve(async (req: Request) => {
         pendingFolderQueueCount: folderResult.pendingFolderQueueCount,
         folderErrors: folderResult.folderErrors,
         deletedFolderPaths: folderResult.deletedFolderPaths,
+        deletedFolderItems: folderResult.deletedFolderItems,
         manualReviewFolderPaths: folderResult.manualReviewPaths,
+        manualReviewItems: folderResult.manualReviewItems,
       }, 200);
     }
 
@@ -1150,11 +1313,20 @@ Deno.serve(async (req: Request) => {
         pendingFolderQueueCount: 0,
         folderErrors: [] as string[],
         deletedFolderPaths: [] as string[],
+        deletedFolderItems: [] as FolderCleanupItemInfo[],
         skippedReasons: [] as string[],
         manualReviewPaths: [] as string[],
         manualReviewReasons: [] as string[],
+        manualReviewItems: [] as FolderCleanupItemInfo[],
       };
       if (candidateFolders.length > 0) {
+        await recoverAndPatchFolderOwnership(
+          candidateFolders.map((c) => ({
+            ...c,
+            source_invoice_id: invoiceId,
+            matherram_folder_verified: true,
+          })),
+        );
         const { data: enqueueFolderRes } = await adminClient.rpc("fn_enqueue_drive_folder_cleanup", {
           p_org_id: staff.organizationId,
           p_folders: candidateFolders,
@@ -1172,7 +1344,7 @@ Deno.serve(async (req: Request) => {
             action: "DRIVE_EMPTY_FOLDERS_CLEANUP",
             targetId: invoiceId,
             reason: `Limpieza automática tras eliminar recepción ${String(rpcRes?.folio ?? invoiceId)}: ${reason}`,
-          }, "AUTO");
+          }, "AUTO", invoiceId);
         } else {
           const { count: activeFolderCount } = await adminClient
             .from("drive_folder_deletion_queue")
@@ -1185,7 +1357,7 @@ Deno.serve(async (req: Request) => {
             ...folderResult,
             pendingFolderDeletions: deferredPending,
             pendingFolderQueueCount: totalFolderPending,
-            folderErrors: ["Limpieza de carpetas en espera de confirmar borrado físico de archivos."],
+            folderErrors: ["Limpieza de carpetas en espera de confirmar borrado de archivos."],
           };
           try {
             await adminClient.rpc("fn_record_drive_folder_cleanup_audit", {
@@ -1237,7 +1409,9 @@ Deno.serve(async (req: Request) => {
         pendingFolderQueueCount: folderResult.pendingFolderQueueCount,
         folderErrors: folderResult.folderErrors,
         deletedFolderPaths: folderResult.deletedFolderPaths,
+        deletedFolderItems: folderResult.deletedFolderItems,
         manualReviewFolderPaths: folderResult.manualReviewPaths,
+        manualReviewItems: folderResult.manualReviewItems,
       }, 200);
     }
 
@@ -1299,10 +1473,13 @@ Deno.serve(async (req: Request) => {
         : null;
 
       const queueResult = await processDriveDeletionQueue(targetIds, force);
-      // After retrying file deletions, also enqueue any newly discovered parent folders and drain pending empty folder cleanups
+      // After retrying file deletions, also recover/enqueue any newly discovered parent folders and drain pending empty folder cleanups
       if (queueResult.discoveredParentIds.length > 0) {
         const extraFolders = await resolveAndExpandCandidateFolders([], queueResult.discoveredParentIds);
         if (extraFolders.length > 0) {
+          await recoverAndPatchFolderOwnership(
+            extraFolders.map((c) => ({ ...c, matherram_folder_verified: true })),
+          );
           try {
             await adminClient.rpc("fn_enqueue_drive_folder_cleanup", {
               p_org_id: staff.organizationId,
@@ -1334,7 +1511,7 @@ Deno.serve(async (req: Request) => {
 
       const { data: pendingFolderRows } = await adminClient
         .from("drive_folder_deletion_queue")
-        .select("id, drive_folder_id, folder_path, source_invoice_id, source_folio, status, retry_count, last_error, review_reason, next_retry_at, updated_at")
+        .select("id, drive_folder_id, folder_path, folder_name, source_invoice_id, source_folio, status, retry_count, last_error, review_reason, next_retry_at, updated_at")
         .eq("organization_id", staff.organizationId)
         .in("status", ["PENDING", "IN_PROGRESS", "FAILED", "MANUAL_REVIEW"])
         .order("depth", { ascending: false })
@@ -1342,7 +1519,7 @@ Deno.serve(async (req: Request) => {
 
       const mappedFolderItems = (pendingFolderRows ?? []).map((f: Record<string, unknown>) => ({
         id: String(f.id ?? ""),
-        drive_file_id: `folder:${String(f.folder_path ?? f.drive_folder_id ?? "")}`,
+        drive_file_id: `folder:${formatFriendlyFolderName(String(f.folder_name ?? ""), String(f.folder_path ?? ""))}`,
         source_invoice_id: f.source_invoice_id ?? null,
         source_folio: String(f.source_folio ?? "CARPETA"),
         status: String(f.status ?? "PENDING"),
@@ -1370,7 +1547,9 @@ Deno.serve(async (req: Request) => {
         driveErrors: queueResult.driveErrors,
         folderErrors: folderResult.folderErrors,
         deletedFolderPaths: folderResult.deletedFolderPaths,
+        deletedFolderItems: folderResult.deletedFolderItems,
         manualReviewFolderPaths: folderResult.manualReviewPaths,
+        manualReviewItems: folderResult.manualReviewItems,
         items: [...(pendingRows ?? []), ...mappedFolderItems],
       }, 200);
     }
@@ -1555,10 +1734,48 @@ Deno.serve(async (req: Request) => {
         }, 400);
       }
       const minAgeMinutes = Math.max(5, Math.min(1440, Number(payload.minAgeMinutes ?? 15) || 15));
-      const reason = String(payload.reason ?? "Limpieza administrativa de carpetas vacías antiguas de MATHERRAM").trim();
+      const reason = String(payload.reason ?? "Limpieza administrativa de carpetas vacías de MATHERRAM").trim();
 
       const oauthReady = isDriveOAuthConfigured();
       const candidates = oauthReady ? await listManagedEmptyFolderCandidatesForScan(250, minAgeMinutes) : [];
+      const scannedIds = new Set(candidates.map((c) => c.drive_folder_id));
+
+      // Also include any folders queued in MANUAL_REVIEW that were missed by minAgeMinutes filter
+      const { data: reviewQueueRows } = await adminClient
+        .from("drive_folder_deletion_queue")
+        .select("drive_folder_id, folder_path, folder_name, parent_drive_id, depth, source_invoice_id")
+        .eq("organization_id", staff.organizationId)
+        .eq("status", "MANUAL_REVIEW")
+        .limit(50);
+
+      if (oauthReady && Array.isArray(reviewQueueRows)) {
+        for (const r of reviewQueueRows) {
+          const fid = String(r.drive_folder_id ?? "").trim();
+          if (!fid || scannedIds.has(fid)) continue;
+          const liveMeta = await inspectDriveFolderMetadataForScan(fid).catch(() => null);
+          if (liveMeta) {
+            candidates.push({
+              ...liveMeta,
+              ...(r.source_invoice_id ? { source_invoice_id: String(r.source_invoice_id) } : {}),
+            } as typeof liveMeta & { source_invoice_id?: string });
+            scannedIds.add(fid);
+          }
+        }
+      }
+
+      // Recover historical ownership from trustworthy Supabase records & stamp Drive appProperties before classification
+      const recovery = await recoverAndPatchFolderOwnership(
+        candidates as unknown as Array<Record<string, unknown>>,
+      );
+      for (const c of candidates) {
+        if (recovery.patchedIds.has(c.drive_folder_id)) {
+          c.app_properties = {
+            ...(c.app_properties ?? {}),
+            app: "MATHERRAM",
+            organization_id: staff.organizationId,
+          };
+        }
+      }
 
       const { data: classifyRes, error: classifyErr } = await adminClient.rpc("fn_classify_empty_drive_folders", {
         p_org_id: staff.organizationId,
@@ -1582,6 +1799,28 @@ Deno.serve(async (req: Request) => {
         ? (classifyRes.manual_review_paths as string[])
         : [];
 
+      const mapClassifiedItems = (rawArr: unknown, fallbackReason: string): FolderCleanupItemInfo[] => {
+        if (!Array.isArray(rawArr)) return [];
+        return rawArr
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+          .map((x) => {
+            const path = String(x.folder_path ?? "");
+            const rawName = String(x.friendly_name ?? x.folder_name ?? "");
+            return {
+              id: String(x.drive_folder_id ?? ""),
+              name: formatFriendlyFolderName(rawName, path),
+              path,
+              reason: String(x.reason ?? fallbackReason),
+            };
+          });
+      };
+
+      const emptyFolderItems = mapClassifiedItems(classifyRes?.empty_folder_items, "Carpeta vacía verificada");
+      const classifiedManualItems = mapClassifiedItems(
+        classifyRes?.manual_review_items,
+        "No se pudo comprobar que esta carpeta pertenece a MATHERRAM.",
+      );
+
       const scannedFolders = Number(classifyRes?.scanned_folders ?? candidates.length);
       const emptyFoldersFound = Number(classifyRes?.empty_folders_found ?? emptyFolderIds.length);
       const occupiedOrTrashedCount = Number(classifyRes?.occupied_or_trashed_count ?? 0);
@@ -1602,16 +1841,20 @@ Deno.serve(async (req: Request) => {
           scannedFolders,
           emptyFoldersFound,
           emptyFolderPaths,
+          emptyFolderItems,
           occupiedOrTrashedCount,
           protectedCount,
           manualReviewCount,
           manualReviewPaths,
+          manualReviewItems: classifiedManualItems,
+          recoveredOwnershipCount: recovery.recoveredCount,
           foldersDeleted: 0,
           pendingFolderDeletions: 0,
           foldersSkipped: 0,
           pendingFolderCount: Number(pendingFolderCount ?? 0),
-          folderErrors: oauthReady ? [] : ["Google Drive OAuth no está configurado en el servidor."],
+          folderErrors: oauthReady ? [] : ["Google Drive no está conectado en el servidor."],
           deletedFolderPaths: [],
+          deletedFolderItems: [],
         }, 200);
       }
 
@@ -1630,11 +1873,18 @@ Deno.serve(async (req: Request) => {
           pendingFolderQueueCount: 0,
           folderErrors: [] as string[],
           deletedFolderPaths: [] as string[],
+          deletedFolderItems: [] as FolderCleanupItemInfo[],
           skippedReasons: [] as string[],
           manualReviewPaths: [] as string[],
           manualReviewReasons: [] as string[],
+          manualReviewItems: [] as FolderCleanupItemInfo[],
         };
 
+      const mergedManualItemsMap = new Map<string, FolderCleanupItemInfo>();
+      for (const item of [...classifiedManualItems, ...cleanupRes.manualReviewItems]) {
+        const key = item.id || item.path || item.name;
+        if (!mergedManualItemsMap.has(key)) mergedManualItemsMap.set(key, item);
+      }
       const mergedManualReviewPaths = [...new Set([...manualReviewPaths, ...cleanupRes.manualReviewPaths])];
       const mergedManualReviewCount = Math.max(manualReviewCount, mergedManualReviewPaths.length, cleanupRes.foldersPendingReview);
 
@@ -1645,10 +1895,13 @@ Deno.serve(async (req: Request) => {
         scannedFolders,
         emptyFoldersFound,
         emptyFolderPaths,
+        emptyFolderItems,
         occupiedOrTrashedCount,
         protectedCount,
         manualReviewCount: mergedManualReviewCount,
         manualReviewPaths: mergedManualReviewPaths,
+        manualReviewItems: [...mergedManualItemsMap.values()],
+        recoveredOwnershipCount: recovery.recoveredCount,
         foldersDeleted: cleanupRes.foldersDeleted,
         pendingFolderDeletions: cleanupRes.pendingFolderDeletions,
         foldersSkipped: cleanupRes.foldersSkipped,
@@ -1656,6 +1909,7 @@ Deno.serve(async (req: Request) => {
         pendingFolderCount: cleanupRes.pendingFolderQueueCount,
         folderErrors: cleanupRes.folderErrors,
         deletedFolderPaths: cleanupRes.deletedFolderPaths,
+        deletedFolderItems: cleanupRes.deletedFolderItems,
       }, 200);
     }
 

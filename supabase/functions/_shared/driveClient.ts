@@ -35,6 +35,32 @@ export function isProtectedMatherramFolderPath(folderPath: string): boolean {
   return section !== "facturas" && section !== "evidencias" && section !== "tareas";
 }
 
+export function isDedicatedLeafFolderPath(folderPath: string, sourceInvoiceId?: string | null): boolean {
+  const clean = folderPath.trim().replace(/^\/+|\/+$/g, "");
+  if (!clean || isProtectedMatherramFolderPath(clean)) return false;
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length < 5) return false;
+  const section = (parts[1] ?? "").toLowerCase();
+  const leaf = parts[parts.length - 1] ?? "";
+  const cleanInvoice = (sourceInvoiceId ?? "").trim();
+  const matchesId = !cleanInvoice || leaf === cleanInvoice || leaf.endsWith(`_${cleanInvoice}`);
+  if (section === "facturas" && parts.length === 6) return matchesId;
+  if ((section === "evidencias" || section === "tareas") && parts.length === 5) return matchesId;
+  return false;
+}
+
+export function formatFriendlyFolderName(folderName?: string | null, folderPath?: string | null): string {
+  const cleanPath = (folderPath ?? "").trim().replace(/^\/+|\/+$/g, "");
+  const fallbackSeg = cleanPath.split("/").filter(Boolean).pop() ?? "";
+  const raw = (folderName ?? "").trim() || fallbackSeg;
+  if (!raw) return "Carpeta";
+  const stripped = raw
+    .replace(/_(inv|tsk|rec)_[0-9a-zA-Z-]+$/i, "")
+    .replace(/[\s_-]+$/g, "")
+    .trim();
+  return stripped || raw;
+}
+
 let cachedAccessToken = "";
 let cachedTokenExpiresAtMs = 0;
 
@@ -214,6 +240,21 @@ export async function ensureDriveFolderHierarchy(
     hierarchyPaths.push(segments.slice(0, i + 1).join("/"));
   }
 
+  const patchFolderEntriesIfNeeded = async (
+    accessToken: string,
+    entries: Array<{ folder_path: string; drive_folder_id: string }>,
+  ) => {
+    for (const entry of entries) {
+      const segName = entry.folder_path.split("/").pop() ?? "";
+      const kind = PROTECTED_ROOT_FOLDER_SEGMENTS.has(segName.toLowerCase()) ? "MANAGED_ROOT" : "MANAGED_FOLDER";
+      try {
+        await patchDriveFolderAppProperties(accessToken, entry.drive_folder_id, organizationId, kind);
+      } catch {
+        // Best-effort metadata tagging
+      }
+    }
+  };
+
   if (cached?.drive_folder_id && !cached.deletion_locked_at) {
     const driveCheck = isDriveOAuthConfigured()
       ? await verifyPrivateFileExistsInDrive(cached.drive_folder_id).catch(() => ({
@@ -239,15 +280,26 @@ export async function ensureDriveFolderHierarchy(
         .eq("organization_id", organizationId)
         .in("folder_path", hierarchyPaths);
 
+      const resolvedEntries = Array.isArray(cachedEntries)
+        ? cachedEntries.map((r: { folder_path: string; drive_folder_id: string }) => ({
+          folder_path: r.folder_path,
+          drive_folder_id: r.drive_folder_id,
+        }))
+        : [{ folder_path: fullPath, drive_folder_id: cached.drive_folder_id }];
+
+      if (isDriveOAuthConfigured()) {
+        try {
+          const accessToken = await getDriveAccessToken();
+          await patchFolderEntriesIfNeeded(accessToken, resolvedEntries);
+        } catch {
+          // Best-effort metadata tagging on cached folders
+        }
+      }
+
       return {
         folderId: cached.drive_folder_id,
         folderPath: fullPath,
-        folderEntries: Array.isArray(cachedEntries)
-          ? cachedEntries.map((r: { folder_path: string; drive_folder_id: string }) => ({
-            folder_path: r.folder_path,
-            drive_folder_id: r.drive_folder_id,
-          }))
-          : [{ folder_path: fullPath, drive_folder_id: cached.drive_folder_id }],
+        folderEntries: resolvedEntries,
       };
     }
   }
@@ -288,6 +340,12 @@ export async function ensureDriveFolderHierarchy(
 
     if (cachedStep?.drive_folder_id && !cachedStep.deletion_locked_at) {
       currentParentId = cachedStep.drive_folder_id;
+      const kind = PROTECTED_ROOT_FOLDER_SEGMENTS.has(seg.toLowerCase()) ? "MANAGED_ROOT" : "MANAGED_FOLDER";
+      try {
+        await patchDriveFolderAppProperties(accessToken, cachedStep.drive_folder_id, organizationId, kind);
+      } catch {
+        // Best-effort metadata tagging
+      }
       try {
         await adminClient
           .from("drive_folders_cache")
@@ -302,12 +360,19 @@ export async function ensureDriveFolderHierarchy(
     }
 
     let folderId = await findDriveFolder(accessToken, seg, currentParentId);
+    const kind = PROTECTED_ROOT_FOLDER_SEGMENTS.has(seg.toLowerCase()) ? "MANAGED_ROOT" : "MANAGED_FOLDER";
     if (!folderId) {
       folderId = await createDriveFolder(accessToken, seg, currentParentId, {
         app: "MATHERRAM",
         organization_id: organizationId,
-        kind: PROTECTED_ROOT_FOLDER_SEGMENTS.has(seg.toLowerCase()) ? "MANAGED_ROOT" : "MANAGED_FOLDER",
+        kind,
       });
+    } else {
+      try {
+        await patchDriveFolderAppProperties(accessToken, folderId, organizationId, kind);
+      } catch {
+        // Best-effort metadata tagging on reused Drive folder
+      }
     }
 
     await adminClient.from("drive_folders_cache").upsert({
@@ -525,6 +590,51 @@ async function fetchDriveItemMetadata(
   };
 }
 
+export async function patchDriveFolderAppProperties(
+  accessToken: string,
+  folderId: string,
+  expectedOrgId: string,
+  kind: "MANAGED_ROOT" | "MANAGED_FOLDER" = "MANAGED_FOLDER",
+): Promise<{ patched: boolean; blockedForeignOrg: boolean }> {
+  const meta = await fetchDriveItemMetadata(accessToken, folderId);
+  if (!meta || meta.trashed || meta.mimeType !== "application/vnd.google-apps.folder") {
+    return { patched: false, blockedForeignOrg: false };
+  }
+  if (meta.shared || !meta.ownedByMe) {
+    return { patched: false, blockedForeignOrg: false };
+  }
+  const currentApp = meta.appProperties.app ?? "";
+  const currentOrg = meta.appProperties.organization_id ?? "";
+  if ((currentApp && currentApp !== "MATHERRAM") || (currentOrg && currentOrg !== expectedOrgId)) {
+    return { patched: false, blockedForeignOrg: true };
+  }
+  if (currentApp === "MATHERRAM" && currentOrg === expectedOrgId) {
+    return { patched: false, blockedForeignOrg: false };
+  }
+
+  const nextProps: Record<string, string> = {
+    ...meta.appProperties,
+    app: "MATHERRAM",
+    organization_id: expectedOrgId,
+    kind: meta.appProperties.kind || kind,
+  };
+  const res = await fetch(
+    `${DRIVE_API_BASE}/files/${encodeURIComponent(folderId)}?fields=id,appProperties&supportsAllDrives=false`,
+    {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ appProperties: nextProps }),
+    },
+  );
+  if (!res.ok) {
+    return { patched: false, blockedForeignOrg: false };
+  }
+  return { patched: true, blockedForeignOrg: false };
+}
+
 async function countDirectFolderChildrenAllPages(
   accessToken: string,
   folderId: string,
@@ -620,6 +730,8 @@ export async function inspectDriveFolderForSafeDeletion(params: {
   expectedOrgId: string;
   hasTrustedDbCacheMatch?: boolean;
   minQuietAgeMs?: number;
+  bypassRecentModifiedCheckForVerifiedLeaf?: boolean;
+  sourceInvoiceId?: string | null;
 }): Promise<{
   alreadyGone: boolean;
   safeToDelete: boolean;
@@ -639,7 +751,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       alreadyGone: true,
       safeToDelete: false,
       requiresManualReview: false,
-      reason: meta ? "La carpeta ya se encontraba en papelera en Drive" : "La carpeta ya no existe en Drive",
+      reason: meta ? "La carpeta ya estaba en papelera" : "La carpeta ya no existe en Drive",
       activeChildCount: 0,
       trashedChildCount: 0,
     };
@@ -650,7 +762,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       alreadyGone: false,
       safeToDelete: false,
       requiresManualReview: false,
-      reason: "El ID no corresponde a una carpeta de Google Drive",
+      reason: "El elemento no corresponde a una carpeta",
       activeChildCount: 0,
       trashedChildCount: 0,
     };
@@ -661,7 +773,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       alreadyGone: false,
       safeToDelete: false,
       requiresManualReview: true,
-      reason: "Carpeta compartida o sin propiedad exclusiva; protegida para revisión manual",
+      reason: "Carpeta compartida; se conserva para revisión",
       activeChildCount: 0,
       trashedChildCount: 0,
     };
@@ -675,7 +787,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       alreadyGone: false,
       safeToDelete: false,
       requiresManualReview: false,
-      reason: `Carpeta protegida o fuera de subcarpetas gestionadas (${pathToCheck || meta.name})`,
+      reason: "Carpeta principal de MATHERRAM protegida",
       resolvedPath: pathToCheck,
       activeChildCount: 0,
       trashedChildCount: 0,
@@ -689,7 +801,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       alreadyGone: false,
       safeToDelete: false,
       requiresManualReview: false,
-      reason: `Carpeta pertenece a otra organización (${appOrgId})`,
+      reason: "Carpeta perteneciente a otra organización",
       resolvedPath: pathToCheck,
       activeChildCount: 0,
       trashedChildCount: 0,
@@ -705,37 +817,45 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       alreadyGone: false,
       safeToDelete: false,
       requiresManualReview: true,
-      reason: "No se pudo verificar que la carpeta fue creada por MATHERRAM para esta organización; pendiente de revisión",
+      reason: "No se pudo comprobar que esta carpeta pertenece a MATHERRAM",
       resolvedPath: pathToCheck,
       activeChildCount: 0,
       trashedChildCount: 0,
     };
   }
 
-  // Quiescence guard: if Drive reports very recent modification, defer to manual review to prevent concurrent write loss
-  const modMs = meta.modifiedTime ? Date.parse(meta.modifiedTime) : NaN;
-  if (!Number.isNaN(modMs) && Date.now() - modMs < quietMs) {
-    return {
-      alreadyGone: false,
-      safeToDelete: false,
-      requiresManualReview: true,
-      reason: "La carpeta tuvo modificaciones recientes en Google Drive; conservada y pendiente de revisión",
-      resolvedPath: pathToCheck,
-      activeChildCount: 0,
-      trashedChildCount: 0,
-    };
-  }
-
+  // First check actual contents (active + trashed) so occupied folders are cleanly preserved (SKIPPED),
+  // rather than wrongly entering MANUAL_REVIEW because of modifiedTime!
   const children1 = await countDirectFolderChildrenAllPages(accessToken, params.driveFolderId);
   if (children1.activeCount > 0 || children1.trashedCount > 0) {
     return {
       alreadyGone: false,
       safeToDelete: false,
       requiresManualReview: false,
-      reason: `Carpeta no vacía (${children1.activeCount} elemento(s) activo(s), ${children1.trashedCount} en papelera)`,
+      reason: "Conservada porque contiene archivos o subcarpetas",
       resolvedPath: pathToCheck,
       activeChildCount: children1.activeCount,
       trashedChildCount: children1.trashedCount,
+    };
+  }
+
+  // Quiescence guard: only bypass modifiedTime cooldown for verified exclusive leaf self-cleanup
+  // immediately after deleting its files (live 2-pass version/modifiedTime check below still catches any concurrent write).
+  const canBypassCooldown = Boolean(
+    params.bypassRecentModifiedCheckForVerifiedLeaf &&
+    params.hasTrustedDbCacheMatch &&
+    isDedicatedLeafFolderPath(pathToCheck, params.sourceInvoiceId),
+  );
+  const modMs = meta.modifiedTime ? Date.parse(meta.modifiedTime) : NaN;
+  if (!canBypassCooldown && !Number.isNaN(modMs) && Date.now() - modMs < quietMs) {
+    return {
+      alreadyGone: false,
+      safeToDelete: false,
+      requiresManualReview: true,
+      reason: "Tuvo cambios recientes; conservada para revisión",
+      resolvedPath: pathToCheck,
+      activeChildCount: 0,
+      trashedChildCount: 0,
     };
   }
 
@@ -817,6 +937,34 @@ export interface DriveEmptyFolderCandidate {
   active_child_count: number;
   trashed_child_count: number;
   matherram_folder_verified: boolean;
+}
+
+export async function inspectDriveFolderMetadataForScan(
+  driveFolderId: string,
+): Promise<DriveEmptyFolderCandidate | null> {
+  if (!isDriveOAuthConfigured()) return null;
+  const accessToken = await getDriveAccessToken();
+  const meta = await fetchDriveItemMetadata(accessToken, driveFolderId);
+  if (!meta || meta.trashed || meta.mimeType !== "application/vnd.google-apps.folder") {
+    return null;
+  }
+  const ancestry = await resolveDriveFolderAncestryInMatherram(accessToken, driveFolderId);
+  const children = await countDirectFolderChildrenAllPages(accessToken, driveFolderId);
+  const folderPath = ancestry.resolvedPath || meta.name;
+  return {
+    drive_folder_id: meta.id,
+    name: meta.name,
+    folder_path: folderPath,
+    parent_drive_id: meta.parents[0] ?? null,
+    depth: ancestry.depth,
+    created_time: meta.modifiedTime,
+    shared: meta.shared,
+    owned_by_me: meta.ownedByMe,
+    app_properties: meta.appProperties,
+    active_child_count: children.activeCount,
+    trashed_child_count: children.trashedCount,
+    matherram_folder_verified: ancestry.verifiedInMatherram,
+  };
 }
 
 export async function listManagedEmptyFolderCandidatesForScan(

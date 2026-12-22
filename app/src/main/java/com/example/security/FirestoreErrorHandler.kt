@@ -125,17 +125,30 @@ fun handleFirestoreError(
 }
 
 /**
- * Traduce excepciones técnicas de Firestore a mensajes operativos claros en español de México.
+ * Traduce excepciones técnicas a mensajes operativos claros y amigables en español de México,
+ * evitando mostrar errores internos (SQL, JS, RPC, nombres de migraciones o códigos internos).
  */
 fun toUserFacingErrorMessage(error: Throwable, fallback: String): String {
     val supabaseError = generateSequence(error) { it.cause }
         .filterIsInstance<SupabaseException>()
         .firstOrNull()
     if (supabaseError != null) {
-        return supabaseError.message.ifBlank { fallback }
+        if (supabaseError.isServerPaused) {
+            return "El servicio estuvo en reposo unos segundos. Intenta nuevamente en un momento."
+        }
+        if (supabaseError.isRateLimited) {
+            return "Se realizaron demasiadas solicitudes seguidas. Tus cambios locales siguen seguros; intenta en unos segundos."
+        }
+        if (supabaseError.isAuthExpired) {
+            return "Tu sesión venció. Inicia sesión de nuevo para continuar."
+        }
+        if (supabaseError.isSchemaMissing) {
+            return "El servicio está actualizando su información. Por ahora puedes seguir trabajando con lo guardado en este equipo."
+        }
+        return sanitizeTechnicalErrorText(supabaseError.message, fallback)
     }
     if (FirestoreQuotaGuard.isQuotaExhaustedError(error)) {
-        return "Se alcanzó la cuota diaria de lecturas/escrituras de Firestore. Opera con borradores locales y sincroniza cuando se restablezca."
+        return "Se alcanzó temporalmente el límite diario del servicio. Opera en borrador local y sincroniza después."
     }
     val firestoreError = generateSequence(error) { it.cause }
         .filterIsInstance<FirebaseFirestoreException>()
@@ -149,14 +162,73 @@ fun toUserFacingErrorMessage(error: Throwable, fallback: String): String {
         FirebaseFirestoreException.Code.ABORTED ->
             "Otro empleado actualizó este registro al mismo tiempo. Revisa el estado actual e intenta nuevamente."
         FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ->
-            "Se alcanzó la cuota diaria de lecturas/escrituras de Firestore. Usa borradores locales por hoy."
+            "Se alcanzó temporalmente el límite del servicio. Tus datos locales se conservarán."
         else -> {
-            val msg = error.message
-            if (!msg.isNullOrBlank() && !msg.contains("PERMISSION_DENIED") && msg.length < 180) {
-                msg
+            val rawMsg = error.message.orEmpty()
+            if (rawMsg.contains("PERMISSION_DENIED", ignoreCase = true)) {
+                "Permiso denegado. Verifica que tu cuenta siga activa."
             } else {
-                fallback
+                sanitizeTechnicalErrorText(rawMsg, fallback)
             }
         }
     }
 }
+
+fun sanitizeTechnicalErrorText(rawMessage: String?, fallback: String): String {
+    val msg = rawMessage?.trim().orEmpty()
+    if (msg.isBlank()) return fallback
+    val lower = msg.lowercase()
+
+    if (lower.contains("sin conexión") ||
+        lower.contains("unable to resolve host") ||
+        lower.contains("failed to connect") ||
+        lower.contains("timeout") ||
+        lower.contains("timed out") ||
+        lower.contains("network error")
+    ) {
+        return "Sin conexión con el servidor. Los cambios se guardaron en este equipo."
+    }
+
+    val containsTechnicalLeaks = listOf(
+        ".catch",
+        "is not a function",
+        "adminclient",
+        "pgrst",
+        "schema cache",
+        "202612",
+        "2026122",
+        "evidence_storage_path",
+        "column ",
+        "relation ",
+        "sqlstate",
+        "postgres",
+        "supabase",
+        "edge function",
+        "drive-proxy",
+        "stack",
+        "typeerror",
+        "syntaxerror",
+        "cannot read prop",
+        "undefined is not",
+        "jwt",
+        "42p13",
+        "42703",
+        "22p02",
+        "firestore",
+        "sqlite",
+        "exception:",
+        "error del servidor (5",
+    ).any { lower.contains(it) }
+
+    if (containsTechnicalLeaks) {
+        Log.w("ErrorSanitizer", "Ocultando detalle técnico al usuario: ${msg.take(240)}")
+        return fallback
+    }
+
+    if (msg.length >= 180) {
+        return fallback
+    }
+
+    return msg
+}
+

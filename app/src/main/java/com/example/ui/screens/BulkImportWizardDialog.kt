@@ -319,11 +319,7 @@ fun BulkImportWizardDialog(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
-                            text = if (SupabaseConfig.isConfigured) {
-                                "Guardando productos en Supabase ($percent%)"
-                            } else {
-                                "Guardando productos en Firestore ($percent%)"
-                            },
+                            text = "Guardando productos ($percent%)",
                             style = MaterialTheme.typography.titleMedium,
                         )
                         LinearProgressIndicator(

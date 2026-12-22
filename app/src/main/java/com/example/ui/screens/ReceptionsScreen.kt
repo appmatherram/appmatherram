@@ -7,6 +7,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -29,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,10 +43,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.remote.ServerDriveDeletionItem
+import com.example.data.remote.formatFriendlyDriveFolderName
 import com.example.data.sync.PendingSyncOp
 import com.example.domain.model.Invoice
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.UserAccount
+import com.example.security.sanitizeTechnicalErrorText
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.ErrorStateBlock
@@ -249,14 +253,17 @@ fun ReceptionsScreen(
         ) {
             val summary = lastDeletionSummary
             if (summary != null) {
+                var showFolderDetails by remember(summary) { mutableStateOf(false) }
                 val hasProblem = summary.unlinkedDocuments.isNotEmpty() ||
                     !summary.physicalDeletionComplete ||
                     summary.pendingQueueCount > 0 ||
                     summary.pendingFolderQueueCount > 0 ||
+                    summary.foldersPendingReview > 0 ||
                     summary.queuedOffline
                 val bgColor = if (hasProblem) ext.statusReviewSurface else ext.statusCorrectSurface
                 val borderColor = if (hasProblem) ext.statusReview.copy(alpha = 0.45f) else ext.statusCorrect.copy(alpha = 0.4f)
                 val titleColor = if (hasProblem) ext.statusIncident else ext.statusCorrect
+                val hasFolderLists = summary.deletedFolderNames.isNotEmpty() || summary.manualReviewFolders.isNotEmpty()
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -266,19 +273,19 @@ fun ReceptionsScreen(
                         .border(1.dp, borderColor, MaterialTheme.shapes.small)
                         .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs)
                         .testTag("receptions_deletion_result_banner"),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = buildString {
                                 append(summary.folio)
                                 append(" · ")
                                 append(
                                     when {
-                                        summary.queuedOffline -> "En cola offline"
-                                        summary.physicalDeletionComplete -> "Borrado físico verificado"
-                                        else -> "Borrado físico incompleto o con advertencia"
+                                        summary.queuedOffline -> "Guardado en este equipo"
+                                        summary.physicalDeletionComplete -> "Eliminación completada"
+                                        else -> "Eliminación con avisos"
                                     },
                                 )
                             },
@@ -287,31 +294,85 @@ fun ReceptionsScreen(
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val detailParts = buildList {
+                            if (summary.driveFilesDeleted > 0 || summary.pendingQueueCount == 0) {
+                                add("${summary.driveFilesDeleted} archivo(s) eliminado(s)")
+                            }
+                            if (summary.pendingQueueCount > 0) {
+                                add("${summary.pendingQueueCount} archivo(s) pendiente(s)")
+                            }
+                            if (summary.foldersDeleted > 0) {
+                                add("${summary.foldersDeleted} carpeta(s) eliminada(s)")
+                            }
+                            if (summary.pendingFolderQueueCount > 0) {
+                                add("${summary.pendingFolderQueueCount} carpeta(s) pendiente(s)")
+                            }
+                            if (summary.foldersPendingReview > 0) {
+                                add("${summary.foldersPendingReview} en revisión")
+                            }
+                        }
                         Text(
-                            text = buildString {
-                                append("Eliminados de Drive: ${summary.driveFilesDeleted} · Pendientes: ${summary.pendingQueueCount}")
-                                if (summary.foldersDeleted > 0 ||
-                                    summary.pendingFolderQueueCount > 0 ||
-                                    summary.foldersPendingReview > 0
-                                ) {
-                                    append(" · Carpetas: ${summary.foldersDeleted} eliminadas, ${summary.pendingFolderQueueCount} pendientes")
-                                    if (summary.foldersPendingReview > 0) {
-                                        append(", ${summary.foldersPendingReview} en revisión")
-                                    }
-                                }
-                            },
+                            text = detailParts.joinToString(" · "),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
+                        if (hasFolderLists) {
+                            Row(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(MaterialTheme.shapes.small)
+                                    .clickable { showFolderDetails = !showFolderDetails }
+                                    .testTag("deletion_banner_toggle_folders"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = if (showFolderDetails) "Ocultar carpetas" else "Ver carpetas",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = titleColor,
+                                )
+                                Icon(
+                                    imageVector = if (showFolderDetails) MatherramIcons.ExpandLess else MatherramIcons.ExpandMore,
+                                    contentDescription = if (showFolderDetails) "Ocultar carpetas" else "Mostrar carpetas",
+                                    tint = titleColor,
+                                )
+                            }
+                            AnimatedVisibility(visible = showFolderDetails) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    summary.deletedFolderNames.forEach { folderName ->
+                                        Text(
+                                            text = "Eliminada: ${formatFriendlyDriveFolderName(folderName)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                    summary.manualReviewFolders.forEach { item ->
+                                        val cleanName = formatFriendlyDriveFolderName(item.name.ifBlank { item.path })
+                                        val cleanReason = sanitizeTechnicalErrorText(
+                                            item.reason.ifBlank { "Requiere revisión del administrador." },
+                                            "Requiere revisión del administrador.",
+                                        )
+                                        Text(
+                                            text = "En revisión ($cleanName): $cleanReason",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ext.statusReview,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         if (summary.unlinkedDocuments.isNotEmpty()) {
                             Text(
-                                text = "Vínculos faltantes (${summary.unlinkedDocuments.size}): ${summary.unlinkedDocuments.joinToString("; ")}",
+                                text = "Documentos por revisar (${summary.unlinkedDocuments.size}): ${summary.unlinkedDocuments.joinToString("; ")}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ext.statusIncident,
                             )
                         } else if (!summary.warningMessage.isNullOrBlank()) {
                             Text(
-                                text = summary.warningMessage,
+                                text = sanitizeTechnicalErrorText(
+                                    summary.warningMessage,
+                                    "Algunas carpetas o archivos quedaron pendientes para revisarse.",
+                                ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ext.statusIncident,
                             )
@@ -452,7 +513,7 @@ fun ReceptionsScreen(
                         )
                         if (!isOnline) {
                             Text(
-                                text = "Sin conexión: la eliminación se guardará en cola persistente para ejecutarse automáticamente al volver la red.",
+                                text = "Sin conexión: la solicitud se guardará en este equipo y se completará al volver internet.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ext.statusReview,
                             )

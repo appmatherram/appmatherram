@@ -16,6 +16,7 @@ import com.example.domain.model.TaskFilterStatus
 import com.example.domain.model.TaskItem
 import com.example.domain.model.TaskPriority
 import com.example.domain.model.UserAccount
+import com.example.security.toUserFacingErrorMessage
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -76,7 +77,7 @@ class TasksAnnouncementsViewModel(
                 )
                 repository.refreshAnnouncements(actor, forceProbe = false)
                 if (userInitiated) {
-                    _feedbackMessage.value = "Mostrando caché local; despliega '202612220001' en Supabase para sincronizar en la nube."
+                    _feedbackMessage.value = "Mostrando la información guardada en este equipo. Se actualizará cuando el servicio esté disponible."
                 }
                 return@launch
             }
@@ -124,7 +125,7 @@ class TasksAnnouncementsViewModel(
                 forceProbe = forceProbe,
             ).onFailure { err ->
                 if (tasks.value.isEmpty()) {
-                    _feedbackMessage.value = err.message ?: "No se pudieron cargar las tareas."
+                    _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudieron cargar las tareas.")
                 }
             }
             if (!repository.backendMigrationPending.value) {
@@ -143,7 +144,7 @@ class TasksAnnouncementsViewModel(
             _isLoadingAnnouncements.value = true
             repository.refreshAnnouncements(actor, forceProbe = forceProbe).onFailure { err ->
                 if (announcements.value.isEmpty()) {
-                    _feedbackMessage.value = err.message ?: "No se pudieron cargar los comunicados."
+                    _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudieron cargar los comunicados.")
                 }
             }
             if (!repository.backendMigrationPending.value) {
@@ -177,7 +178,7 @@ class TasksAnnouncementsViewModel(
                 _feedbackMessage.value = "Tarea creada y asignada."
                 onSuccess()
             }.onFailure { err ->
-                _feedbackMessage.value = err.message ?: "Error al crear tarea."
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo crear la tarea.")
             }
             _isSaving.value = false
         }
@@ -209,10 +210,10 @@ class TasksAnnouncementsViewModel(
                 auditReason = auditReason,
                 expectedVersion = task.version,
             ).onSuccess {
-                _feedbackMessage.value = "Tarea actualizada con auditoría."
+                _feedbackMessage.value = "Tarea actualizada."
                 onSuccess()
             }.onFailure { err ->
-                _feedbackMessage.value = err.message ?: "No se pudo editar la tarea."
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo editar la tarea.")
             }
             _isSaving.value = false
         }
@@ -232,7 +233,7 @@ class TasksAnnouncementsViewModel(
                     onSuccess()
                 }
                 .onFailure { err ->
-                    _feedbackMessage.value = err.message ?: "No se pudo cancelar la tarea."
+                    _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo cancelar la tarea.")
                 }
             _isSaving.value = false
         }
@@ -260,7 +261,7 @@ class TasksAnnouncementsViewModel(
                 _feedbackMessage.value = if (approve) "Entrega aprobada." else "Corrección solicitada al empleado."
                 onSuccess()
             }.onFailure { err ->
-                _feedbackMessage.value = err.message ?: "No se pudo registrar la revisión."
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo registrar la revisión.")
             }
             _isSaving.value = false
         }
@@ -287,7 +288,7 @@ class TasksAnnouncementsViewModel(
                     is TaskActionOutcome.QueuedOffline -> outcome.message
                 }
             }.onFailure { err ->
-                _feedbackMessage.value = err.message ?: "No se pudo iniciar la tarea."
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo iniciar la tarea.")
             }
             _isSaving.value = false
         }
@@ -317,7 +318,7 @@ class TasksAnnouncementsViewModel(
                 }
                 onSuccess()
             }.onFailure { err ->
-                _feedbackMessage.value = err.message ?: "No se pudo enviar a revisión."
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo enviar a revisión.")
             }
             _isSaving.value = false
         }
@@ -346,7 +347,7 @@ class TasksAnnouncementsViewModel(
                     is TaskActionOutcome.QueuedOffline -> outcome.message
                 }
             }.onFailure { err ->
-                _feedbackMessage.value = err.message ?: "No se pudo adjuntar la fotografía."
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo adjuntar la fotografía.")
             }
             _isSaving.value = false
         }
@@ -384,7 +385,7 @@ class TasksAnnouncementsViewModel(
                 _feedbackMessage.value = "Comunicado publicado."
                 onSuccess()
             }.onFailure { err ->
-                _feedbackMessage.value = err.message ?: "Error al publicar comunicado."
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo publicar el comunicado.")
             }
             _isSaving.value = false
         }
@@ -412,7 +413,7 @@ class TasksAnnouncementsViewModel(
                 _feedbackMessage.value = "Comunicado actualizado."
                 onSuccess()
             }.onFailure { err ->
-                _feedbackMessage.value = err.message ?: "No se pudo actualizar el comunicado."
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo actualizar el comunicado.")
             }
             _isSaving.value = false
         }
@@ -434,7 +435,7 @@ class TasksAnnouncementsViewModel(
                     }
                 }
                 .onFailure { err ->
-                    _feedbackMessage.value = err.message ?: "No se pudo registrar lectura."
+                    _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo registrar la lectura.")
                 }
         }
     }

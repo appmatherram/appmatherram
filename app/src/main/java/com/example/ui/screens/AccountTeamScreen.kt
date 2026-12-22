@@ -21,11 +21,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
@@ -58,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.ThemePreference
 import com.example.data.remote.SupabaseConfig
+import com.example.data.remote.formatFriendlyDriveFolderName
 import com.example.data.sync.SUPABASE_FREE_DB_LIMIT_BYTES
 import com.example.data.sync.StorageAlertThreshold
 import com.example.domain.model.AccessRequest
@@ -70,9 +74,11 @@ import com.example.domain.model.isValidUsernameFormat
 import com.example.domain.model.normalizeUsername
 import com.example.security.FIRESTORE_SAFE_DAILY_READ_BUDGET
 import com.example.security.FIRESTORE_SAFE_DAILY_WRITE_BUDGET
+import com.example.security.sanitizeTechnicalErrorText
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.HairlineSection
 import com.example.ui.components.MatherramConfirmDialog
+import com.example.ui.components.MatherramDialogEntrance
 import com.example.ui.components.MatherramIndeterminateProgressBar
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSecondaryButton
@@ -626,7 +632,7 @@ fun AccountTeamScreen(
                                     label = when {
                                         systemHealth.isServerPaused -> "Pausado"
                                         systemHealth.isSupabaseConfigured -> "Activo"
-                                        else -> "Firebase"
+                                        else -> "Local"
                                     },
                                     tone = when {
                                         systemHealth.isServerPaused -> StatusTone.REVIEW
@@ -653,7 +659,7 @@ fun AccountTeamScreen(
                                         tint = ext.statusReview,
                                     )
                                     Text(
-                                        text = "El servidor estuvo inactivo y se pausó. Puedes reactivarlo en Supabase.",
+                                        text = "El servicio estuvo en reposo temporal. Intenta actualizar en unos momentos.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
@@ -760,7 +766,7 @@ fun AccountTeamScreen(
                                     ?: lastDeletionError
                                 if (!errDetail.isNullOrBlank()) {
                                     Text(
-                                        text = "Último aviso de eliminación: $errDetail",
+                                        text = "Último aviso de eliminación: ${sanitizeTechnicalErrorText(errDetail, "Pendiente por completar en la nube.")}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = ext.textSecondary,
                                     )
@@ -792,7 +798,7 @@ fun AccountTeamScreen(
                                     testTag = "admin_backup_drive_button",
                                 )
                                 MatherramSecondaryButton(
-                                    text = "Subir cola ($pendingSyncOpsCount)",
+                                    text = if (pendingSyncOpsCount > 0) "Enviar pendientes ($pendingSyncOpsCount)" else "Al día",
                                     icon = MatherramIcons.Sync,
                                     enabled = isOnline,
                                     onClick = { viewModel.triggerManualSyncNow() },
@@ -820,7 +826,7 @@ fun AccountTeamScreen(
                                     testTag = "admin_prune_storage_button",
                                 )
                                 MatherramSecondaryButton(
-                                    text = if (isRecoveringOrphans) "Analizando Drive…" else "Recuperar huérfanos en Drive",
+                                    text = if (isRecoveringOrphans) "Revisando archivos…" else "Revisar archivos sin factura",
                                     icon = MatherramIcons.DeleteSweep,
                                     enabled = isOnline && !isRecoveringOrphans,
                                     onClick = { viewModel.scanDriveOrphans() },
@@ -829,22 +835,32 @@ fun AccountTeamScreen(
                                 )
                                 val orphanRes = lastOrphanRecoveryResult
                                 if (orphanRes != null) {
-                                    val manualSuffix = if (orphanRes.manualReviewCount > 0) {
-                                        " · Revisión manual: ${orphanRes.manualReviewCount}"
-                                    } else ""
-                                    Text(
-                                        text = if (orphanRes.dryRun) {
-                                            "Drive auditado: 0 huérfanos · ${orphanRes.protectedCount} protegidos$manualSuffix."
+                                    val statusParts = buildList {
+                                        if (orphanRes.dryRun) {
+                                            if (orphanRes.orphansFound > 0) {
+                                                add("${orphanRes.orphansFound} archivo(s) sin factura encontrado(s)")
+                                            } else {
+                                                add("Sin archivos sin factura")
+                                            }
                                         } else {
-                                            "Huérfanos Drive: ${orphanRes.driveFilesDeleted} eliminados · ${orphanRes.pendingQueueCount} pendientes · ${orphanRes.protectedCount} protegidos$manualSuffix."
-                                        },
+                                            add("${orphanRes.driveFilesDeleted} archivo(s) eliminado(s)")
+                                            if (orphanRes.pendingQueueCount > 0) {
+                                                add("${orphanRes.pendingQueueCount} pendiente(s)")
+                                            }
+                                        }
+                                        if (orphanRes.manualReviewCount > 0) {
+                                            add("${orphanRes.manualReviewCount} en revisión")
+                                        }
+                                    }
+                                    Text(
+                                        text = "Revisión de archivos · ${statusParts.joinToString(" · ")}.",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (orphanRes.pendingQueueCount > 0 || orphanRes.manualReviewCount > 0 || orphanRes.driveErrors.isNotEmpty()) ext.statusReview else ext.statusCorrect,
                                         modifier = Modifier.testTag("admin_orphan_recovery_status"),
                                     )
                                 }
                                 MatherramSecondaryButton(
-                                    text = if (isCleaningEmptyFolders) "Analizando carpetas…" else "Limpiar carpetas vacías en Drive",
+                                    text = if (isCleaningEmptyFolders) "Analizando carpetas…" else "Revisar carpetas vacías",
                                     icon = MatherramIcons.DeleteSweep,
                                     enabled = isOnline && !isCleaningEmptyFolders,
                                     onClick = { viewModel.scanEmptyDriveFolders() },
@@ -853,15 +869,25 @@ fun AccountTeamScreen(
                                 )
                                 val folderRes = lastEmptyFolderCleanupResult
                                 if (folderRes != null) {
-                                    val manualFolderSuffix = if (folderRes.manualReviewCount > 0) {
-                                        " · Revisión manual: ${folderRes.manualReviewCount}"
-                                    } else ""
-                                    Text(
-                                        text = if (folderRes.dryRun) {
-                                            "Carpetas auditadas: 0 vacías eliminables · ${folderRes.occupiedOrTrashedCount} con contenido · ${folderRes.protectedCount} protegidas$manualFolderSuffix."
+                                    val folderParts = buildList {
+                                        if (folderRes.dryRun) {
+                                            if (folderRes.emptyFoldersFound > 0) {
+                                                add("${folderRes.emptyFoldersFound} vacía(s) para eliminar")
+                                            } else {
+                                                add("Sin carpetas vacías para eliminar")
+                                            }
                                         } else {
-                                            "Carpetas Drive: ${folderRes.foldersDeleted} eliminadas · ${folderRes.pendingFolderCount} pendientes · ${folderRes.foldersSkipped} omitidas$manualFolderSuffix."
-                                        },
+                                            add("${folderRes.foldersDeleted} carpeta(s) eliminada(s)")
+                                            if (folderRes.pendingFolderCount > 0) {
+                                                add("${folderRes.pendingFolderCount} pendiente(s)")
+                                            }
+                                        }
+                                        if (folderRes.manualReviewCount > 0) {
+                                            add("${folderRes.manualReviewCount} en revisión")
+                                        }
+                                    }
+                                    Text(
+                                        text = "Limpieza de carpetas · ${folderParts.joinToString(" · ")}.",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (folderRes.pendingFolderCount > 0 || folderRes.manualReviewCount > 0 || folderRes.folderErrors.isNotEmpty()) ext.statusReview else ext.statusCorrect,
                                         modifier = Modifier.testTag("admin_empty_folder_cleanup_status"),
@@ -949,7 +975,7 @@ fun AccountTeamScreen(
                         }
                     } else {
                         SectionHeader(
-                            title = "Cuota de Firestore y catálogo",
+                            title = "Espacio y catálogo en la nube",
                             actionLabel = if (isOnline) "Refrescar" else null,
                             onActionClick = { catalogViewModel?.inspectCatalogMigration() },
                         )
@@ -970,17 +996,17 @@ fun AccountTeamScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = "Manifiesto: $versionLabel",
+                                        text = "Catálogo: $versionLabel",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
                                     StatusTag(
                                         label = when {
-                                            isMigratingCatalog -> "Migrando…"
+                                            isMigratingCatalog -> "Actualizando…"
                                             inspection?.migrationStatus == "PAUSED_QUOTA" -> "Pausado"
                                             inspection?.manifestExists == true -> "Activo (${inspection.remoteManifestChunks})"
                                             syncStatus.manifestVersion > 0L -> "Activo (${syncStatus.totalChunksCount})"
-                                            else -> "Sin bloques"
+                                            else -> "Sin descargar"
                                         },
                                         tone = when {
                                             inspection?.migrationStatus == "PAUSED_QUOTA" -> StatusTone.REVIEW
@@ -992,7 +1018,7 @@ fun AccountTeamScreen(
                                 }
 
                                 Text(
-                                    text = "Local: ${syncStatus.localProductCount} · Remoto: ${inspection?.remoteManifestProducts ?: syncStatus.localProductCount}",
+                                    text = "En este equipo: ${syncStatus.localProductCount} · En la nube: ${inspection?.remoteManifestProducts ?: syncStatus.localProductCount}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = ext.textSecondary,
                                 )
@@ -1035,7 +1061,7 @@ fun AccountTeamScreen(
                                             )
                                         } else {
                                             MatherramPrimaryButton(
-                                                text = if (syncStatus.phase == CatalogSyncPhase.UPDATING) "Sincronizando…" else "Sincronizar bloques",
+                                                text = if (syncStatus.phase == CatalogSyncPhase.UPDATING) "Sincronizando…" else "Descargar catálogo",
                                                 icon = Icons.Default.Refresh,
                                                 accentStyle = false,
                                                 enabled = isOnline && !isMigratingCatalog,
@@ -1638,82 +1664,145 @@ fun AccountTeamScreen(
     val orphanPreview = orphanScanPreview
     if (orphanPreview != null) {
         var confirmOrphanDelete by remember(orphanPreview) { mutableStateOf(false) }
+        var showOrphanList by remember(orphanPreview) { mutableStateOf(false) }
+        val cleanOrphanNames = remember(orphanPreview.orphanNames) {
+            orphanPreview.orphanNames
+                .map { formatFriendlyDriveFolderName(it) }
+                .filter { it.isNotBlank() }
+        }
+        val cleanManualNames = remember(orphanPreview.manualReviewNames) {
+            orphanPreview.manualReviewNames
+                .map { formatFriendlyDriveFolderName(it) }
+                .filter { it.isNotBlank() }
+        }
         AlertDialog(
             onDismissRequest = { if (!isRecoveringOrphans) viewModel.dismissOrphanScanPreview() },
             containerColor = MaterialTheme.colorScheme.surface,
             shape = MaterialTheme.shapes.large,
-            title = { Text("Vista previa · Huérfanos en Drive", style = MaterialTheme.typography.titleLarge) },
+            title = { Text("Archivos sin factura", style = MaterialTheme.typography.titleLarge) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
-                    Text(
-                        text = "Archivos revisados en Drive: ${orphanPreview.scannedDriveFiles}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = "Protegidos (activos u otra organización): ${orphanPreview.protectedCount}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ext.statusCorrect,
-                    )
-                    Text(
-                        text = "Huérfanos verificados de MATHERRAM: ${orphanPreview.orphansFound} (${orphanPreview.dbOrphansFound} en BD · ${orphanPreview.driveOrphansFound} en Drive)",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = ext.statusIncident,
-                    )
-                    if (orphanPreview.orphanNames.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                ) {
                         Text(
-                            text = orphanPreview.orphanNames.take(6).joinToString("\n") { "• $it" },
-                            style = MaterialTheme.typography.labelSmall,
+                            text = if (orphanPreview.orphansFound > 0) {
+                                "${orphanPreview.orphansFound} archivo(s) listo(s) para eliminar"
+                            } else {
+                                "No hay archivos sin factura listos para eliminar."
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (orphanPreview.orphansFound > 0) ext.brandRed else MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Los archivos ligados a facturas o recepciones activas se conservarán intactos.",
+                            style = MaterialTheme.typography.bodySmall,
                             color = ext.textSecondary,
                         )
-                    }
-                    if (orphanPreview.manualReviewCount > 0) {
-                        HorizontalDivider(color = ext.divider)
-                        Text(
-                            text = "Pendientes de revisión manual (sin propiedad verificable o compartidos): ${orphanPreview.manualReviewCount}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ext.statusReview,
-                        )
-                        if (orphanPreview.manualReviewNames.isNotEmpty()) {
-                            Text(
-                                text = orphanPreview.manualReviewNames.take(6).joinToString("\n") { "• $it" },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ext.textSecondary,
-                            )
-                        }
-                    }
-                    if (orphanPreview.orphansFound > 0) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .minimumInteractiveComponentSize()
-                                .clickable(enabled = !isRecoveringOrphans) {
-                                    confirmOrphanDelete = !confirmOrphanDelete
+                        if (cleanOrphanNames.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .clip(MaterialTheme.shapes.small)
+                                    .clickable { showOrphanList = !showOrphanList }
+                                    .padding(vertical = MatherramSpacing.xs),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "Ver archivos (${cleanOrphanNames.size})",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Icon(
+                                    imageVector = if (showOrphanList) MatherramIcons.ExpandLess else MatherramIcons.ExpandMore,
+                                    contentDescription = if (showOrphanList) "Ocultar archivos" else "Mostrar archivos",
+                                    tint = ext.textSecondary,
+                                )
+                            }
+                            AnimatedVisibility(visible = showOrphanList) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(ext.surfaceSubtle)
+                                        .padding(MatherramSpacing.sm),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    cleanOrphanNames.take(12).forEach { fileName ->
+                                        Text(
+                                            text = "• $fileName",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                    if (cleanOrphanNames.size > 12) {
+                                        Text(
+                                            text = "… y ${cleanOrphanNames.size - 12} más",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ext.textSecondary,
+                                        )
+                                    }
                                 }
-                                .padding(vertical = MatherramSpacing.xs),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(
-                                checked = confirmOrphanDelete,
-                                onCheckedChange = if (!isRecoveringOrphans) {
-                                    { confirmOrphanDelete = it }
-                                } else null,
-                                modifier = Modifier.testTag("orphan_delete_confirm_checkbox"),
-                            )
-                            Text(
-                                text = "Confirmo eliminar permanentemente ${orphanPreview.orphansFound} huérfano(s) verificado(s) y reverificar referencias antes de borrar.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
+                            }
                         }
-                    } else {
-                        Text(
-                            text = "No se eliminarán archivos automáticamente. Los pendientes requieren revisión manual.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ext.textSecondary,
-                        )
+                        if (orphanPreview.manualReviewCount > 0) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.small)
+                                    .background(ext.statusReviewSurface)
+                                    .padding(MatherramSpacing.sm),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "${orphanPreview.manualReviewCount} archivo(s) requieren revisión",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ext.statusReview,
+                                )
+                                Text(
+                                    text = "No se pudo confirmar si pertenecen a MATHERRAM, por lo que no se eliminarán automáticamente.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ext.textSecondary,
+                                )
+                                cleanManualNames.take(6).forEach { itemName ->
+                                    Text(
+                                        text = "• $itemName",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+                        if (orphanPreview.orphansFound > 0) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .clickable(enabled = !isRecoveringOrphans) {
+                                        confirmOrphanDelete = !confirmOrphanDelete
+                                    }
+                                    .padding(vertical = MatherramSpacing.xs),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = confirmOrphanDelete,
+                                    onCheckedChange = if (!isRecoveringOrphans) {
+                                        { confirmOrphanDelete = it }
+                                    } else null,
+                                    modifier = Modifier.testTag("orphan_delete_confirm_checkbox"),
+                                )
+                                Text(
+                                    text = "Confirmo eliminar ${orphanPreview.orphansFound} archivo(s) sin factura",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
                     }
-                }
             },
             confirmButton = {
                 TextButton(
@@ -1722,8 +1811,12 @@ fun AccountTeamScreen(
                     modifier = Modifier.testTag("confirm_recover_orphans_button"),
                 ) {
                     Text(
-                        text = if (isRecoveringOrphans) "Eliminando…" else "Eliminar huérfanos",
-                        color = ext.statusIncident,
+                        text = when {
+                            isRecoveringOrphans -> "Eliminando…"
+                            orphanPreview.orphansFound > 0 -> "Eliminar ${orphanPreview.orphansFound} archivo(s)"
+                            else -> "Eliminar"
+                        },
+                        color = if (isOnline && !isRecoveringOrphans && orphanPreview.orphansFound > 0 && confirmOrphanDelete) ext.statusIncident else ext.textTertiary,
                     )
                 }
             },
@@ -1731,61 +1824,183 @@ fun AccountTeamScreen(
                 TextButton(
                     enabled = !isRecoveringOrphans,
                     onClick = { viewModel.dismissOrphanScanPreview() },
-                ) { Text("Cerrar") }
+                ) { Text("Cancelar") }
             },
         )
     }
 
     val folderPreview = emptyFolderScanPreview
     if (folderPreview != null) {
-        var confirmEmptyFolderDelete by remember(folderPreview) { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { if (!isCleaningEmptyFolders) viewModel.dismissEmptyFolderScanPreview() },
-            containerColor = MaterialTheme.colorScheme.surface,
-            shape = MaterialTheme.shapes.large,
-            title = { Text("Vista previa · Carpetas vacías en Drive", style = MaterialTheme.typography.titleLarge) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
-                    Text(
-                        text = "Subcarpetas revisadas en Drive: ${folderPreview.scannedFolders}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurface,
+        EmptyDriveFoldersPreviewDialog(
+            folderPreview = folderPreview,
+            isOnline = isOnline,
+            isCleaningEmptyFolders = isCleaningEmptyFolders,
+            onConfirmDelete = { confirmed ->
+                viewModel.executeEmptyFolderCleanup(confirmedByAdmin = confirmed)
+            },
+            onDismiss = { viewModel.dismissEmptyFolderScanPreview() },
+        )
+    }
+}
+
+@Composable
+internal fun EmptyDriveFoldersPreviewDialog(
+    folderPreview: com.example.data.remote.EmptyFolderCleanupResult,
+    isOnline: Boolean,
+    isCleaningEmptyFolders: Boolean,
+    onConfirmDelete: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val ext = MatherramTheme.colors
+    var confirmEmptyFolderDelete by remember(folderPreview) { mutableStateOf(false) }
+    var showCleanableFolders by remember(folderPreview) { mutableStateOf(false) }
+    val cleanableFolderNames = remember(folderPreview.emptyFolderItems, folderPreview.emptyFolderPaths) {
+        val fromItems = folderPreview.emptyFolderItems
+            .map { formatFriendlyDriveFolderName(it.name.ifBlank { it.path }) }
+            .filter { it.isNotBlank() }
+        if (fromItems.isNotEmpty()) {
+            fromItems
+        } else {
+            folderPreview.emptyFolderPaths
+                .map { formatFriendlyDriveFolderName(it) }
+                .filter { it.isNotBlank() }
+        }
+    }
+    val manualReviewDisplayItems = remember(folderPreview.manualReviewItems, folderPreview.manualReviewPaths) {
+        if (folderPreview.manualReviewItems.isNotEmpty()) {
+            folderPreview.manualReviewItems.map { item ->
+                formatFriendlyDriveFolderName(item.name.ifBlank { item.path }) to
+                    sanitizeTechnicalErrorText(
+                        item.reason.ifBlank { "No se pudo comprobar que esta carpeta pertenece a MATHERRAM." },
+                        "No se pudo comprobar que esta carpeta pertenece a MATHERRAM.",
                     )
+            }
+        } else {
+            folderPreview.manualReviewPaths.map { rawPath ->
+                formatFriendlyDriveFolderName(rawPath) to
+                    "No se pudo comprobar que esta carpeta pertenece a MATHERRAM."
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!isCleaningEmptyFolders) onDismiss() },
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        title = { Text("Carpetas vacías", style = MaterialTheme.typography.titleLarge) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+            ) {
                     Text(
-                        text = "Con archivos, subcarpetas o papelera (conservadas): ${folderPreview.occupiedOrTrashedCount}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ext.statusCorrect,
-                    )
-                    Text(
-                        text = "Protegidas (raíz MATHERRAM, principales u otra organización): ${folderPreview.protectedCount}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ext.statusCorrect,
-                    )
-                    Text(
-                        text = "Carpetas vacías verificadas de MATHERRAM: ${folderPreview.emptyFoldersFound}",
+                        text = if (folderPreview.emptyFoldersFound > 0) {
+                            "${folderPreview.emptyFoldersFound} carpeta(s) lista(s) para eliminar"
+                        } else {
+                            "No hay carpetas vacías listas para eliminar."
+                        },
                         style = MaterialTheme.typography.titleSmall,
-                        color = ext.statusIncident,
+                        color = if (folderPreview.emptyFoldersFound > 0) ext.brandRed else MaterialTheme.colorScheme.onSurface,
                     )
-                    if (folderPreview.emptyFolderPaths.isNotEmpty()) {
+                    Text(
+                        text = if (folderPreview.emptyFoldersFound > 0) {
+                            "Se conservarán las carpetas que contienen archivos."
+                        } else {
+                            "Las carpetas principales y las que tienen archivos se conservarán."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary,
+                    )
+                    if (folderPreview.recoveredOwnershipCount > 0) {
                         Text(
-                            text = folderPreview.emptyFolderPaths.take(6).joinToString("\n") { "• $it" },
+                            text = "Se identificaron ${folderPreview.recoveredOwnershipCount} carpeta(s) de MATHERRAM automáticamente.",
                             style = MaterialTheme.typography.labelSmall,
-                            color = ext.textSecondary,
+                            color = ext.statusCorrect,
                         )
                     }
-                    if (folderPreview.manualReviewCount > 0) {
-                        HorizontalDivider(color = ext.divider)
-                        Text(
-                            text = "Pendientes de revisión (concurrencia, escritura reciente, compartidas o sin propiedad): ${folderPreview.manualReviewCount}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = ext.statusReview,
-                        )
-                        if (folderPreview.manualReviewPaths.isNotEmpty()) {
+                    if (cleanableFolderNames.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .clip(MaterialTheme.shapes.small)
+                                .clickable { showCleanableFolders = !showCleanableFolders }
+                                .testTag("empty_folders_toggle_list")
+                                .padding(vertical = MatherramSpacing.xs),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
                             Text(
-                                text = folderPreview.manualReviewPaths.take(6).joinToString("\n") { "• $it" },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ext.textSecondary,
+                                text = "Ver carpetas (${cleanableFolderNames.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
+                            Icon(
+                                imageVector = if (showCleanableFolders) MatherramIcons.ExpandLess else MatherramIcons.ExpandMore,
+                                contentDescription = if (showCleanableFolders) "Ocultar carpetas" else "Mostrar carpetas",
+                                tint = ext.textSecondary,
+                            )
+                        }
+                        AnimatedVisibility(visible = showCleanableFolders) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.small)
+                                    .background(ext.surfaceSubtle)
+                                    .padding(MatherramSpacing.sm),
+                                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                            ) {
+                                cleanableFolderNames.forEach { folderName ->
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                                    ) {
+                                        Icon(
+                                            imageVector = MatherramIcons.FolderOpen,
+                                            contentDescription = null,
+                                            tint = ext.textSecondary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = folderName,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (folderPreview.manualReviewCount > 0) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
+                                .background(ext.statusReviewSurface)
+                                .padding(MatherramSpacing.sm)
+                                .testTag("empty_folders_manual_review_card"),
+                            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                        ) {
+                            Text(
+                                text = "${folderPreview.manualReviewCount} carpeta(s) requieren revisión",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ext.statusReview,
+                            )
+                            manualReviewDisplayItems.forEach { (folderName, reason) ->
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "• $folderName",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = reason,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ext.textSecondary,
+                                    )
+                                }
+                            }
                         }
                     }
                     if (folderPreview.emptyFoldersFound > 0) {
@@ -1807,40 +2022,37 @@ fun AccountTeamScreen(
                                 modifier = Modifier.testTag("empty_folder_delete_confirm_checkbox"),
                             )
                             Text(
-                                text = "Confirmo eliminar de abajo hacia arriba ${folderPreview.emptyFoldersFound} carpeta(s) vacía(s) tras reverificar contenido y papelera en Drive.",
-                                style = MaterialTheme.typography.labelSmall,
+                                text = "Confirmo eliminar ${folderPreview.emptyFoldersFound} carpeta(s) vacía(s)",
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                         }
-                    } else {
-                        Text(
-                            text = "No se eliminarán carpetas automáticamente. Las carpetas principales siempre se conservan.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = ext.textSecondary,
-                        )
                     }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = isOnline && !isCleaningEmptyFolders && folderPreview.emptyFoldersFound > 0 && confirmEmptyFolderDelete,
-                    onClick = { viewModel.executeEmptyFolderCleanup(confirmedByAdmin = confirmEmptyFolderDelete) },
-                    modifier = Modifier.testTag("confirm_recover_empty_folders_button"),
-                ) {
-                    Text(
-                        text = if (isCleaningEmptyFolders) "Limpiando…" else "Eliminar carpetas vacías",
-                        color = ext.statusIncident,
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    enabled = !isCleaningEmptyFolders,
-                    onClick = { viewModel.dismissEmptyFolderScanPreview() },
-                ) { Text("Cerrar") }
-            },
-        )
-    }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = isOnline && !isCleaningEmptyFolders && folderPreview.emptyFoldersFound > 0 && confirmEmptyFolderDelete,
+                onClick = { onConfirmDelete(confirmEmptyFolderDelete) },
+                modifier = Modifier.testTag("confirm_recover_empty_folders_button"),
+            ) {
+                Text(
+                    text = when {
+                        isCleaningEmptyFolders -> "Eliminando…"
+                        folderPreview.emptyFoldersFound > 0 -> "Eliminar ${folderPreview.emptyFoldersFound} carpeta(s)"
+                        else -> "Eliminar"
+                    },
+                    color = if (isOnline && !isCleaningEmptyFolders && folderPreview.emptyFoldersFound > 0 && confirmEmptyFolderDelete) ext.statusIncident else ext.textTertiary,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !isCleaningEmptyFolders,
+                onClick = onDismiss,
+            ) { Text("Cancelar") }
+        },
+    )
 }
 
 @Composable

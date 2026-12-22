@@ -84,7 +84,7 @@ data class LocalStorageStats(
 
 data class SystemHealthUiState(
     val isLoading: Boolean = false,
-    val backendModeLabel: String = "Supabase + Google Drive",
+    val backendModeLabel: String = "Nube + Google Drive",
     val isSupabaseConfigured: Boolean = false,
     val isDriveConfigured: Boolean = false,
     val isServerPaused: Boolean = false,

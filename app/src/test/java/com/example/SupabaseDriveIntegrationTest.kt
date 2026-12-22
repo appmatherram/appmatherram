@@ -248,7 +248,7 @@ class SupabaseDriveIntegrationTest {
             """{"code":429,"error_code":"over_email_send_rate_limit","msg":"email rate limit exceeded"}""",
         )
         assertTrue(emailRateLimit.isRateLimited)
-        assertTrue(emailRateLimit.message.contains("Confirm email"))
+        assertTrue(emailRateLimit.message.contains("límite temporal"))
 
         val duplicateUser = SupabaseHttpClient.mapHttpError(
             422,
@@ -260,7 +260,7 @@ class SupabaseDriveIntegrationTest {
             400,
             """{"code":400,"error_code":"email_provider_disabled","msg":"Email signups are disabled"}""",
         )
-        assertTrue(providerDisabled.message.contains("Enable Email provider"))
+        assertTrue(providerDisabled.message.contains("deshabilitado temporalmente"))
     }
 
     @Test

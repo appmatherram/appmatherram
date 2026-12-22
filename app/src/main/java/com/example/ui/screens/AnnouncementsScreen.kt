@@ -230,7 +230,7 @@ fun AnnouncementsScreen(
                 horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
             ) {
                 Text(
-                    text = "Modo local activo: falta aplicar la migración 202612220001 en Supabase para sincronizar comunicados en la nube.",
+                    text = "Trabajando con la información guardada en este equipo. Se sincronizará cuando el servicio en la nube esté disponible.",
                     style = MaterialTheme.typography.bodySmall,
                     color = ext.statusReview,
                 )

@@ -34,6 +34,23 @@ data class BackupExportResult(
     val byteSize: Long,
 )
 
+data class FolderCleanupItem(
+    val id: String = "",
+    val name: String = "",
+    val reason: String = "",
+    val path: String = "",
+)
+
+fun formatFriendlyDriveFolderName(rawPathOrName: String): String {
+    val leaf = rawPathOrName.trim().substringAfterLast('/').trim()
+    if (leaf.isBlank()) return "Carpeta"
+    return leaf
+        .replace(Regex("_(inv|tsk|rec)_[0-9a-zA-Z_-]+$"), "")
+        .replace(Regex("_[0-9a-fA-F]{12,}$"), "")
+        .trim()
+        .ifBlank { leaf }
+}
+
 data class DeleteReceptionResult(
     val invoiceId: String,
     val folio: String,
@@ -58,6 +75,8 @@ data class DeleteReceptionResult(
     val folderErrors: List<String> = emptyList(),
     val deletedFolderPaths: List<String> = emptyList(),
     val manualReviewFolderPaths: List<String> = emptyList(),
+    val deletedFolderItems: List<FolderCleanupItem> = emptyList(),
+    val manualReviewFolderItems: List<FolderCleanupItem> = emptyList(),
 )
 
 data class OrphanRecoveryResult(
@@ -96,6 +115,10 @@ data class EmptyFolderCleanupResult(
     val pendingFolderCount: Int = 0,
     val folderErrors: List<String> = emptyList(),
     val deletedFolderPaths: List<String> = emptyList(),
+    val emptyFolderItems: List<FolderCleanupItem> = emptyList(),
+    val manualReviewItems: List<FolderCleanupItem> = emptyList(),
+    val deletedFolderItems: List<FolderCleanupItem> = emptyList(),
+    val recoveredOwnershipCount: Int = 0,
 )
 
 data class ServerDriveDeletionItem(
@@ -123,6 +146,8 @@ data class RetryDriveDeletionsResult(
     val folderErrors: List<String> = emptyList(),
     val deletedFolderPaths: List<String> = emptyList(),
     val manualReviewFolderPaths: List<String> = emptyList(),
+    val deletedFolderItems: List<FolderCleanupItem> = emptyList(),
+    val manualReviewFolderItems: List<FolderCleanupItem> = emptyList(),
 )
 
 class GoogleDriveEdgeClient(
@@ -380,6 +405,15 @@ class GoogleDriveEdgeClient(
         val manualReviewFolderPaths = if (manualFoldersArr != null) {
             List(manualFoldersArr.length()) { idx -> manualFoldersArr.optString(idx, "") }.filter { it.isNotBlank() }
         } else emptyList()
+        val deletedFolderItems = parseFolderCleanupItems(
+            arr = json.optJSONArray("deletedFolderItems"),
+            fallbackPaths = deletedFolderPaths,
+        )
+        val manualReviewFolderItems = parseFolderCleanupItems(
+            arr = json.optJSONArray("manualReviewFolderItems") ?: json.optJSONArray("manualReviewItems"),
+            fallbackPaths = manualReviewFolderPaths,
+            defaultReason = "Requiere revisión del administrador.",
+        )
         val pendingCount = json.optInt("pendingQueueCount", 0)
         val defaultComplete = unlinked.isEmpty() && pendingCount == 0 && errors.isEmpty()
         return DeleteReceptionResult(
@@ -406,6 +440,8 @@ class GoogleDriveEdgeClient(
             folderErrors = folderErrors,
             deletedFolderPaths = deletedFolderPaths,
             manualReviewFolderPaths = manualReviewFolderPaths,
+            deletedFolderItems = deletedFolderItems,
+            manualReviewFolderItems = manualReviewFolderItems,
         )
     }
 
@@ -503,6 +539,9 @@ class GoogleDriveEdgeClient(
             val arr = json.optJSONArray(key) ?: return emptyList()
             return List(arr.length()) { idx -> arr.optString(idx, "") }.filter { it.isNotBlank() }
         }
+        val emptyPaths = parseStringArray("emptyFolderPaths")
+        val manualPaths = parseStringArray("manualReviewPaths")
+        val deletedPaths = parseStringArray("deletedFolderPaths")
         EmptyFolderCleanupResult(
             dryRun = json.optBoolean("dryRun", dryRun),
             confirmDelete = json.optBoolean("confirmDelete", !dryRun && confirmDelete),
@@ -512,14 +551,22 @@ class GoogleDriveEdgeClient(
             occupiedOrTrashedCount = json.optInt("occupiedOrTrashedCount", 0),
             protectedCount = json.optInt("protectedCount", 0),
             manualReviewCount = json.optInt("manualReviewCount", 0),
-            manualReviewPaths = parseStringArray("manualReviewPaths"),
-            emptyFolderPaths = parseStringArray("emptyFolderPaths"),
+            manualReviewPaths = manualPaths,
+            emptyFolderPaths = emptyPaths,
             foldersDeleted = json.optInt("foldersDeleted", 0),
             pendingFolderDeletions = json.optInt("pendingFolderDeletions", 0),
             foldersSkipped = json.optInt("foldersSkipped", 0),
             pendingFolderCount = json.optInt("pendingFolderCount", 0),
             folderErrors = parseStringArray("folderErrors"),
-            deletedFolderPaths = parseStringArray("deletedFolderPaths"),
+            deletedFolderPaths = deletedPaths,
+            emptyFolderItems = parseFolderCleanupItems(json.optJSONArray("emptyFolderItems"), emptyPaths),
+            manualReviewItems = parseFolderCleanupItems(
+                json.optJSONArray("manualReviewItems"),
+                manualPaths,
+                defaultReason = "No se pudo comprobar que esta carpeta pertenece a MATHERRAM.",
+            ),
+            deletedFolderItems = parseFolderCleanupItems(json.optJSONArray("deletedFolderItems"), deletedPaths),
+            recoveredOwnershipCount = json.optInt("recoveredOwnershipCount", 0),
         )
     }
 
@@ -582,6 +629,15 @@ class GoogleDriveEdgeClient(
         val manualReviewFolderPaths = if (manualFoldersArr != null) {
             List(manualFoldersArr.length()) { idx -> manualFoldersArr.optString(idx, "") }.filter { it.isNotBlank() }
         } else emptyList()
+        val deletedFolderItems = parseFolderCleanupItems(
+            json.optJSONArray("deletedFolderItems"),
+            deletedFolderPaths,
+        )
+        val manualReviewFolderItems = parseFolderCleanupItems(
+            json.optJSONArray("manualReviewFolderItems") ?: json.optJSONArray("manualReviewItems"),
+            manualReviewFolderPaths,
+            defaultReason = "Requiere revisión del administrador.",
+        )
         RetryDriveDeletionsResult(
             processed = json.optInt("processed", 0),
             driveFilesDeleted = json.optInt("driveFilesDeleted", 0),
@@ -596,6 +652,8 @@ class GoogleDriveEdgeClient(
             folderErrors = folderErrors,
             deletedFolderPaths = deletedFolderPaths,
             manualReviewFolderPaths = manualReviewFolderPaths,
+            deletedFolderItems = deletedFolderItems,
+            manualReviewFolderItems = manualReviewFolderItems,
         )
     }
 
@@ -607,6 +665,43 @@ class GoogleDriveEdgeClient(
         ).decodeToString()
         val json = JSONObject(raw)
         parseServerQueueItems(json.optJSONArray("items"))
+    }
+
+    private fun parseFolderCleanupItems(
+        arr: JSONArray?,
+        fallbackPaths: List<String>,
+        defaultReason: String = "",
+    ): List<FolderCleanupItem> {
+        if (arr != null && arr.length() > 0) {
+            return List(arr.length()) { idx ->
+                val obj = arr.optJSONObject(idx)
+                if (obj != null) {
+                    val path = obj.optString("path", "")
+                    val rawName = obj.optString("name", "")
+                    val friendly = rawName.ifBlank { formatFriendlyDriveFolderName(path) }
+                    FolderCleanupItem(
+                        id = obj.optString("id", obj.optString("driveFolderId", "")),
+                        name = friendly,
+                        reason = obj.optString("reason", defaultReason),
+                        path = path,
+                    )
+                } else {
+                    val raw = arr.optString(idx, "")
+                    FolderCleanupItem(
+                        name = formatFriendlyDriveFolderName(raw),
+                        reason = defaultReason,
+                        path = raw,
+                    )
+                }
+            }.filter { it.name.isNotBlank() || it.path.isNotBlank() }
+        }
+        return fallbackPaths.map { path ->
+            FolderCleanupItem(
+                name = formatFriendlyDriveFolderName(path),
+                reason = defaultReason,
+                path = path,
+            )
+        }
     }
 
     private fun parseServerQueueItems(arr: JSONArray?): List<ServerDriveDeletionItem> {

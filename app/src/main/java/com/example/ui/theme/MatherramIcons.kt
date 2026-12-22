@@ -2299,6 +2299,53 @@ object MatherramIcons {
         }
     }
 
+    val ExpandLess: ImageVector by lazy {
+        icon("ExpandLess") {
+            moveTo(12f, 8f)
+            lineTo(6f, 14f)
+            lineTo(7.41f, 15.41f)
+            lineTo(12f, 10.83f)
+            lineTo(16.59f, 15.41f)
+            lineTo(18f, 14f)
+            close()
+        }
+    }
+
+    val ExpandMore: ImageVector by lazy {
+        icon("ExpandMore") {
+            moveTo(16.59f, 8.59f)
+            lineTo(12f, 13.17f)
+            lineTo(7.41f, 8.59f)
+            lineTo(6f, 10f)
+            lineTo(12f, 16f)
+            lineTo(18f, 10f)
+            close()
+        }
+    }
+
+    val FolderOpen: ImageVector by lazy {
+        icon("FolderOpen") {
+            moveTo(20f, 6f)
+            horizontalLineTo(12f)
+            lineTo(10f, 4f)
+            horizontalLineTo(4f)
+            curveTo(2.9f, 4f, 2.01f, 4.9f, 2.01f, 6f)
+            lineTo(2f, 18f)
+            curveTo(2f, 19.1f, 2.9f, 20f, 4f, 20f)
+            horizontalLineTo(20f)
+            curveTo(21.1f, 20f, 22f, 19.1f, 22f, 18f)
+            verticalLineTo(8f)
+            curveTo(22f, 6.9f, 21.1f, 6f, 20f, 6f)
+            close()
+            moveTo(20f, 18f)
+            horizontalLineTo(4f)
+            verticalLineTo(8f)
+            horizontalLineTo(20f)
+            verticalLineTo(18f)
+            close()
+        }
+    }
+
     val WarningAmber: ImageVector by lazy {
         icon("WarningAmber") {
             moveTo(12f, 5.99f)

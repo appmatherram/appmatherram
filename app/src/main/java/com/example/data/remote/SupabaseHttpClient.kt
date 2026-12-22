@@ -393,11 +393,11 @@ class SupabaseHttpClient private constructor(
         if (access.isBlank() && userId.isNotBlank()) {
             throw SupabaseException(
                 httpStatus = 403,
-                message = "Supabase Auth requiere confirmación de correo. Desactiva 'Confirm email' en Authentication -> Providers -> Email.",
+                message = "La cuenta requiere confirmación previa del administrador para iniciar sesión.",
             )
         }
         if (access.isBlank() || userId.isBlank()) {
-            throw SupabaseException(500, "Respuesta de autenticación incompleta del servidor.")
+            throw SupabaseException(500, "Respuesta de inicio de sesión incompleta. Intenta nuevamente.")
         }
         return SupabaseAuthSession(
             userId = userId,
@@ -410,7 +410,7 @@ class SupabaseHttpClient private constructor(
 
     private fun ensureConfigured() {
         if (baseUrlOverride == null && !SupabaseConfig.isConfigured) {
-            throw SupabaseException(0, "Supabase no está configurado todavía en este compilado.")
+            throw SupabaseException(0, "La conexión con la nube aún no está lista en este equipo.")
         }
     }
 
@@ -471,7 +471,7 @@ class SupabaseHttpClient private constructor(
                     rawErr.contains("email rate limit", ignoreCase = true)
                 when {
                     isEmailRateLimit ->
-                        "Supabase alcanzó el límite de correos de confirmación (2/hora). Desactiva 'Confirm email' en Authentication -> Providers -> Email o registra el usuario desde Cuenta y equipo (Admin)."
+                        "Se alcanzó el límite temporal de envíos de acceso. Pide al administrador crear o activar la cuenta desde Equipo."
                     rawErr.contains("already registered", ignoreCase = true) ||
                         errCode == "user_already_exists" ->
                         "Este usuario ya está registrado en el sistema."
@@ -479,7 +479,7 @@ class SupabaseHttpClient private constructor(
                         rawErr.contains("Email logins are disabled", ignoreCase = true) ||
                         rawErr.contains("Email signups are disabled", ignoreCase = true) ||
                         errCode == "signup_disabled" ->
-                        "El proveedor Email está desactivado en Supabase Auth. Activa 'Enable Email provider' (y mantén apagado 'Confirm email') en Authentication -> Sign In / Providers -> Email."
+                        "El acceso por usuario está deshabilitado temporalmente. Consulta al administrador."
                     else -> rawErr
                 }
             }.getOrDefault("").ifBlank {
@@ -490,7 +490,7 @@ class SupabaseHttpClient private constructor(
             return when (statusCode) {
                 540, 503 -> SupabaseException(
                     httpStatus = statusCode,
-                    message = "El servidor estuvo inactivo y se encuentra en pausa temporal (Supabase Free). Reactívalo o intenta en unos segundos.",
+                    message = "El servicio estuvo en reposo temporal. Intenta de nuevo en unos segundos.",
                     isServerPaused = true,
                 )
                 429 -> SupabaseException(
@@ -514,15 +514,15 @@ class SupabaseHttpClient private constructor(
                 404 -> SupabaseException(
                     httpStatus = statusCode,
                     message = if (isSchemaMissing) {
-                        "Falta desplegar en Supabase la migración '202612220001_tasks_announcements_and_drive_protection.sql' para sincronizar en la nube."
+                        "Trabajando en modo local mientras se sincroniza la información de tareas y comunicados."
                     } else {
-                        extractedMsg.ifBlank { "Servicio o función no encontrada en Supabase (404). Verifica el despliegue de Edge Functions." }
+                        extractedMsg.ifBlank { "El servicio no está disponible temporalmente. Intenta de nuevo en unos momentos." }
                     },
                     isSchemaMissing = isSchemaMissing,
                 )
                 else -> SupabaseException(
                     httpStatus = statusCode,
-                    message = extractedMsg.ifBlank { "Error del servidor ($statusCode)." },
+                    message = extractedMsg.ifBlank { "No se pudo completar la operación en el servidor." },
                     isSchemaMissing = isSchemaMissing,
                 )
             }

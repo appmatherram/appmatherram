@@ -53,6 +53,7 @@ import com.example.domain.model.ItemCountStatus
 import com.example.domain.model.ReceptionCalculator
 import com.example.domain.model.UserAccount
 import com.example.domain.model.UserRole
+import com.example.security.sanitizeTechnicalErrorText
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.HairlineSection
@@ -511,19 +512,23 @@ fun ReceptionClosureScreen(
                                 MatherramIndeterminateProgressBar()
                             }
                             Text(
-                                text = "Elimina este folio en transacción segura, conserva auditoría y borra archivos de Drive no compartidos.",
+                                text = "Elimina este folio y sus archivos propios en Google Drive, conservando el historial de auditoría.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ext.textSecondary,
                             )
                             if (queuedOpForInvoice != null) {
+                                val cleanQueuedError = queuedOpForInvoice.lastError
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?.let { " · ${sanitizeTechnicalErrorText(it, "Pendiente por enviar.")}" }
+                                    .orEmpty()
                                 Text(
-                                    text = "En cola persistente (intentos: ${queuedOpForInvoice.retryCount})${queuedOpForInvoice.lastError?.let { " · $it" } ?: ""}",
+                                    text = "Pendiente por enviar (intentos: ${queuedOpForInvoice.retryCount})$cleanQueuedError",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = ext.statusReview,
                                 )
                             } else if (hasPendingRetries && !lastDeletionError.isNullOrBlank()) {
                                 Text(
-                                    text = "Cola Drive pendiente: $lastDeletionError",
+                                    text = "Pendiente en Drive: ${sanitizeTechnicalErrorText(lastDeletionError, "Algunos archivos o carpetas quedaron pendientes.")}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = ext.statusIncident,
                                 )
@@ -743,7 +748,7 @@ fun ReceptionClosureScreen(
                     )
                     if (!isOnline) {
                         Text(
-                            text = "Sin conexión: la solicitud quedará en cola persistente para ejecutarse automáticamente al recuperar red.",
+                            text = "Sin conexión: se guardará en este equipo para enviarse automáticamente al volver internet.",
                             style = MaterialTheme.typography.labelSmall,
                             color = ext.statusReview,
                         )
