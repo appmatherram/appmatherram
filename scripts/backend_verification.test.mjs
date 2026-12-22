@@ -1745,8 +1745,416 @@ test("Tasks & Announcements simulation enforces permission isolation, multi-assi
   assert.throws(() => editAnnouncement("ann_read", "Cambio silencioso"), /IMMUTABLE_ONCE_READ/);
 });
 
+test("Migration 202612220001 preserves fn_is_drive_file_referenced(p_drive_row_id, p_drive_file_id) contract (no 42P13), fixes audit_logs columns, and keeps 202612210001/202612210002 untouched", () => {
+  const mig0006 = fs.readFileSync("supabase/migrations/202612200001_safe_deletion_and_drive_queue.sql", "utf8");
+  const mig0007 = fs.readFileSync("supabase/migrations/202612200002_orphan_drive_recovery_and_strict_linking.sql", "utf8");
+  const mig0008 = fs.readFileSync("supabase/migrations/202612210001_empty_drive_folder_cleanup.sql", "utf8");
+  const mig0009 = fs.readFileSync("supabase/migrations/202612210002_folder_cleanup_concurrency_guard.sql", "utf8");
+  const mig0010 = fs.readFileSync("supabase/migrations/202612220001_tasks_announcements_and_drive_protection.sql", "utf8");
 
+  // 1. Exact parameter signature preservation (prevents PostgreSQL 42P13 error)
+  const extractHeader = (sql, fnName) => {
+    const re = new RegExp(`CREATE\\s+OR\\s+REPLACE\\s+FUNCTION\\s+public\\.${fnName}\\s*\\(([\\s\\S]*?)\\)\\s*RETURNS`, "i");
+    const m = sql.match(re);
+    assert.ok(m, `Function public.${fnName} header not found`);
+    return m[1].replace(/\s+/g, " ").trim();
+  };
 
+  const prevRefHeader = extractHeader(mig0007, "fn_is_drive_file_referenced");
+  const newRefHeader = extractHeader(mig0010, "fn_is_drive_file_referenced");
+  assert.equal(newRefHeader, prevRefHeader,
+    "fn_is_drive_file_referenced must preserve exact parameter names & defaults (p_drive_row_id, p_drive_file_id)");
 
+  const prevOrphanHeader = extractHeader(mig0007, "fn_classify_and_recover_orphans");
+  const newOrphanHeader = extractHeader(mig0010, "fn_classify_and_recover_orphans");
+  assert.equal(newOrphanHeader, prevOrphanHeader,
+    "fn_classify_and_recover_orphans must preserve exact parameter names & defaults");
 
+  const prevFolderHeader = extractHeader(mig0008, "fn_is_protected_matherram_folder_path");
+  const newFolderHeader = extractHeader(mig0010, "fn_is_protected_matherram_folder_path");
+  assert.equal(newFolderHeader, prevFolderHeader,
+    "fn_is_protected_matherram_folder_path must preserve exact parameter name");
 
+  // 2. Preserves all prior protected tables + adds task_evidences in both v_row_id & v_file_id branches
+  const refBody = extractFunctionBody(mig0010, "fn_is_drive_file_referenced");
+  for (const needle of [
+    "public.invoices i",
+    "public.invoice_documents d",
+    "public.evidence_photos e",
+    "public.task_evidences te",
+    "public.backup_manifests b",
+    "public.incidents inc",
+    "public.reception_allocations ra",
+    "public.drive_files df",
+    "te2.sha256_hash = df.sha256_hash",
+  ]) {
+    assert.ok(refBody.includes(needle), `fn_is_drive_file_referenced must check ${needle}`);
+  }
+
+  // 3. Separate org-scoped helper exists with distinct name, service_role grants, and callers
+  assert.ok(mig0010.includes("CREATE OR REPLACE FUNCTION public.fn_is_org_drive_file_referenced("));
+  assert.ok(mig0010.includes("REVOKE ALL ON FUNCTION public.fn_is_org_drive_file_referenced(TEXT, TEXT) FROM PUBLIC, anon, authenticated;"));
+  assert.ok(mig0010.includes("GRANT EXECUTE ON FUNCTION public.fn_is_org_drive_file_referenced(TEXT, TEXT) TO service_role;"));
+  const orphanBody = extractFunctionBody(mig0010, "fn_classify_and_recover_orphans");
+  assert.ok(orphanBody.includes("public.fn_is_drive_file_referenced("));
+  assert.ok(orphanBody.includes("public.fn_is_org_drive_file_referenced("));
+
+  // 4. All existing consumers across 202612200001 / 202612200002 / 202612210001 remain 2-arg compatible
+  for (const [label, sql] of [["0006", mig0006], ["0007", mig0007], ["0008", mig0008]]) {
+    const calls = [...sql.matchAll(/fn_is_drive_file_referenced\(([^)]+)\)/g)]
+      .map((m) => m[1].trim())
+      .filter((args) => !/^(TEXT,\s*TEXT|p_drive_row_id)/i.test(args));
+    assert.ok(calls.length > 0, `Expected consumers in ${label}`);
+    for (const args of calls) {
+      assert.equal(args.split(",").length, 2, `Consumer call in ${label} must pass 2 arguments: ${args}`);
+    }
+  }
+
+  // 5. Audit log inserts match actual schema (no non-existent details/performed_by_* columns)
+  const auditInserts = [...mig0010.matchAll(/INSERT INTO public\.audit_logs\s*\(([\s\S]*?)\)/g)];
+  assert.equal(auditInserts.length, 6);
+  for (const m of auditInserts) {
+    assert.ok(!/\bdetails\b|\bperformed_by_uid\b|\bperformed_by_name\b|\bperformed_by_role\b/.test(m[1]),
+      `audit_logs insert must not reference non-existent columns: ${m[1]}`);
+    assert.ok(m[1].includes("actor_uid") && m[1].includes("summary"));
+  }
+
+  // 6. Deployed folder cleanup migrations 202612210001 & 202612210002 must not have any task_evidences alterations injected
+  assert.ok(!mig0008.includes("task_evidences"));
+  assert.ok(!mig0009.includes("task_evidences"));
+  assert.ok(mig0010.includes("NOTIFY pgrst, 'reload schema';"));
+});
+
+test("Drive reference protection covers shared files, cross-organization references, and invoice deletions with task_evidences SHA-256 deduplication", () => {
+  // In-memory simulation mirroring fn_is_drive_file_referenced(rowId, fileId),
+  // fn_is_org_drive_file_referenced(orgId, fileId), fn_classify_and_recover_orphans,
+  // and invoice/reception consumers (fn_delete_unstarted_invoice / fn_delete_reception_complete).
+  const db = {
+    invoices: [
+      {
+        id: "inv_org_a",
+        organization_id: "org_a",
+        folio: "F-100",
+        drive_pdf_file_id: "drv_pdf_a",
+        drive_xml_file_id: "drv_xml_a",
+        storage_pdf_path: "drive://drv_pdf_a/F100.pdf",
+        storage_xml_path: "drive://drv_xml_a/F100.xml",
+        file_sha256: "sha_pdf_a",
+        xml_sha256: "sha_xml_a",
+      },
+      {
+        id: "inv_org_b",
+        organization_id: "org_b",
+        folio: "F-B01",
+        drive_pdf_file_id: "drv_pdf_b",
+        drive_xml_file_id: null,
+        storage_pdf_path: "drive://drv_pdf_b/FB01.pdf",
+        storage_xml_path: null,
+        file_sha256: "sha_pdf_b",
+        xml_sha256: "",
+      },
+    ],
+    invoice_documents: [],
+    evidence_photos: [
+      {
+        id: "evp_a1",
+        photo_id: "ev_a1",
+        invoice_id: "inv_org_a",
+        organization_id: "org_a",
+        drive_file_id: "drv_photo_dedup",
+        storage_path: "drive://drv_photo_dedup/bodega.jpg",
+        thumbnail_storage_path: null,
+        sha256_hash: "sha_shared_bodega_jpg",
+      },
+    ],
+    task_evidences: [
+      // Org A task reuses the exact same deduplicated photo via drive_row_id + sha256_hash
+      {
+        id: "tev_a1",
+        task_id: "tsk_a1",
+        assignment_id: "tsa_a1",
+        organization_id: "org_a",
+        drive_row_id: "drv_photo_dedup",
+        drive_file_id: "gdf_photo_dedup",
+        storage_path: "drive://drv_photo_dedup/bodega.jpg",
+        sha256_hash: "sha_shared_bodega_jpg",
+      },
+      // Org B task references gdf_cross_org_task
+      {
+        id: "tev_b1",
+        task_id: "tsk_b1",
+        assignment_id: "tsa_b1",
+        organization_id: "org_b",
+        drive_row_id: "drv_task_b",
+        drive_file_id: "gdf_cross_org_task",
+        storage_path: "drive://drv_task_b/tarea_b.jpg",
+        sha256_hash: "sha_task_b",
+      },
+    ],
+    backup_manifests: [],
+    incidents: [],
+    reception_allocations: [],
+    drive_files: [
+      {
+        id: "drv_pdf_a",
+        drive_file_id: "gdf_pdf_a",
+        file_name: "F100.pdf",
+        category: "FACTURA_PDF",
+        sha256_hash: "sha_pdf_a",
+        invoice_id: "inv_org_a",
+        task_id: null,
+        organization_id: "org_a",
+        ageMinutes: 120,
+      },
+      {
+        id: "drv_xml_a",
+        drive_file_id: "gdf_xml_a",
+        file_name: "F100.xml",
+        category: "FACTURA_XML",
+        sha256_hash: "sha_xml_a",
+        invoice_id: "inv_org_a",
+        task_id: null,
+        organization_id: "org_a",
+        ageMinutes: 120,
+      },
+      {
+        id: "drv_photo_dedup",
+        drive_file_id: "gdf_photo_dedup",
+        file_name: "bodega.jpg",
+        category: "EVIDENCIA_FOTO",
+        sha256_hash: "sha_shared_bodega_jpg",
+        invoice_id: "inv_org_a",
+        task_id: null,
+        organization_id: "org_a",
+        ageMinutes: 120,
+      },
+      {
+        id: "drv_pdf_b",
+        drive_file_id: "gdf_pdf_b",
+        file_name: "FB01.pdf",
+        category: "FACTURA_PDF",
+        sha256_hash: "sha_pdf_b",
+        invoice_id: "inv_org_b",
+        task_id: null,
+        organization_id: "org_b",
+        ageMinutes: 120,
+      },
+      {
+        id: "drv_task_b",
+        drive_file_id: "gdf_cross_org_task",
+        file_name: "tarea_b.jpg",
+        category: "TAREA_EVIDENCIA",
+        sha256_hash: "sha_task_b",
+        invoice_id: null,
+        task_id: "tsk_b1",
+        organization_id: "org_b",
+        ageMinutes: 120,
+      },
+      {
+        id: "drv_orphan_shared_db",
+        drive_file_id: "gdf_orphan_shared_db",
+        file_name: "compartido_huerfano.pdf",
+        category: "FACTURA_PDF",
+        sha256_hash: "sha_orphan_shared_db",
+        invoice_id: null,
+        task_id: null,
+        organization_id: "org_a",
+        ageMinutes: 120,
+      },
+    ],
+    drive_deletion_queue: [],
+  };
+
+  function fnIsDriveFileReferenced(pDriveRowId = null, pDriveFileId = null) {
+    const vRowId = pDriveRowId ? String(pDriveRowId).trim() : null;
+    const vFileId = pDriveFileId ? String(pDriveFileId).trim() : null;
+
+    if (vRowId) {
+      if (db.invoices.some((i) =>
+        i.drive_pdf_file_id === vRowId || i.drive_xml_file_id === vRowId ||
+        (i.storage_pdf_path && (i.storage_pdf_path === `drive://${vRowId}` || i.storage_pdf_path.startsWith(`drive://${vRowId}/`))) ||
+        (i.storage_xml_path && (i.storage_xml_path === `drive://${vRowId}` || i.storage_xml_path.startsWith(`drive://${vRowId}/`)))
+      )) return true;
+
+      if (db.evidence_photos.some((e) =>
+        e.drive_file_id === vRowId ||
+        (e.storage_path && (e.storage_path === `drive://${vRowId}` || e.storage_path.startsWith(`drive://${vRowId}/`)))
+      )) return true;
+
+      if (db.task_evidences.some((te) =>
+        te.drive_row_id === vRowId || te.drive_file_id === vRowId ||
+        (te.storage_path && (te.storage_path === `drive://${vRowId}` || te.storage_path.startsWith(`drive://${vRowId}/`)))
+      )) return true;
+
+      const vDf = db.drive_files.find((df) => df.id === vRowId);
+      if (vDf) {
+        if (vDf.invoice_id && db.invoices.some((i) => i.id === vDf.invoice_id && i.organization_id === vDf.organization_id)) {
+          return true;
+        }
+        if (vDf.task_id && db.task_evidences.some((te) =>
+          te.organization_id === vDf.organization_id &&
+          (te.drive_row_id === vDf.id || (vDf.drive_file_id && te.drive_file_id === vDf.drive_file_id))
+        )) return true;
+        if (vDf.drive_file_id && (
+          db.invoices.some((i) => i.drive_pdf_file_id === vDf.drive_file_id || i.drive_xml_file_id === vDf.drive_file_id) ||
+          db.task_evidences.some((te) => te.drive_file_id === vDf.drive_file_id || te.storage_path.startsWith(`drive://${vDf.drive_file_id}`))
+        )) return true;
+        if (vDf.sha256_hash) {
+          if (["FACTURA_PDF", "FACTURA_XML"].includes(vDf.category) && db.invoices.some((i) =>
+            i.organization_id === vDf.organization_id && (i.file_sha256 === vDf.sha256_hash || i.xml_sha256 === vDf.sha256_hash)
+          )) return true;
+          if (["EVIDENCIA_FOTO", "TAREA_EVIDENCIA"].includes(vDf.category) && (
+            db.evidence_photos.some((e) => e.organization_id === vDf.organization_id && e.sha256_hash === vDf.sha256_hash) ||
+            db.task_evidences.some((te) => te.organization_id === vDf.organization_id && te.sha256_hash === vDf.sha256_hash)
+          )) return true;
+        }
+      }
+    }
+
+    if (vFileId) {
+      if (db.invoices.some((i) =>
+        i.drive_pdf_file_id === vFileId || i.drive_xml_file_id === vFileId ||
+        (i.storage_pdf_path && i.storage_pdf_path.startsWith(`drive://${vFileId}`)) ||
+        (i.storage_xml_path && i.storage_xml_path.startsWith(`drive://${vFileId}`))
+      )) return true;
+      if (db.evidence_photos.some((e) => e.drive_file_id === vFileId || e.storage_path.startsWith(`drive://${vFileId}`))) return true;
+      if (db.task_evidences.some((te) => te.drive_file_id === vFileId || te.storage_path.startsWith(`drive://${vFileId}`))) return true;
+      if (db.drive_files.some((df) =>
+        df.drive_file_id === vFileId && (vRowId === null || df.id !== vRowId) && (
+          (df.invoice_id && db.invoices.some((i) => i.id === df.invoice_id && i.organization_id === df.organization_id)) ||
+          db.task_evidences.some((te) => te.drive_row_id === df.id || te.drive_file_id === df.id || te.drive_file_id === df.drive_file_id || te.storage_path.startsWith(`drive://${df.id}`)) ||
+          (df.sha256_hash && ["EVIDENCIA_FOTO", "TAREA_EVIDENCIA"].includes(df.category) && db.task_evidences.some((te) => te.organization_id === df.organization_id && te.sha256_hash === df.sha256_hash))
+        )
+      )) return true;
+    }
+    return false;
+  }
+
+  function classifyOrphansForOrgA(candidates, dryRun = true, confirmDelete = false) {
+    if (!dryRun && !confirmDelete) throw new Error("CONFIRM_REQUIRED");
+    const orphanIds = [];
+    const protectedIds = [];
+    const manualReview = [];
+
+    // Phase A (org_a DB orphans)
+    for (const row of [...db.drive_files]) {
+      if (row.organization_id !== "org_a" || row.category === "RESPALDO" || row.ageMinutes <= 15) continue;
+      if (fnIsDriveFileReferenced(row.id, row.drive_file_id)) continue;
+
+      const cand = candidates.find((c) => c.drive_file_id === row.drive_file_id);
+      if (cand && (cand.shared || cand.owned_by_me === false)) {
+        manualReview.push({ drive_file_id: row.drive_file_id, reason: "SHARED_OR_NOT_OWNED" });
+        continue;
+      }
+      orphanIds.push(row.drive_file_id);
+      if (!dryRun && confirmDelete) {
+        db.drive_files = db.drive_files.filter((d) => d.id !== row.id);
+        if (!fnIsDriveFileReferenced(null, row.drive_file_id)) {
+          db.drive_deletion_queue.push({ organization_id: "org_a", drive_file_id: row.drive_file_id, status: "PENDING" });
+        }
+      }
+    }
+
+    // Phase B (Drive candidates)
+    for (const c of candidates) {
+      if (
+        fnIsDriveFileReferenced(null, c.drive_file_id) ||
+        (c.app_properties?.organization_id && c.app_properties.organization_id !== "org_a") ||
+        db.drive_files.some((df) => df.drive_file_id === c.drive_file_id && df.organization_id !== "org_a")
+      ) {
+        protectedIds.push(c.drive_file_id);
+        continue;
+      }
+      if (orphanIds.includes(c.drive_file_id) || manualReview.some((m) => m.drive_file_id === c.drive_file_id)) continue;
+
+      const isShared = Boolean(c.shared) || c.owned_by_me !== true;
+      const verified = !isShared && c.matherram_folder_verified === true &&
+        c.app_properties?.app === "MATHERRAM" && c.app_properties?.organization_id === "org_a";
+      if (!verified) {
+        manualReview.push({ drive_file_id: c.drive_file_id, reason: isShared ? "SHARED_OR_NOT_OWNED" : "UNVERIFIED_OWNERSHIP" });
+        continue;
+      }
+      orphanIds.push(c.drive_file_id);
+      if (!dryRun && confirmDelete) {
+        db.drive_deletion_queue.push({ organization_id: "org_a", drive_file_id: c.drive_file_id, status: "PENDING" });
+      }
+    }
+    return { orphanIds, protectedIds, manualReview };
+  }
+
+  // Case 1: Shared files & Cross-organization references during orphan classification
+  const scanRes = classifyOrphansForOrgA([
+    {
+      drive_file_id: "gdf_orphan_shared_db",
+      name: "compartido_huerfano.pdf",
+      shared: true,
+      owned_by_me: true,
+      matherram_folder_verified: true,
+      app_properties: { app: "MATHERRAM", organization_id: "org_a" },
+    },
+    {
+      drive_file_id: "gdf_drive_shared_ext",
+      name: "compartido_drive.jpg",
+      shared: false,
+      owned_by_me: false,
+      matherram_folder_verified: true,
+      app_properties: { app: "MATHERRAM", organization_id: "org_a" },
+    },
+    {
+      drive_file_id: "gdf_pdf_b",
+      name: "FB01.pdf",
+      shared: false,
+      owned_by_me: true,
+      matherram_folder_verified: true,
+      app_properties: { app: "MATHERRAM", organization_id: "org_b" },
+    },
+    {
+      drive_file_id: "gdf_cross_org_task",
+      name: "tarea_b.jpg",
+      shared: false,
+      owned_by_me: true,
+      matherram_folder_verified: true,
+      app_properties: { app: "MATHERRAM", organization_id: "org_b" },
+    },
+    {
+      drive_file_id: "gdf_orphan_owned_a",
+      name: "basura_a.pdf",
+      shared: false,
+      owned_by_me: true,
+      matherram_folder_verified: true,
+      app_properties: { app: "MATHERRAM", organization_id: "org_a" },
+    },
+  ], false, true);
+
+  assert.deepEqual(scanRes.protectedIds.sort(), ["gdf_cross_org_task", "gdf_pdf_b"],
+    "Cross-org invoice and cross-org task evidence must be globally protected");
+  assert.deepEqual(scanRes.manualReview.map((m) => m.drive_file_id).sort(), ["gdf_drive_shared_ext", "gdf_orphan_shared_db"],
+    "Shared or non-exclusively-owned files must be routed to manual review and never queued");
+  assert.deepEqual(scanRes.orphanIds, ["gdf_orphan_owned_a"]);
+  assert.equal(db.drive_files.some((d) => d.id === "drv_orphan_shared_db"), true,
+    "Shared file metadata in drive_files must NOT be deleted when flagged for manual review");
+  assert.deepEqual(db.drive_deletion_queue.map((q) => q.drive_file_id), ["gdf_orphan_owned_a"]);
+
+  // Case 2: Consumer flow (fn_delete_reception_complete / fn_delete_unstarted_invoice) deleting inv_org_a
+  // inv_org_a owns F100.pdf, F100.xml, and shared evidence photo bodega.jpg (also used by task_evidences tev_a1!)
+  db.invoices = db.invoices.filter((i) => i.id !== "inv_org_a");
+  db.evidence_photos = db.evidence_photos.filter((e) => e.invoice_id !== "inv_org_a");
+
+  const queuedFromInvoiceDelete = [];
+  for (const row of db.drive_files.filter((d) => d.organization_id === "org_a" && d.invoice_id === "inv_org_a")) {
+    const stillRef = fnIsDriveFileReferenced(row.id, null);
+    if (!stillRef) {
+      db.drive_files = db.drive_files.filter((d) => d.id !== row.id);
+      if (!fnIsDriveFileReferenced(null, row.drive_file_id)) {
+        queuedFromInvoiceDelete.push(row.drive_file_id);
+      }
+    }
+  }
+
+  assert.deepEqual(queuedFromInvoiceDelete.sort(), ["gdf_pdf_a", "gdf_xml_a"],
+    "Unreferenced invoice PDF and XML must be queued for Drive deletion");
+  assert.equal(db.drive_files.some((d) => d.id === "drv_photo_dedup"), true,
+    "SHA-256 deduplicated evidence photo still referenced by task_evidences MUST stay in drive_files");
+  assert.equal(queuedFromInvoiceDelete.includes("gdf_photo_dedup"), false,
+    "SHA-256 deduplicated evidence photo still referenced by task_evidences MUST NEVER be queued for deletion");
+});
