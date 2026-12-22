@@ -162,6 +162,7 @@ data class DeletionFeedbackSummary(
     val warningMessage: String? = null,
     val foldersDeleted: Int = 0,
     val pendingFolderQueueCount: Int = 0,
+    val foldersPendingReview: Int = 0,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -3263,11 +3264,15 @@ class MainViewModel(
                                 warningMessage = warnMsg,
                                 foldersDeleted = res.foldersDeleted,
                                 pendingFolderQueueCount = pendingFolders,
+                                foldersPendingReview = res.foldersPendingReview,
                             )
                             val msg = buildString {
                                 append("Factura $folioLabel eliminada de Supabase · Drive eliminados: ${res.driveFilesDeleted} · Pendientes: ${res.pendingQueueCount}")
-                                if (res.foldersDeleted > 0 || pendingFolders > 0) {
-                                    append(" · Carpetas vacías: ${res.foldersDeleted} eliminadas, $pendingFolders pendientes")
+                                if (res.foldersDeleted > 0 || pendingFolders > 0 || res.foldersPendingReview > 0) {
+                                    append(" · Carpetas: ${res.foldersDeleted} eliminadas, $pendingFolders pendientes")
+                                    if (res.foldersPendingReview > 0) {
+                                        append(", ${res.foldersPendingReview} en revisión")
+                                    }
                                 }
                                 if (hasUnlinked) {
                                     append(" · AVISO: faltó vínculo con Drive (${res.unlinkedDocuments.size})")
@@ -3375,11 +3380,15 @@ class MainViewModel(
                                 warningMessage = warnMsg,
                                 foldersDeleted = res.foldersDeleted,
                                 pendingFolderQueueCount = pendingFolders,
+                                foldersPendingReview = res.foldersPendingReview,
                             )
                             val msg = buildString {
                                 append("Recepción $folioLabel eliminada de Supabase · Drive eliminados: ${res.driveFilesDeleted} · Pendientes: ${res.pendingQueueCount}")
-                                if (res.foldersDeleted > 0 || pendingFolders > 0) {
-                                    append(" · Carpetas vacías: ${res.foldersDeleted} eliminadas, $pendingFolders pendientes")
+                                if (res.foldersDeleted > 0 || pendingFolders > 0 || res.foldersPendingReview > 0) {
+                                    append(" · Carpetas: ${res.foldersDeleted} eliminadas, $pendingFolders pendientes")
+                                    if (res.foldersPendingReview > 0) {
+                                        append(", ${res.foldersPendingReview} en revisión")
+                                    }
                                 }
                                 if (hasUnlinked) {
                                     append(" · AVISO: faltó vínculo con Drive (${res.unlinkedDocuments.size})")

@@ -1267,6 +1267,324 @@ test("Empty Drive folder cleanup simulation verifies bottom-up order, pagination
   assert.equal(auditLogs[2].pending, 0);
 });
 
+test("Migration 202612210002, driveClient, and drive-proxy enforce write leases, write_epoch fencing, double-check, and MANUAL_REVIEW on concurrency", () => {
+  const mig0009 = fs.readFileSync("supabase/migrations/202612210002_folder_cleanup_concurrency_guard.sql", "utf8");
+  const driveTs = fs.readFileSync("supabase/functions/_shared/driveClient.ts", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+  const edgeKt = fs.readFileSync("app/src/main/java/com/example/data/remote/GoogleDriveEdgeClient.kt", "utf8");
+
+  // 1. Product catalog preserved and forward-only concurrency migration
+  assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0009));
+  assert.ok(mig0009.includes("CREATE TABLE IF NOT EXISTS public.drive_folder_write_leases"));
+  assert.ok(mig0009.includes("ALTER TABLE public.drive_folder_write_leases ENABLE ROW LEVEL SECURITY;"));
+  assert.ok(mig0009.includes("REVOKE ALL ON public.drive_folder_write_leases FROM PUBLIC, anon, authenticated;"));
+  assert.ok(mig0009.includes("'MANUAL_REVIEW'"));
+  assert.ok(mig0009.includes("fn_is_dedicated_leaf_folder_path"));
+
+  // 2. All concurrency lease/lock RPCs restricted strictly to service_role
+  const serverOnlyConcurrencyFns = [
+    "public.fn_has_active_or_recent_folder_write(TEXT, TEXT, TEXT, TEXT, INT)",
+    "public.fn_acquire_drive_folder_write_lease(TEXT, TEXT[], TEXT, UUID, TEXT, INT)",
+    "public.fn_bind_drive_folder_write_lease_ids(TEXT, TEXT, JSONB)",
+    "public.fn_release_drive_folder_write_lease(TEXT, TEXT)",
+    "public.fn_claim_drive_folder_cleanup_batch(TEXT, TEXT[], INT, BOOLEAN, UUID, TEXT, INT)",
+    "public.fn_reverify_drive_folder_before_delete(TEXT, TEXT, TEXT, UUID, TEXT, INT)",
+    "public.fn_confirm_drive_folder_lock_for_delete(TEXT, TEXT, TEXT, BIGINT, UUID, TEXT, INT)",
+    "public.fn_complete_drive_folder_cleanup_item(TEXT, BOOLEAN, TEXT, BOOLEAN, UUID, BOOLEAN)",
+    "public.fn_record_drive_folder_cleanup_audit(TEXT, UUID, TEXT, TEXT, TEXT, INT, INT, INT, JSONB, INT)",
+  ];
+  for (const sig of serverOnlyConcurrencyFns) {
+    assert.ok(
+      mig0009.includes(`REVOKE ALL ON FUNCTION ${sig} FROM PUBLIC, anon, authenticated;`),
+      `${sig} must revoke execution from PUBLIC, anon, authenticated`,
+    );
+    assert.ok(
+      mig0009.includes(`GRANT EXECUTE ON FUNCTION ${sig} TO service_role;`),
+      `${sig} must restrict execution strictly to service_role`,
+    );
+  }
+
+  // 3. Drive client checks modifiedTime quiescence + second live pass + version/modifiedTime stability
+  assert.ok(driveTs.includes("deletion_locked_at"));
+  assert.ok(driveTs.includes("requiresManualReview"));
+  assert.ok(driveTs.includes("meta2.modifiedTime !== meta.modifiedTime"));
+  assert.ok(driveTs.includes("meta2.version !== meta.version"));
+
+  // 4. Edge proxy wraps uploads in write leases, runs pre-DELETE lock confirmation, and exposes manual review counts
+  assert.ok(proxyTs.includes("fn_acquire_drive_folder_write_lease"));
+  assert.ok(proxyTs.includes("fn_bind_drive_folder_write_lease_ids"));
+  assert.ok(proxyTs.includes("fn_release_drive_folder_write_lease"));
+  assert.ok(proxyTs.includes("fn_confirm_drive_folder_lock_for_delete"));
+  assert.ok(proxyTs.includes("foldersPendingReview"));
+  assert.ok(proxyTs.includes("manualReviewFolderPaths"));
+  assert.ok(edgeKt.includes("foldersPendingReview"));
+  assert.ok(edgeKt.includes("manualReviewFolderPaths"));
+});
+
+test("Concurrency race simulation prevents permanent folder deletion across active leases, mid-flight uploads, external Drive writes, and shared parents", () => {
+  const nowMs = Date.UTC(2026, 11, 21, 18, 0, 0);
+  const quietMs = 120_000;
+
+  const folders = new Map([
+    ["fld_prov", {
+      id: "fld_prov",
+      path: "MATHERRAM/Facturas/2026/12_Diciembre/TRUPER",
+      depth: 4,
+      shared: false,
+      ownedByMe: true,
+      appProperties: { app: "MATHERRAM", organization_id: "matherram" },
+      modifiedMs: nowMs - 600_000,
+      version: 5,
+      children: [],
+    }],
+    ["fld_inv_safe", {
+      id: "fld_inv_safe",
+      path: "MATHERRAM/Facturas/2026/12_Diciembre/TRUPER/F100_inv_100",
+      depth: 5,
+      source_invoice_id: "inv_100",
+      shared: false,
+      ownedByMe: true,
+      appProperties: { app: "MATHERRAM", organization_id: "matherram" },
+      modifiedMs: nowMs - 600_000,
+      version: 3,
+      children: [],
+    }],
+    ["fld_inv_leased", {
+      id: "fld_inv_leased",
+      path: "MATHERRAM/Facturas/2026/12_Diciembre/TRUPER/F200_inv_200",
+      depth: 5,
+      source_invoice_id: "inv_200",
+      shared: false,
+      ownedByMe: true,
+      appProperties: { app: "MATHERRAM", organization_id: "matherram" },
+      modifiedMs: nowMs - 600_000,
+      version: 2,
+      children: [],
+    }],
+    ["fld_inv_midflight", {
+      id: "fld_inv_midflight",
+      path: "MATHERRAM/Facturas/2026/12_Diciembre/TRUPER/F300_inv_300",
+      depth: 5,
+      source_invoice_id: "inv_300",
+      shared: false,
+      ownedByMe: true,
+      appProperties: { app: "MATHERRAM", organization_id: "matherram" },
+      modifiedMs: nowMs - 600_000,
+      version: 4,
+      children: [],
+    }],
+    ["fld_inv_external_race", {
+      id: "fld_inv_external_race",
+      path: "MATHERRAM/Evidencias/2026/12_Diciembre/REC_400_inv_400",
+      depth: 4,
+      source_invoice_id: "inv_400",
+      shared: false,
+      ownedByMe: true,
+      appProperties: { app: "MATHERRAM", organization_id: "matherram" },
+      modifiedMs: nowMs - 600_000,
+      version: 7,
+      children: [],
+    }],
+    ["fld_inv_recent", {
+      id: "fld_inv_recent",
+      path: "MATHERRAM/Evidencias/2026/12_Diciembre/REC_500_inv_500",
+      depth: 4,
+      source_invoice_id: "inv_500",
+      shared: false,
+      ownedByMe: true,
+      appProperties: { app: "MATHERRAM", organization_id: "matherram" },
+      modifiedMs: nowMs - 15_000, // Modified 15s ago (< 120s cooldown)
+      version: 1,
+      children: [],
+    }],
+  ]);
+
+  const cache = new Map(
+    [...folders.values()].map((f) => [f.id, {
+      folder_path: f.path,
+      organization_id: "matherram",
+      write_epoch: 1,
+      last_write_at_ms: f.modifiedMs,
+      deletion_locked_at: null,
+      deletion_lock_owner: null,
+    }]),
+  );
+
+  // Active write lease on fld_inv_leased (another worker uploading PDF/photo before Drive insert)
+  const writeLeases = [{
+    lease_token: "wls_active_200",
+    organization_id: "matherram",
+    drive_folder_id: "fld_inv_leased",
+    folder_path: "MATHERRAM/Facturas/2026/12_Diciembre/TRUPER/F200_inv_200",
+    released_at: null,
+    expires_at_ms: nowMs + 180_000,
+  }];
+
+  const queue = [
+    { id: "dfq_safe", drive_folder_id: "fld_inv_safe", folder_path: folders.get("fld_inv_safe").path, depth: 5, source_invoice_id: "inv_100", status: "PENDING" },
+    { id: "dfq_leased", drive_folder_id: "fld_inv_leased", folder_path: folders.get("fld_inv_leased").path, depth: 5, source_invoice_id: "inv_200", status: "PENDING" },
+    { id: "dfq_midflight", drive_folder_id: "fld_inv_midflight", folder_path: folders.get("fld_inv_midflight").path, depth: 5, source_invoice_id: "inv_300", status: "PENDING" },
+    { id: "dfq_ext", drive_folder_id: "fld_inv_external_race", folder_path: folders.get("fld_inv_external_race").path, depth: 4, source_invoice_id: "inv_400", status: "PENDING" },
+    { id: "dfq_recent", drive_folder_id: "fld_inv_recent", folder_path: folders.get("fld_inv_recent").path, depth: 4, source_invoice_id: "inv_500", status: "PENDING" },
+    { id: "dfq_prov", drive_folder_id: "fld_prov", folder_path: folders.get("fld_prov").path, depth: 4, source_invoice_id: "inv_100", status: "PENDING" },
+  ];
+
+  const isDedicatedLeaf = (folderPath) => {
+    const parts = folderPath.split("/");
+    return (parts[1] === "Facturas" && parts.length === 6) || (parts[1] === "Evidencias" && parts.length === 5);
+  };
+
+  const hasActiveOrRecentWrite = (folderId, folderPath) => {
+    const activeLease = writeLeases.some(
+      (l) => !l.released_at && l.expires_at_ms > nowMs && (l.drive_folder_id === folderId || l.folder_path === folderPath),
+    );
+    const cacheRow = cache.get(folderId);
+    const recentCacheWrite = cacheRow && (nowMs - cacheRow.last_write_at_ms < quietMs);
+    return activeLease || recentCacheWrite;
+  };
+
+  const runConcurrentCleanup = (mode = "AUTO", targetIds = null) => {
+    const deleted = [];
+    const manualReview = [];
+    const audit = { deletedCount: 0, manualReviewCount: 0 };
+
+    const targets = queue
+      .filter((q) => (!targetIds || targetIds.includes(q.drive_folder_id)) &&
+        (q.status === "PENDING" || (mode === "ADMIN_CONFIRMED" && q.status === "MANUAL_REVIEW")))
+      .sort((a, b) => b.depth - a.depth);
+
+    for (const q of targets) {
+      if (hasActiveOrRecentWrite(q.drive_folder_id, q.folder_path)) {
+        q.status = "MANUAL_REVIEW";
+        manualReview.push(q.folder_path);
+        audit.manualReviewCount++;
+        continue;
+      }
+      if (mode === "AUTO" && !isDedicatedLeaf(q.folder_path)) {
+        q.status = "MANUAL_REVIEW";
+        manualReview.push(q.folder_path);
+        audit.manualReviewCount++;
+        continue;
+      }
+
+      const cRow = cache.get(q.drive_folder_id);
+      if (!cRow) {
+        q.status = "MANUAL_REVIEW";
+        manualReview.push(q.folder_path);
+        audit.manualReviewCount++;
+        continue;
+      }
+
+      // Lock cache row & capture write_epoch before inspecting Drive
+      cRow.deletion_locked_at = nowMs;
+      cRow.deletion_lock_owner = q.id;
+      const lockedEpoch = cRow.write_epoch;
+
+      const driveNode = folders.get(q.drive_folder_id);
+      if (nowMs - driveNode.modifiedMs < quietMs) {
+        cRow.deletion_locked_at = null;
+        cRow.deletion_lock_owner = null;
+        q.status = "MANUAL_REVIEW";
+        manualReview.push(q.folder_path);
+        audit.manualReviewCount++;
+        continue;
+      }
+
+      // Pass 1 check in Drive
+      const meta1Version = driveNode.version;
+      const meta1Mod = driveNode.modifiedMs;
+      const pass1Children = driveNode.children.length;
+
+      // Simulate concurrent racing processes between Pass 1 and DELETE!
+      if (q.drive_folder_id === "fld_inv_midflight") {
+        // Concurrent upload worker acquires lease + uploads a new PDF during Drive inspection window
+        cRow.deletion_locked_at = null;
+        cRow.deletion_lock_owner = null;
+        cRow.write_epoch += 1;
+        cRow.last_write_at_ms = nowMs;
+        writeLeases.push({
+          lease_token: "wls_midflight_300",
+          organization_id: "matherram",
+          drive_folder_id: "fld_inv_midflight",
+          folder_path: q.folder_path,
+          released_at: null,
+          expires_at_ms: nowMs + 180_000,
+        });
+        driveNode.children.push({ id: "pdf_concurrent_300", name: "nueva_factura.pdf" });
+        driveNode.version += 1;
+        driveNode.modifiedMs = nowMs;
+      } else if (q.drive_folder_id === "fld_inv_external_race") {
+        // External Google Drive UI write between Pass 1 and Pass 2 (bypasses Postgres lease)
+        driveNode.children.push({ id: "foto_externa_400", name: "foto_subida_drive_ui.jpg" });
+        driveNode.version += 1;
+        driveNode.modifiedMs = nowMs;
+      }
+
+      // Pass 2 verification in Drive (catches external Drive writes & version changes)
+      const pass2Children = driveNode.children.length;
+      if (pass1Children > 0 || pass2Children > 0 || driveNode.version !== meta1Version || driveNode.modifiedMs !== meta1Mod) {
+        cRow.deletion_locked_at = null;
+        cRow.deletion_lock_owner = null;
+        q.status = "MANUAL_REVIEW";
+        manualReview.push(q.folder_path);
+        audit.manualReviewCount++;
+        continue;
+      }
+
+      // Final pre-DELETE Postgres fence (catches mid-flight upload lease / write_epoch mismatch)
+      if (
+        cRow.deletion_lock_owner !== q.id ||
+        cRow.write_epoch !== lockedEpoch ||
+        hasActiveOrRecentWrite(q.drive_folder_id, q.folder_path)
+      ) {
+        cRow.deletion_locked_at = null;
+        cRow.deletion_lock_owner = null;
+        q.status = "MANUAL_REVIEW";
+        manualReview.push(q.folder_path);
+        audit.manualReviewCount++;
+        continue;
+      }
+
+      // Only strictly isolated, quiescent, double-verified empty folder is deleted permanently
+      folders.delete(q.drive_folder_id);
+      cache.delete(q.drive_folder_id);
+      q.status = "COMPLETED";
+      deleted.push(q.folder_path);
+      audit.deletedCount++;
+    }
+
+    return { deleted, manualReview, audit };
+  };
+
+  // Run AUTO cleanup
+  const autoRes = runConcurrentCleanup("AUTO");
+  assert.deepEqual(autoRes.deleted, [
+    "MATHERRAM/Facturas/2026/12_Diciembre/TRUPER/F100_inv_100",
+  ], "Only dedicated quiescent leaf folder without active leases/races may be auto-deleted");
+  assert.equal(autoRes.audit.deletedCount, 1);
+  assert.equal(autoRes.audit.manualReviewCount, 5);
+
+  // Every concurrent, recently modified, external-write, and shared parent folder must survive and enter MANUAL_REVIEW
+  for (const surviveId of ["fld_inv_leased", "fld_inv_midflight", "fld_inv_external_race", "fld_inv_recent", "fld_prov"]) {
+    assert.equal(folders.has(surviveId), true, `Concurrent/uncertain folder ${surviveId} must NOT be deleted`);
+  }
+  assert.deepEqual(folders.get("fld_inv_midflight").children.map((c) => c.id), ["pdf_concurrent_300"]);
+  assert.deepEqual(folders.get("fld_inv_external_race").children.map((c) => c.id), ["foto_externa_400"]);
+  assert.equal(queue.find((q) => q.drive_folder_id === "fld_inv_leased").status, "MANUAL_REVIEW");
+  assert.equal(queue.find((q) => q.drive_folder_id === "fld_inv_midflight").status, "MANUAL_REVIEW");
+  assert.equal(queue.find((q) => q.drive_folder_id === "fld_inv_external_race").status, "MANUAL_REVIEW");
+  assert.equal(queue.find((q) => q.drive_folder_id === "fld_inv_recent").status, "MANUAL_REVIEW");
+  assert.equal(queue.find((q) => q.drive_folder_id === "fld_prov").status, "MANUAL_REVIEW");
+
+  // Once quiescence passes and Admin explicitly confirms in Preview (ADMIN_CONFIRMED), empty shared parent TRUPER can be cleaned
+  // Note: fld_inv_leased STILL has an active lease -> must remain protected even under ADMIN_CONFIRMED!
+  const confirmedRes = runConcurrentCleanup("ADMIN_CONFIRMED", ["fld_prov", "fld_inv_leased"]);
+  assert.deepEqual(confirmedRes.deleted, ["MATHERRAM/Facturas/2026/12_Diciembre/TRUPER"]);
+  assert.equal(folders.has("fld_prov"), false);
+  assert.equal(folders.has("fld_inv_leased"), true, "Active write lease must block even confirmed admin delete");
+});
+
+
 
 
 

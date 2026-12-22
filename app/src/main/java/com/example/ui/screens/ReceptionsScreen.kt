@@ -260,8 +260,14 @@ fun ReceptionsScreen(
                     Text(
                         text = buildString {
                             append("Eliminados de Drive: ${lastDeletionSummary.driveFilesDeleted} · Pendientes: ${lastDeletionSummary.pendingQueueCount}")
-                            if (lastDeletionSummary.foldersDeleted > 0 || lastDeletionSummary.pendingFolderQueueCount > 0) {
-                                append(" · Carpetas vacías: ${lastDeletionSummary.foldersDeleted} eliminadas, ${lastDeletionSummary.pendingFolderQueueCount} pendientes")
+                            if (lastDeletionSummary.foldersDeleted > 0 ||
+                                lastDeletionSummary.pendingFolderQueueCount > 0 ||
+                                lastDeletionSummary.foldersPendingReview > 0
+                            ) {
+                                append(" · Carpetas: ${lastDeletionSummary.foldersDeleted} eliminadas, ${lastDeletionSummary.pendingFolderQueueCount} pendientes")
+                                if (lastDeletionSummary.foldersPendingReview > 0) {
+                                    append(", ${lastDeletionSummary.foldersPendingReview} en revisión")
+                                }
                             }
                         },
                         style = MaterialTheme.typography.bodySmall,

@@ -1763,7 +1763,7 @@ fun AccountTeamScreen(
                     if (folderPreview.manualReviewCount > 0) {
                         HorizontalDivider(color = ext.divider)
                         Text(
-                            text = "Revisión manual (compartidas o sin propiedad verificable): ${folderPreview.manualReviewCount}",
+                            text = "Pendientes de revisión (concurrencia, escritura reciente, compartidas o sin propiedad): ${folderPreview.manualReviewCount}",
                             style = MaterialTheme.typography.labelMedium,
                             color = ext.statusReview,
                         )

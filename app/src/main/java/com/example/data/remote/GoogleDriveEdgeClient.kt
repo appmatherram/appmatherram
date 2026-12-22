@@ -53,9 +53,11 @@ data class DeleteReceptionResult(
     val foldersDeleted: Int = 0,
     val pendingFolderDeletions: Int = 0,
     val foldersSkipped: Int = 0,
+    val foldersPendingReview: Int = 0,
     val pendingFolderQueueCount: Int = 0,
     val folderErrors: List<String> = emptyList(),
     val deletedFolderPaths: List<String> = emptyList(),
+    val manualReviewFolderPaths: List<String> = emptyList(),
 )
 
 data class OrphanRecoveryResult(
@@ -116,9 +118,11 @@ data class RetryDriveDeletionsResult(
     val foldersDeleted: Int = 0,
     val pendingFolderDeletions: Int = 0,
     val foldersSkipped: Int = 0,
+    val foldersPendingReview: Int = 0,
     val pendingFolderCount: Int = 0,
     val folderErrors: List<String> = emptyList(),
     val deletedFolderPaths: List<String> = emptyList(),
+    val manualReviewFolderPaths: List<String> = emptyList(),
 )
 
 class GoogleDriveEdgeClient(
@@ -364,6 +368,10 @@ class GoogleDriveEdgeClient(
         val deletedFolderPaths = if (deletedFoldersArr != null) {
             List(deletedFoldersArr.length()) { idx -> deletedFoldersArr.optString(idx, "") }.filter { it.isNotBlank() }
         } else emptyList()
+        val manualFoldersArr = json.optJSONArray("manualReviewFolderPaths")
+        val manualReviewFolderPaths = if (manualFoldersArr != null) {
+            List(manualFoldersArr.length()) { idx -> manualFoldersArr.optString(idx, "") }.filter { it.isNotBlank() }
+        } else emptyList()
         val pendingCount = json.optInt("pendingQueueCount", 0)
         val defaultComplete = unlinked.isEmpty() && pendingCount == 0 && errors.isEmpty()
         return DeleteReceptionResult(
@@ -385,9 +393,11 @@ class GoogleDriveEdgeClient(
             foldersDeleted = json.optInt("foldersDeleted", 0),
             pendingFolderDeletions = json.optInt("pendingFolderDeletions", 0),
             foldersSkipped = json.optInt("foldersSkipped", 0),
+            foldersPendingReview = json.optInt("foldersPendingReview", 0),
             pendingFolderQueueCount = json.optInt("pendingFolderQueueCount", 0),
             folderErrors = folderErrors,
             deletedFolderPaths = deletedFolderPaths,
+            manualReviewFolderPaths = manualReviewFolderPaths,
         )
     }
 
@@ -560,6 +570,10 @@ class GoogleDriveEdgeClient(
         val deletedFolderPaths = if (deletedFoldersArr != null) {
             List(deletedFoldersArr.length()) { idx -> deletedFoldersArr.optString(idx, "") }.filter { it.isNotBlank() }
         } else emptyList()
+        val manualFoldersArr = json.optJSONArray("manualReviewFolderPaths")
+        val manualReviewFolderPaths = if (manualFoldersArr != null) {
+            List(manualFoldersArr.length()) { idx -> manualFoldersArr.optString(idx, "") }.filter { it.isNotBlank() }
+        } else emptyList()
         RetryDriveDeletionsResult(
             processed = json.optInt("processed", 0),
             driveFilesDeleted = json.optInt("driveFilesDeleted", 0),
@@ -569,9 +583,11 @@ class GoogleDriveEdgeClient(
             foldersDeleted = json.optInt("foldersDeleted", 0),
             pendingFolderDeletions = json.optInt("pendingFolderDeletions", 0),
             foldersSkipped = json.optInt("foldersSkipped", 0),
+            foldersPendingReview = json.optInt("foldersPendingReview", 0),
             pendingFolderCount = json.optInt("pendingFolderCount", 0),
             folderErrors = folderErrors,
             deletedFolderPaths = deletedFolderPaths,
+            manualReviewFolderPaths = manualReviewFolderPaths,
         )
     }
 

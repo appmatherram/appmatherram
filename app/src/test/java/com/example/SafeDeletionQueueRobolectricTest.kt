@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
@@ -819,6 +820,90 @@ class SafeDeletionQueueRobolectricTest {
         assertEquals(0, retryRes.pendingFolderCount)
         assertEquals(listOf("MATHERRAM/Facturas/2026/12_Diciembre/PROV"), retryRes.deletedFolderPaths)
     }
+
+    @Test
+    fun concurrentFolderCleanup_leavesUncertainFoldersInManualReviewAndDisplaysBannerCount() = runTest {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val interceptor = Interceptor { chain ->
+            val action = chain.request().url.queryParameter("action").orEmpty()
+            val bodyJson = when (action) {
+                "delete_reception" -> JSONObject().apply {
+                    put("deleted", true)
+                    put("invoiceId", "inv_conc_1")
+                    put("folio", "F-CONC-01")
+                    put("driveRowsDeleted", 1)
+                    put("driveFilesDeleted", 1)
+                    put("pendingDriveDeletions", 0)
+                    put("pendingQueueCount", 0)
+                    put("driveErrors", JSONArray())
+                    put("foldersDeleted", 0)
+                    put("pendingFolderDeletions", 0)
+                    put("foldersSkipped", 0)
+                    put("foldersPendingReview", 2)
+                    put("pendingFolderQueueCount", 0)
+                    put("folderErrors", JSONArray())
+                    put("deletedFolderPaths", JSONArray())
+                    put(
+                        "manualReviewFolderPaths",
+                        JSONArray()
+                            .put("MATHERRAM/Facturas/2026/12_Diciembre/TRUPER")
+                            .put("MATHERRAM/Facturas/2026/12_Diciembre/TRUPER/F-CONC-01"),
+                    )
+                }
+                else -> JSONObject()
+            }.toString()
+
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(bodyJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+        }
+
+        val okHttp = OkHttpClient.Builder().addInterceptor(interceptor).build()
+        val session = SupabaseAuthSession(
+            userId = "uid_admin_test",
+            email = "admin@matherram.local",
+            accessToken = "mock-jwt",
+            refreshToken = "mock-refresh",
+            expiresAtEpochSec = (System.currentTimeMillis() / 1000L) + 3600L,
+        )
+        val edgeClient = GoogleDriveEdgeClient(SupabaseHttpClient.createForTesting(ctx, okHttp, session))
+        val res = edgeClient.deleteReceptionAndDriveFiles("inv_conc_1", "Prueba concurrencia").getOrThrow()
+
+        assertEquals(0, res.foldersDeleted)
+        assertEquals(2, res.foldersPendingReview)
+        assertEquals(2, res.manualReviewFolderPaths.size)
+
+        composeRule.setContent {
+            MatherramAppTheme(darkTheme = false) {
+                ReceptionsScreen(
+                    account = sampleAccount(UserRole.ADMIN),
+                    invoicesState = UiState.Success(emptyList()),
+                    isOnline = true,
+                    onOpenInvoice = {},
+                    onOpenPdfImport = {},
+                    onRetry = {},
+                    onDeleteInvoice = { _, _ -> },
+                    lastDeletionSummary = DeletionFeedbackSummary(
+                        folio = res.folio,
+                        driveFilesDeleted = res.driveFilesDeleted,
+                        pendingQueueCount = res.pendingQueueCount,
+                        physicalDeletionComplete = true,
+                        foldersDeleted = res.foldersDeleted,
+                        pendingFolderQueueCount = res.pendingFolderQueueCount,
+                        foldersPendingReview = res.foldersPendingReview,
+                    ),
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("receptions_deletion_result_banner").assertIsDisplayed()
+        composeRule.onNodeWithText("2 en revisión", substring = true).assertIsDisplayed()
+    }
 }
+
 
 
