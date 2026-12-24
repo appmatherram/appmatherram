@@ -29,10 +29,12 @@ import com.example.data.repository.DuplicateInvoiceMatch
 import com.example.data.repository.DuplicateLotException
 import com.example.data.repository.ItemAlreadyCountedException
 import com.example.data.repository.ItemLockedByOtherException
+import com.example.data.repository.ItemLockedByOtherSessionException
 import com.example.data.repository.PendingSyncQueuedException
 import com.example.data.repository.ProductCatalogRepository
 import com.example.data.repository.ReceptionOperationsRepository
 import com.example.data.repository.ReceptionRepository
+import com.example.data.repository.ReportAnalyticsSummary
 import com.example.data.repository.StaffAccessResult
 import com.example.data.repository.UserRepository
 import com.example.data.sync.OfflineSyncWorker
@@ -185,7 +187,18 @@ class MainViewModel(
 ) : ViewModel() {
 
     private val localCache: CatalogLocalCache? = appContext?.let { CatalogLocalCache.getInstance(it) }
-    private val sessionId: String = "ses_${UUID.randomUUID().toString().replace("-", "").take(14)}"
+    @Volatile
+    private var sessionId: String = "ses_${UUID.randomUUID().toString().replace("-", "").take(14)}"
+    @Volatile
+    private var sessionIdLoaded: Boolean = false
+
+    private suspend fun ensureSessionId(): String {
+        if (!sessionIdLoaded) {
+            sessionId = withContext(Dispatchers.IO) { preferencesStore.getOrCreateDeviceSessionId() }
+            sessionIdLoaded = true
+        }
+        return sessionId
+    }
 
     private val previewInvoices = MutableStateFlow(if (isPreviewMode) PreviewSeedData.initialInvoices() else emptyList())
     private val previewItemsByInvoice = MutableStateFlow(if (isPreviewMode) PreviewSeedData.initialInvoiceItems() else emptyMap())
@@ -522,6 +535,40 @@ class MainViewModel(
         _auditLogs.asStateFlow()
     }
 
+    private val _reportAnalytics = MutableStateFlow(ReportAnalyticsSummary())
+    val reportAnalytics: StateFlow<ReportAnalyticsSummary> = _reportAnalytics.asStateFlow()
+
+    private val _isLoadingReportAnalytics = MutableStateFlow(false)
+    val isLoadingReportAnalytics: StateFlow<Boolean> = _isLoadingReportAnalytics.asStateFlow()
+
+    private val _reportDateFrom = MutableStateFlow("")
+    val reportDateFrom: StateFlow<String> = _reportDateFrom.asStateFlow()
+
+    private val _reportDateTo = MutableStateFlow("")
+    val reportDateTo: StateFlow<String> = _reportDateTo.asStateFlow()
+
+    private val _reportSupplierFilter = MutableStateFlow("")
+    val reportSupplierFilter: StateFlow<String> = _reportSupplierFilter.asStateFlow()
+
+    private val _reportEmployeeFilter = MutableStateFlow<String?>(null)
+    val reportEmployeeFilter: StateFlow<String?> = _reportEmployeeFilter.asStateFlow()
+
+    private val _reportStatusFilter = MutableStateFlow<String?>(null)
+    val reportStatusFilter: StateFlow<String?> = _reportStatusFilter.asStateFlow()
+
+    private val _allMovementsReport = MutableStateFlow<List<ReceptionMovement>>(emptyList())
+    val allMovementsReport: StateFlow<List<ReceptionMovement>> = _allMovementsReport.asStateFlow()
+
+    private val _allMovementsHasMore = MutableStateFlow(false)
+    val allMovementsHasMore: StateFlow<Boolean> = _allMovementsHasMore.asStateFlow()
+
+    private val _isLoadingAllMovements = MutableStateFlow(false)
+    val isLoadingAllMovements: StateFlow<Boolean> = _isLoadingAllMovements.asStateFlow()
+
+    private var allMovementsOffset: Int = 0
+    private var reportAnalyticsLoadedOnce: Boolean = false
+    private var allMovementsLoadedOnce: Boolean = false
+
     private val _allUsers = MutableStateFlow<List<UserAccount>>(emptyList())
     val allUsers: StateFlow<List<UserAccount>> = if (isPreviewMode) {
         previewUsers.asStateFlow()
@@ -576,6 +623,7 @@ class MainViewModel(
             refreshStaffAccess()
             observeLiveProfileUpdates()
             viewModelScope.launch(Dispatchers.IO) {
+                ensureSessionId()
                 localCache?.getTotalPendingSyncCount()
             }
             viewModelScope.launch {
@@ -1176,10 +1224,88 @@ class MainViewModel(
         }
     }
 
+    fun loadReportAnalytics(force: Boolean = false) {
+        if (isPreviewMode) return
+        if (currentAccount.value?.roleEnum?.canViewReports() != true) return
+        if (!force && reportAnalyticsLoadedOnce) return
+        if (_isLoadingReportAnalytics.value) return
+        viewModelScope.launch {
+            _isLoadingReportAnalytics.value = true
+            operationsRepository.fetchReportAnalyticsSummary(
+                dateFromIso = _reportDateFrom.value.ifBlank { null },
+                dateToIso = _reportDateTo.value.ifBlank { null },
+                supplier = _reportSupplierFilter.value.ifBlank { null },
+                employeeUid = _reportEmployeeFilter.value,
+                status = _reportStatusFilter.value,
+            ).fold(
+                onSuccess = {
+                    _reportAnalytics.value = it
+                    reportAnalyticsLoadedOnce = true
+                },
+                onFailure = { err ->
+                    showMessage(toUserFacingErrorMessage(err, "No se pudieron cargar los indicadores de reportes."))
+                },
+            )
+            _isLoadingReportAnalytics.value = false
+        }
+    }
+
+    fun loadAllMovementsReportPage(reset: Boolean = false) {
+        if (isPreviewMode) return
+        if (currentAccount.value?.roleEnum?.canViewReports() != true) return
+        if (!reset && _isLoadingAllMovements.value) return
+        if (!reset && allMovementsLoadedOnce && !_allMovementsHasMore.value) return
+        viewModelScope.launch {
+            _isLoadingAllMovements.value = true
+            val offset = if (reset) 0 else allMovementsOffset
+            operationsRepository.fetchMovementsPage(
+                dateFromIso = _reportDateFrom.value.ifBlank { null },
+                dateToIso = _reportDateTo.value.ifBlank { null },
+                supplier = _reportSupplierFilter.value.ifBlank { null },
+                employeeUid = _reportEmployeeFilter.value,
+                limit = 40,
+                offset = offset,
+            ).fold(
+                onSuccess = { page ->
+                    _allMovementsReport.value = if (reset) {
+                        page.items
+                    } else {
+                        (_allMovementsReport.value + page.items).distinctBy { it.id.ifBlank { it.operationId } }
+                    }
+                    allMovementsOffset = page.nextOffset ?: (offset + page.items.size)
+                    _allMovementsHasMore.value = page.hasMore
+                    allMovementsLoadedOnce = true
+                },
+                onFailure = { err ->
+                    showMessage(toUserFacingErrorMessage(err, "No se pudo cargar el detalle de movimientos."))
+                },
+            )
+            _isLoadingAllMovements.value = false
+        }
+    }
+
+    fun updateReportFilters(
+        dateFrom: String = _reportDateFrom.value,
+        dateTo: String = _reportDateTo.value,
+        supplier: String = _reportSupplierFilter.value,
+        employeeUid: String? = _reportEmployeeFilter.value,
+        status: String? = _reportStatusFilter.value,
+    ) {
+        _reportDateFrom.value = dateFrom.trim()
+        _reportDateTo.value = dateTo.trim()
+        _reportSupplierFilter.value = supplier.trim()
+        _reportEmployeeFilter.value = employeeUid?.ifBlank { null }
+        _reportStatusFilter.value = status?.ifBlank { null }
+        loadReportAnalytics(force = true)
+        loadAllMovementsReportPage(reset = true)
+    }
+
     fun loadReportsTabIfNeeded(tabKey: String) {
         if (isPreviewMode) return
         when (tabKey) {
             "REPORTS" -> {
+                if (!reportAnalyticsLoadedOnce) loadReportAnalytics(force = true)
+                if (!allMovementsLoadedOnce) loadAllMovementsReportPage(reset = true)
                 if (!incidentsSummaryLoadedOnce && !incidentsPageLoadedOnce) loadOpenIncidentsSummaryIfNeeded()
                 if (!countRecordsLoadedOnce) loadCountRecordsPage(reset = true)
             }
@@ -1195,6 +1321,8 @@ class MainViewModel(
         if (isPreviewMode) return
         when (tabKey) {
             "REPORTS" -> {
+                loadReportAnalytics(force = true)
+                loadAllMovementsReportPage(reset = true)
                 loadOpenIncidentsSummaryIfNeeded(force = true)
                 loadCountRecordsPage(reset = true)
             }
@@ -1209,7 +1337,11 @@ class MainViewModel(
     fun loadMoreReportsTab(tabKey: String) {
         if (isPreviewMode) return
         when (tabKey) {
-            "REPORTS", "MY_COUNTS" -> loadCountRecordsPage(reset = false)
+            "REPORTS" -> {
+                loadAllMovementsReportPage(reset = false)
+                loadCountRecordsPage(reset = false)
+            }
+            "MY_COUNTS" -> loadCountRecordsPage(reset = false)
             "MY_MOVEMENTS" -> loadEmployeeMovementsPage(reset = false)
             "INCIDENTS" -> loadIncidentsPage(reset = false)
             "BARCODES" -> loadBarcodeMappingsPage(reset = false)
@@ -1555,6 +1687,7 @@ class MainViewModel(
         )
         val enrichedDraft = rawDraft.copy(items = matchedItems)
 
+        val warnings = localResult?.warnings.orEmpty().toMutableList()
         val duplicate = if (isPreviewMode) {
             findLocalDuplicateInvoice(
                 fileSha256 = enrichedDraft.fileSha256,
@@ -1564,13 +1697,22 @@ class MainViewModel(
                 fiscalUuid = enrichedDraft.fiscalUuid,
             )
         } else {
-            receptionRepository.findDuplicateInvoice(
+            val dupRes = receptionRepository.findDuplicateInvoice(
                 fileSha256 = enrichedDraft.fileSha256,
                 folio = enrichedDraft.folio,
                 supplierName = enrichedDraft.supplierName,
                 invoiceDate = enrichedDraft.invoiceDate,
                 fiscalUuid = enrichedDraft.fiscalUuid,
-            ).getOrNull()
+                supplierRfc = enrichedDraft.supplierRfc,
+                serie = enrichedDraft.serie,
+            )
+            dupRes.onFailure { err ->
+                warnings += "No se pudo verificar duplicados en el servidor (${toUserFacingErrorMessage(err, "sin respuesta")})."
+            }
+            dupRes.getOrNull()
+        }
+        if (duplicate?.isCancelledHistory == true) {
+            warnings += "Nota: existe una factura cancelada previa con estos datos (${duplicate.matchReason})."
         }
         val consolidation = ReceptionCalculator.analyzeDuplicateLines(enrichedDraft.items)
         val firstBitmap = if (renderFirstPdfPage && enrichedDraft.localPdfPath.isNotBlank()) {
@@ -1587,7 +1729,7 @@ class MainViewModel(
             tokensByPage = localResult?.tokensByPage.orEmpty(),
             layoutSignature = localResult?.layoutSignature.orEmpty(),
             appliedRule = localResult?.appliedRule,
-            extractionWarnings = localResult?.warnings.orEmpty(),
+            extractionWarnings = warnings,
         )
     }
 
@@ -1921,13 +2063,19 @@ class MainViewModel(
                         fiscalUuid = updated.fiscalUuid,
                     )
                 } else {
-                    receptionRepository.findDuplicateInvoice(
+                    val res = receptionRepository.findDuplicateInvoice(
                         fileSha256 = updated.fileSha256,
                         folio = updated.folio,
                         supplierName = updated.supplierName,
                         invoiceDate = updated.invoiceDate,
                         fiscalUuid = updated.fiscalUuid,
-                    ).getOrNull()
+                        supplierRfc = updated.supplierRfc,
+                        serie = updated.serie,
+                    )
+                    res.onFailure { err ->
+                        showMessage(toUserFacingErrorMessage(err, "No se pudo verificar duplicados en el servidor."))
+                    }
+                    res.getOrNull()
                 }
             }
             val latest = _pdfImportState.value as? PdfImportState.Review ?: return@launch
@@ -2092,7 +2240,10 @@ class MainViewModel(
             showMessage("Se requiere conexión con el servidor para registrar la factura.")
             return
         }
-        if (current.duplicateMatch != null && duplicateOverrideReason.isNullOrBlank()) {
+        if (current.duplicateMatch != null &&
+            !current.duplicateMatch.isCancelledHistory &&
+            duplicateOverrideReason.isNullOrBlank()
+        ) {
             showMessage("Factura duplicada detectada. No se puede sobrescribir automáticamente.")
             return
         }
@@ -2201,10 +2352,11 @@ class MainViewModel(
             return
         }
         viewModelScope.launch {
+            val activeSessionId = ensureSessionId()
             _activeLockState.value = ActiveCountLockState(
                 invoiceId = invoiceId,
                 itemId = itemId,
-                sessionId = sessionId,
+                sessionId = activeSessionId,
                 isAcquiring = true,
             )
             val ttl = operationalSettings.value.lockDurationSeconds
@@ -2212,7 +2364,7 @@ class MainViewModel(
                 actor = actor,
                 invoiceId = invoiceId,
                 itemId = itemId,
-                sessionId = sessionId,
+                sessionId = activeSessionId,
                 lockDurationSeconds = ttl,
                 boxOrLotId = boxOrLotId,
             )
@@ -2222,21 +2374,21 @@ class MainViewModel(
                     _activeLockState.value = ActiveCountLockState(
                         invoiceId = invoiceId,
                         itemId = itemId,
-                        sessionId = sessionId,
+                        sessionId = activeSessionId,
                         expiresAtEpochMs = expiresAt,
                         operationId = opId,
                         isAcquiring = false,
                     )
-                    startLockRenewalHeartbeat(invoiceId, itemId, ttl)
+                    startLockRenewalHeartbeat(invoiceId, itemId, ttl, activeSessionId)
                     onAcquired()
                 },
                 onFailure = { error ->
                     if (FirestoreQuotaGuard.isTransientFirestoreError(error)) {
-                        // Respaldo operativo: si Firestore alcanzó cuota o no responde, permitir captura en borrador local
+                        // Respaldo operativo: si el backend no responde, permitir captura en borrador local
                         _activeLockState.value = ActiveCountLockState(
                             invoiceId = invoiceId,
                             itemId = itemId,
-                            sessionId = sessionId,
+                            sessionId = activeSessionId,
                             operationId = "op_${UUID.randomUUID().toString().replace("-", "").take(18)}",
                             isLocalFallback = true,
                         )
@@ -2250,7 +2402,9 @@ class MainViewModel(
                         _activeLockState.value = ActiveCountLockState(lockErrorMessage = error.message)
                         val msg = when (error) {
                             is DuplicateLotException -> error.message ?: "Esa caja o lote ya fue registrada."
-                            is ItemLockedByOtherException -> error.message ?: "Esta caja está siendo revisada por otro compañero."
+                            is ItemLockedByOtherSessionException ->
+                                error.message ?: "Esta partida está abierta en otro dispositivo de tu misma cuenta."
+                            is ItemLockedByOtherException -> error.message ?: "Esta partida está siendo revisada por otro compañero."
                             is ItemAlreadyCountedException -> error.message ?: "Este producto ya fue marcado como completo."
                             else -> toUserFacingErrorMessage(error, "No se pudo reservar la captura del producto.")
                         }
@@ -2265,6 +2419,7 @@ class MainViewModel(
         invoiceId: String,
         itemId: String,
         ttlSeconds: Long,
+        activeSessionId: String,
     ) {
         lockRenewalJob?.cancel()
         if (isPreviewMode) return
@@ -2284,6 +2439,7 @@ class MainViewModel(
                     invoiceId = invoiceId,
                     itemId = itemId,
                     lockDurationSeconds = ttlSeconds,
+                    sessionId = activeSessionId,
                 )
                 val err = res.exceptionOrNull()
                 if (err != null) {
@@ -2296,6 +2452,20 @@ class MainViewModel(
                     }
                     val fsCode = (err as? FirebaseFirestoreException)?.code
                     if (fsCode == FirebaseFirestoreException.Code.NOT_FOUND) {
+                        break
+                    }
+                    val lowerMsg = err.message.orEmpty().lowercase(Locale.ROOT)
+                    if (lowerMsg.contains("expir") ||
+                        lowerMsg.contains("tomada") ||
+                        lowerMsg.contains("otro") ||
+                        lowerMsg.contains("liberad")
+                    ) {
+                        val userMsg = toUserFacingErrorMessage(err, "Tu reserva sobre esta partida expiró o fue liberada.")
+                        val cur = _activeLockState.value
+                        if (cur.invoiceId == invoiceId && cur.itemId == itemId) {
+                            _activeLockState.value = cur.copy(lockErrorMessage = userMsg)
+                        }
+                        showMessage(userMsg)
                         break
                     }
                 } else {
@@ -2317,17 +2487,28 @@ class MainViewModel(
         lockRenewalJob = null
         _activeLockState.value = ActiveCountLockState()
         if (isPreviewMode || lock.isLocalFallback || FirestoreQuotaGuard.isQuotaCooldownActive()) return
-        val hasLiveLock = activeInvoiceLocks.value.any {
+        val hasLiveLock = SupabaseConfig.isConfigured || activeInvoiceLocks.value.any {
             it.invoiceId == lock.invoiceId && it.lockedByUid == actor.userId && it.isEffectivelyActive()
         }
         if (lock.invoiceId.isNotBlank() && lock.itemId.isNotBlank() && isOnline.value && hasLiveLock) {
             viewModelScope.launch {
-                receptionRepository.releaseCountLock(actor, lock.invoiceId, lock.itemId, forceBySupervisor = false)
+                val activeSession = lock.sessionId.ifBlank { ensureSessionId() }
+                receptionRepository.releaseCountLock(
+                    actor = actor,
+                    invoiceId = lock.invoiceId,
+                    lockOrItemId = lock.itemId,
+                    forceBySupervisor = false,
+                    sessionId = activeSession,
+                )
             }
         }
     }
 
-    fun forceReleaseLockBySupervisor(invoiceId: String, lockOrItemId: String) {
+    fun forceReleaseLockBySupervisor(
+        invoiceId: String,
+        lockOrItemId: String,
+        reason: String = "Liberación solicitada por supervisión",
+    ) {
         val actor = currentAccount.value ?: return
         if (isPreviewMode) {
             showMessage("Reserva liberada.")
@@ -2338,7 +2519,13 @@ class MainViewModel(
             return
         }
         viewModelScope.launch {
-            receptionRepository.releaseCountLock(actor, invoiceId, lockOrItemId, forceBySupervisor = true).fold(
+            receptionRepository.releaseCountLock(
+                actor = actor,
+                invoiceId = invoiceId,
+                lockOrItemId = lockOrItemId,
+                forceBySupervisor = true,
+                reason = reason,
+            ).fold(
                 onSuccess = { showMessage("Reserva liberada y auditada.") },
                 onFailure = { showMessage(toUserFacingErrorMessage(it, "No se pudo liberar la reserva.")) },
             )
@@ -2482,6 +2669,7 @@ class MainViewModel(
             val evidenceRecords = mutableListOf<EvidencePhotoRecord>()
             val uploadedTempFilesToCleanup = mutableListOf<String?>()
             var anyUploadFailed = false
+            var missingLocalFileWarehouse: String? = null
             val updatedDraftAllocs = allocations.toMutableList()
 
             val activeWarehouseAllocs = allocations.filter { it.quantity > 0 && it.warehouseId.isNotBlank() }
@@ -2511,7 +2699,10 @@ class MainViewModel(
                             result = compRes,
                             employeeUid = actor.userId,
                             context = appContext,
-                            receptionLabel = activeInvoice.value?.folio.orEmpty(),
+                            receptionLabel = activeInvoice.value?.folio
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { "${it}_$invoiceId" }
+                                ?: invoiceId,
                         )
                         upRes.fold(
                             onSuccess = { uploaded ->
@@ -2537,6 +2728,14 @@ class MainViewModel(
                         )
                     } else {
                         Log.w(TAG, "Missing compressed local photo file before upload: ${compFile.absolutePath}")
+                        val draftIdx = updatedDraftAllocs.indexOfFirst { it.id == alloc.id }
+                        if (draftIdx >= 0) {
+                            updatedDraftAllocs[draftIdx] = updatedDraftAllocs[draftIdx].copy(
+                                compressedPhotoPath = null,
+                                localRawPhotoPath = null,
+                            )
+                        }
+                        missingLocalFileWarehouse = loc.displayName
                         anyUploadFailed = true
                     }
                 } else if (!alloc.reusedFromPhotoId.isNullOrBlank()) {
@@ -2622,10 +2821,17 @@ class MainViewModel(
                     ),
                 )
                 _activeLockState.value = _activeLockState.value.copy(isSubmitting = false)
-                showMessage("Error al subir evidencia; borrador guardado en espera de reintento.")
+                showMessage(
+                    if (missingLocalFileWarehouse != null) {
+                        "Falta la fotografía local de $missingLocalFileWarehouse; vuelve a capturarla antes de sincronizar."
+                    } else {
+                        "Error al subir evidencia; borrador guardado en espera de reintento."
+                    },
+                )
                 return@launch
             }
 
+            val activeSessionId = ensureSessionId()
             receptionRepository.submitReceptionMovement(
                 actor = actor,
                 invoiceId = invoiceId,
@@ -2638,6 +2844,7 @@ class MainViewModel(
                 observations = observations,
                 boxOrLotId = boxOrLotId,
                 evidencePhotos = evidenceRecords,
+                sessionId = activeSessionId,
             ).fold(
                 onSuccess = {
                     lockRenewalJob?.cancel()
@@ -2983,7 +3190,12 @@ class MainViewModel(
         }
     }
 
-    fun approveCorrection(incident: Incident, note: String) {
+    fun approveCorrection(
+        incident: Incident,
+        note: String,
+        proposedAllocations: List<WarehouseStorageAllocation> = emptyList(),
+        evidencePhotos: List<EvidencePhotoRecord> = emptyList(),
+    ) {
         val actor = currentAccount.value ?: return
         if (isPreviewMode) {
             val itemId = incident.itemId ?: return
@@ -3023,7 +3235,13 @@ class MainViewModel(
             return
         }
         viewModelScope.launch {
-            operationsRepository.approveCorrectionRequest(actor, incident, note).fold(
+            operationsRepository.approveCorrectionRequest(
+                actor = actor,
+                incident = incident,
+                resolutionNote = note,
+                proposedAllocations = proposedAllocations,
+                evidencePhotos = evidencePhotos,
+            ).fold(
                 onSuccess = {
                     _incidents.value = _incidents.value.map {
                         if (it.id == incident.id) {
@@ -3665,6 +3883,44 @@ class MainViewModel(
         }
     }
 
+    fun deleteEmployee(
+        targetUid: String,
+        reason: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
+        val actor = currentAccount.value ?: run {
+            onResult(false, "No hay sesión activa.")
+            return
+        }
+        if (!isOnline.value && !isPreviewMode) {
+            val msg = "Se requiere conexión con el servidor para eliminar usuarios."
+            showMessage(msg)
+            onResult(false, msg)
+            return
+        }
+        if (isPreviewMode) {
+            previewUsers.value = previewUsers.value.filterNot { it.userId == targetUid }
+            showMessage("Usuario eliminado (vista previa).")
+            onResult(true, null)
+            return
+        }
+        viewModelScope.launch {
+            userRepository.deleteEmployeeAccount(actor, targetUid, reason).fold(
+                onSuccess = {
+                    _allUsers.value = _allUsers.value.filterNot { it.uid == targetUid }
+                    loadTeamManagementData(forceRefresh = true)
+                    showMessage("Usuario eliminado definitivamente.")
+                    onResult(true, null)
+                },
+                onFailure = { err ->
+                    val msg = toUserFacingErrorMessage(err, "No se pudo eliminar el usuario.")
+                    showMessage(msg)
+                    onResult(false, msg)
+                },
+            )
+        }
+    }
+
     fun adminResetEmployeePassword(
         targetUid: String,
         newTemporaryPassword: String,
@@ -3803,6 +4059,45 @@ class MainViewModel(
         viewModelScope.launch { preferencesStore.setScannerHaptics(enabled) }
     }
 
+    suspend fun prepareSafeSignOutCleanup() {
+        val lock = _activeLockState.value
+        val actor = currentAccount.value
+        lockRenewalJob?.cancel()
+        lockRenewalJob = null
+        _activeLockState.value = ActiveCountLockState()
+        if (actor != null &&
+            !lock.isLocalFallback &&
+            !FirestoreQuotaGuard.isQuotaCooldownActive() &&
+            lock.invoiceId.isNotBlank() &&
+            lock.itemId.isNotBlank() &&
+            isOnline.value &&
+            !isPreviewMode
+        ) {
+            runCatching {
+                receptionRepository.releaseCountLock(
+                    actor = actor,
+                    invoiceId = lock.invoiceId,
+                    lockOrItemId = lock.itemId,
+                    forceBySupervisor = false,
+                    sessionId = lock.sessionId.ifBlank { ensureSessionId() },
+                )
+            }
+        }
+        _allUsers.value = emptyList()
+        _accessRequests.value = emptyList()
+        _auditLogs.value = emptyList()
+        _incidents.value = emptyList()
+        _countRecords.value = emptyList()
+        _employeeMovementsHistory.value = emptyList()
+        _allMovementsReport.value = emptyList()
+        _activeInvoiceId.value = null
+        realtimeClient?.disconnect()
+        withContext(Dispatchers.IO) {
+            runCatching { preferencesStore.setLastSelectedInvoiceId(null) }
+            runCatching { localCache?.clearUserScopedOperationalStateOnSignOut() }
+        }
+    }
+
     fun releaseActiveLockBeforeSignOut() {
         val lock = _activeLockState.value
         val actor = currentAccount.value
@@ -3818,7 +4113,13 @@ class MainViewModel(
             !isPreviewMode
         ) {
             viewModelScope.launch {
-                receptionRepository.releaseCountLock(actor, lock.invoiceId, lock.itemId, forceBySupervisor = false)
+                receptionRepository.releaseCountLock(
+                    actor = actor,
+                    invoiceId = lock.invoiceId,
+                    lockOrItemId = lock.itemId,
+                    forceBySupervisor = false,
+                    sessionId = lock.sessionId.ifBlank { ensureSessionId() },
+                )
             }
         }
     }

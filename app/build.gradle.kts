@@ -16,8 +16,12 @@ android {
     applicationId = "com.aistudio.matherram.kxvpmr"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val resolvedVersionCode = (project.findProperty("matherram.versionCode")?.toString()
+      ?: System.getenv("MATHERRAM_VERSION_CODE"))?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+    val resolvedVersionName = (project.findProperty("matherram.versionName")?.toString()
+      ?: System.getenv("MATHERRAM_VERSION_NAME"))?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0"
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -84,7 +88,12 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all { it.maxHeapSize = "2048m" }
+    }
+  }
   bundle {
     abi { enableSplit = true }
     density { enableSplit = true }

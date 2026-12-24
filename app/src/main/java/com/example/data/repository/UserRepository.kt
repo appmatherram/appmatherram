@@ -10,6 +10,7 @@ import com.example.data.auth.rollbackUnclaimedAuthUser
 import com.example.data.local.CatalogLocalCache
 import com.example.data.remote.BackupExportResult
 import com.example.data.remote.GoogleDriveEdgeClient
+import com.example.data.remote.UserDeleteResult
 import com.example.data.remote.SupabaseConfig
 import com.example.data.remote.SupabaseHttpClient
 import com.example.data.remote.SupabaseMappers.toAccessRequest
@@ -54,7 +55,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -434,14 +437,14 @@ class UserRepository(
             return@flow
         }
         if (useSupabase) {
-            while (true) {
+            profileRefreshTrigger.collectLatest {
                 val fetched = runCatching {
                     val arr = supabaseHttp.restGet("users", mapOf("id" to "eq.$userId", "select" to "*"))
                     if (arr.length() > 0) arr.getJSONObject(0).toUserAccount() else null
                 }
                 fetched.onSuccess { emit(it) }
-                delay(30_000L)
             }
+            return@flow
         }
         val path = "users/$userId"
         val listenerToken = FirestoreDiagnostics.registerListener("currentUser")
@@ -488,6 +491,7 @@ class UserRepository(
                     ),
                 )
                 List(arr.length()) { arr.getJSONObject(it).toUserAccount() }
+                    .filter { it.statusEnum != UserStatus.DELETED }
             }
         }
         return try {
@@ -500,6 +504,7 @@ class UserRepository(
             FirestoreDiagnostics.recordQueryRead("users_team_list", snap.size())
             Result.success(
                 snap.toObjects(UserAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .filter { it.statusEnum != UserStatus.DELETED }
                     .sortedBy { it.displayName.lowercase() },
             )
         } catch (e: CancellationException) {
@@ -558,6 +563,7 @@ class UserRepository(
                         FirestoreDiagnostics.recordListenerEmission("allUsers", snap.size())
                     }
                     snap.toObjects(UserAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .filter { it.statusEnum != UserStatus.DELETED }
                         .sortedBy { it.displayName.lowercase() }
                 }
                 .onCompletion { FirestoreDiagnostics.unregisterListener(listenerToken) }
@@ -607,7 +613,7 @@ class UserRepository(
     fun observeNotifications(): Flow<List<NotificationItem>> = flow {
         if (useSupabase) {
             requireUserId()
-            while (true) {
+            notificationsRefreshTrigger.collectLatest {
                 val list = runCatching {
                     val arr = supabaseHttp.restGet(
                         "notifications",
@@ -620,8 +626,8 @@ class UserRepository(
                     List(arr.length()) { arr.getJSONObject(it).toNotificationItem() }
                 }.getOrDefault(emptyList())
                 emit(list)
-                delay(45_000L)
             }
+            return@flow
         }
         val uid = requireUserId()
         val listenerToken = FirestoreDiagnostics.registerListener("notifications")
@@ -655,19 +661,12 @@ class UserRepository(
     suspend fun markNotificationRead(notificationId: String): Result<Unit> {
         if (useSupabase) {
             return runCatching {
-                val uid = requireUserId()
-                val arr = supabaseHttp.restGet("notifications", mapOf("id" to "eq.$notificationId", "select" to "id,read_by_uids"))
-                if (arr.length() > 0) {
-                    val existing = arr.getJSONObject(0).toNotificationItem().readByUids
-                    if (uid !in existing) {
-                        val updated = (existing + uid).distinct()
-                        supabaseHttp.restPatch(
-                            "notifications",
-                            mapOf("id" to "eq.$notificationId"),
-                            JSONObject().put("read_by_uids", updated.toJsonArray()).toString(),
-                        )
-                    }
-                }
+                requireUserId()
+                supabaseHttp.rpc(
+                    "fn_mark_notification_read",
+                    JSONObject().put("p_notification_id", notificationId),
+                )
+                notificationsRefreshTrigger.value += 1L
             }
         }
         return try {
@@ -1131,6 +1130,30 @@ class UserRepository(
         }
     }
 
+    suspend fun deleteEmployeeAccount(
+        actor: UserAccount,
+        targetUserId: String,
+        reason: String,
+    ): Result<UserDeleteResult> {
+        if (!useSupabase) {
+            return Result.failure(
+                UnsupportedOperationException("La eliminación definitiva de cuentas requiere conexión con Supabase."),
+            )
+        }
+        return runCatching {
+            val uid = requireUserId()
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un administrador activo puede eliminar cuentas."
+            }
+            require(targetUserId != uid) { "No puedes eliminar tu propia cuenta." }
+            val cleanReason = reason.trim().ifBlank { "Cuenta eliminada por administración." }.take(300)
+            edgeClient.adminDeleteEmployee(
+                targetUserId = targetUserId,
+                reason = cleanReason,
+            ).getOrThrow()
+        }
+    }
+
     suspend fun adminResetEmployeePassword(
         actor: UserAccount,
         targetUserId: String,
@@ -1209,14 +1232,14 @@ class UserRepository(
     suspend fun updateOwnDisplayName(displayName: String): Result<Unit> {
         if (useSupabase) {
             return runCatching {
-                val uid = requireUserId()
+                requireUserId()
                 val trimmed = displayName.trim()
                 require(trimmed.length in 2..120) { "El nombre debe tener entre 2 y 120 caracteres." }
-                supabaseHttp.restPatch(
-                    "users",
-                    mapOf("id" to "eq.$uid"),
-                    JSONObject().put("display_name", trimmed).toString(),
+                supabaseHttp.rpc(
+                    "fn_update_own_profile",
+                    JSONObject().put("p_display_name", trimmed),
                 )
+                profileRefreshTrigger.value += 1L
                 Unit
             }
         }
@@ -1243,12 +1266,9 @@ class UserRepository(
     suspend fun clearOwnMustChangePassword(): Result<Unit> {
         if (useSupabase) {
             return runCatching {
-                val uid = requireUserId()
-                supabaseHttp.restPatch(
-                    "users",
-                    mapOf("id" to "eq.$uid"),
-                    JSONObject().put("must_change_password", false).toString(),
-                )
+                requireUserId()
+                supabaseHttp.rpc("fn_complete_password_change", JSONObject())
+                profileRefreshTrigger.value += 1L
                 Unit
             }
         }
@@ -1277,24 +1297,18 @@ class UserRepository(
     ): Result<Unit> {
         if (useSupabase) {
             return runCatching {
-                val uid = requireUserId()
+                requireUserId()
                 require(actor.isOperational && actor.roleEnum.canManageSettings()) {
                     "Solo un administrador activo puede modificar la configuración."
                 }
                 require(lockDurationSeconds in 60L..1800L) { "La vigencia de reserva debe estar entre 60 y 1800 segundos." }
-                supabaseHttp.restUpsert(
-                    table = "operational_settings",
-                    bodyJson = JSONArray().put(
-                        JSONObject().apply {
-                            put("id", "warehouse_default")
-                            put("lock_duration_seconds", lockDurationSeconds)
-                            put("require_photo_on_incident", requirePhotoOnIncident)
-                            put("allow_admin_duplicate_override", allowAdminDuplicateOverride)
-                            put("organization_id", MATHERRAM_ORG_ID)
-                            put("updated_by_uid", uid)
-                        },
-                    ).toString(),
-                    onConflict = "id",
+                supabaseHttp.rpc(
+                    "fn_update_operational_settings",
+                    JSONObject().apply {
+                        put("p_lock_duration_seconds", lockDurationSeconds)
+                        put("p_require_photo_on_incident", requirePhotoOnIncident)
+                        put("p_allow_admin_duplicate_override", allowAdminDuplicateOverride)
+                    },
                 )
                 Unit
             }
@@ -1482,5 +1496,13 @@ class UserRepository(
             ),
         ).await()
         FirestoreDiagnostics.recordWrite("audit_log_write", 1)
+    }
+
+    private val profileRefreshTrigger = MutableStateFlow(0L)
+    private val notificationsRefreshTrigger = MutableStateFlow(0L)
+
+    fun refreshObservedUserAndNotifications() {
+        profileRefreshTrigger.value += 1L
+        notificationsRefreshTrigger.value += 1L
     }
 }

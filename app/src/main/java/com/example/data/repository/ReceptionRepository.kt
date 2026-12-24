@@ -92,6 +92,11 @@ class PendingSyncQueuedException(message: String) : IllegalStateException(messag
 class ItemLockedByOtherException(val lockedByName: String) :
     IllegalStateException("Este producto o caja está siendo revisado por $lockedByName")
 
+class ItemLockedByOtherSessionException(
+    val lockedByName: String,
+    val otherSessionId: String,
+) : IllegalStateException("Esta partida está abierta en otro dispositivo de tu misma cuenta.")
+
 class ItemAlreadyCountedException(val countedByName: String) :
     IllegalStateException("Este producto ya fue marcado como completo por $countedByName.")
 
@@ -101,6 +106,8 @@ class DuplicateLotException(val lotLabel: String, val ownerName: String) :
 data class DuplicateInvoiceMatch(
     val existingInvoice: Invoice,
     val matchReason: String,
+    val status: String = "CONFIRMED_DUPLICATE",
+    val isCancelledHistory: Boolean = false,
 )
 
 data class PagedResult<T>(
@@ -151,7 +158,7 @@ class ReceptionRepository(
     internal fun <T> observeViaRealtimeAndPoll(
         tables: Set<String>,
         invoiceId: String? = null,
-        pollIntervalMs: Long = 20_000L,
+        @Suppress("UNUSED_PARAMETER") pollIntervalMs: Long = 20_000L,
         fetcher: suspend () -> T,
     ): Flow<T> = flow {
         requireUserId()
@@ -174,10 +181,7 @@ class ReceptionRepository(
                     }
                 }
             }
-            while (isActive) {
-                withTimeoutOrNull(pollIntervalMs) {
-                    triggerChannel.receive()
-                }
+            for (signal in triggerChannel) {
                 val next = runCatching { withContext(Dispatchers.IO) { fetcher() } }.getOrNull()
                 if (next != null) {
                     emit(next)
@@ -813,57 +817,58 @@ class ReceptionRepository(
         supplierName: String,
         invoiceDate: String,
         fiscalUuid: String?,
+        supplierRfc: String? = null,
+        serie: String? = null,
     ): Result<DuplicateInvoiceMatch?> {
         if (useSupabase) {
             return try {
                 requireUserId()
                 val http = supabaseHttp()
-                val cleanSha = fileSha256.trim()
-                if (cleanSha.isNotBlank()) {
-                    val arr = http.restGet(
-                        "invoices",
-                        mapOf("organization_id" to "eq.$MATHERRAM_ORG_ID", "file_sha256" to "eq.$cleanSha", "limit" to "3"),
-                    )
-                    List(arr.length()) { arr.optJSONObject(it).toInvoice() }
-                        .firstOrNull { it.statusEnum != InvoiceStatus.CANCELLED }
-                        ?.let { return Result.success(DuplicateInvoiceMatch(it, "Coincidencia exacta de archivo (SHA-256).")) }
+                val raw = http.rpc(
+                    "fn_check_invoice_duplicate",
+                    JSONObject().apply {
+                        put("p_file_sha256", fileSha256.trim().ifBlank { null } ?: JSONObject.NULL)
+                        put("p_fiscal_uuid", fiscalUuid?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_supplier_rfc", supplierRfc?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_serie", serie?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_folio", folio.trim().ifBlank { null } ?: JSONObject.NULL)
+                        put("p_invoice_date", invoiceDate.trim().ifBlank { null } ?: JSONObject.NULL)
+                    },
+                )
+                val obj = JSONObject(raw)
+                val status = obj.optString("status", "NONE")
+                if (status == "NONE") return Result.success(null)
+
+                val matchedId = obj.optString("matched_invoice_id", "")
+                val matchedInv = if (matchedId.isNotBlank()) {
+                    val arr = http.restGet("invoices", mapOf("id" to "eq.$matchedId", "limit" to "1"))
+                    if (arr.length() > 0) arr.optJSONObject(0).toInvoice() else null
+                } else null
+                val fallbackInv = matchedInv ?: Invoice(
+                    id = matchedId,
+                    folio = obj.optString("matched_folio", folio),
+                    supplierName = obj.optString("matched_supplier", supplierName),
+                    status = obj.optString("matched_status", InvoiceStatus.PENDING_RECEPTION.name),
+                )
+                val reasonLabel = when (obj.optString("match_reason")) {
+                    "FISCAL_UUID" -> "Mismo UUID fiscal (${fiscalUuid?.trim().orEmpty()})."
+                    "FILE_SHA256" -> "Coincidencia exacta de archivo (SHA-256)."
+                    "RFC_SERIE_FOLIO" -> "Coincidencia probable por RFC, serie y folio (${fallbackInv.folio})."
+                    "PREVIOUSLY_CANCELLED" -> "Existe una factura cancelada previa con la misma clave (${fallbackInv.folio})."
+                    else -> "Factura con coincidencia registrada (${fallbackInv.folio})."
                 }
-                val cleanUuid = fiscalUuid?.trim().orEmpty()
-                if (cleanUuid.isNotBlank()) {
-                    val arr = http.restGet(
-                        "invoices",
-                        mapOf("organization_id" to "eq.$MATHERRAM_ORG_ID", "fiscal_uuid" to "eq.$cleanUuid", "limit" to "3"),
-                    )
-                    List(arr.length()) { arr.optJSONObject(it).toInvoice() }
-                        .firstOrNull { it.statusEnum != InvoiceStatus.CANCELLED }
-                        ?.let { return Result.success(DuplicateInvoiceMatch(it, "Coincidencia de UUID fiscal ($cleanUuid).")) }
-                }
-                val rawFolio = folio.trim()
-                if (rawFolio.isNotBlank()) {
-                    val arr = http.restGet(
-                        "invoices",
-                        mapOf("organization_id" to "eq.$MATHERRAM_ORG_ID", "folio" to "eq.$rawFolio", "limit" to "5"),
-                    )
-                    val normFolio = rawFolio.lowercase()
-                    val normSupplier = supplierName.trim().lowercase()
-                    val normDate = invoiceDate.trim().lowercase()
-                    List(arr.length()) { arr.optJSONObject(it).toInvoice() }
-                        .filter { it.statusEnum != InvoiceStatus.CANCELLED }
-                        .firstOrNull {
-                            it.folio.trim().lowercase() == normFolio &&
-                                it.supplierName.trim().lowercase() == normSupplier &&
-                                it.invoiceDate.trim().lowercase() == normDate
-                        }?.let {
-                            return Result.success(
-                                DuplicateInvoiceMatch(it, "Mismo folio ($folio), proveedor y fecha ya registrados."),
-                            )
-                        }
-                }
-                return Result.success(null)
+                Result.success(
+                    DuplicateInvoiceMatch(
+                        existingInvoice = fallbackInv,
+                        matchReason = reasonLabel,
+                        status = status,
+                        isCancelledHistory = (status == "CANCELLED_MATCH"),
+                    ),
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                return Result.failure(e)
+                Result.failure(e)
             }
         }
         return try {
@@ -960,8 +965,14 @@ class ReceptionRepository(
             var uploadedPdf: EvidencePhotoManager.UploadedInvoiceDocument? = null
             var uploadedXml: EvidencePhotoManager.UploadedInvoiceDocument? = null
             val invoiceLabel = "${draft.folio.trim()}_$invoiceId"
-            if (draft.localPdfPath.isNotBlank()) {
-                val pdfFile = File(draft.localPdfPath)
+            val effectiveLocalPdfPath = draft.localOriginalPdfPath
+                ?.takeIf { it.isNotBlank() && File(it).exists() && File(it).length() > 0L }
+                ?: draft.localPdfPath
+            val effectivePdfSha256 = draft.originalFileSha256
+                ?.takeIf { it.isNotBlank() }
+                ?: draft.fileSha256
+            if (effectiveLocalPdfPath.isNotBlank()) {
+                val pdfFile = File(effectiveLocalPdfPath)
                 if (pdfFile.exists() && pdfFile.length() > 0L) {
                     val rawPdf = withContext(Dispatchers.IO) { pdfFile.readBytes() }
                     val upRes = EvidencePhotoManager.uploadInvoiceDocumentDetailed(
@@ -1051,8 +1062,8 @@ class ReceptionRepository(
                     put("invoice_date", draft.invoiceDate.trim().take(40))
                     put("fiscal_uuid", draft.fiscalUuid?.trim()?.take(80)?.ifBlank { null } ?: JSONObject.NULL)
                     put("source_type", draft.sourceType.name)
-                    put("file_sha256", draft.fileSha256.take(128))
-                    put("xml_sha256", if (draft.sourceType == InvoiceSourceType.XML_CFDI) draft.fileSha256.take(128) else JSONObject.NULL)
+                    put("file_sha256", effectivePdfSha256.take(128))
+                    put("xml_sha256", if (draft.sourceType == InvoiceSourceType.XML_CFDI) draft.fileSha256.take(128) else (uploadedXml?.sha256Hex?.take(128) ?: JSONObject.NULL))
                     put("pdf_file_name", draft.pdfFileName.take(200))
                     put("xml_file_name", draft.xmlFileName?.take(200) ?: JSONObject.NULL)
                     put("local_pdf_path", draft.localPdfPath.take(400))
@@ -1069,91 +1080,94 @@ class ReceptionRepository(
                     put("created_by_uid", uid)
                     put("created_by_name", actor.displayName.take(120))
                 }
+                val docsArr = JSONArray()
+                uploadedPdf?.let { pdfDoc ->
+                    docsArr.put(
+                        JSONObject().apply {
+                            put("id", "doc_${invoiceId}_pdf")
+                            put("invoice_id", invoiceId)
+                            put("doc_kind", "PDF")
+                            put("drive_file_id", pdfDoc.driveRowId ?: JSONObject.NULL)
+                            put("storage_path", pdfDoc.storagePath)
+                            put("sha256_hash", pdfDoc.sha256Hex.ifBlank { effectivePdfSha256.take(128) })
+                            put("file_name", pdfDoc.fileName.ifBlank { draft.pdfFileName.take(200) })
+                            put("byte_size", pdfDoc.byteSize)
+                            put("organization_id", MATHERRAM_ORG_ID)
+                        },
+                    )
+                }
+                uploadedXml?.let { xmlDoc ->
+                    docsArr.put(
+                        JSONObject().apply {
+                            put("id", "doc_${invoiceId}_xml")
+                            put("invoice_id", invoiceId)
+                            put("doc_kind", "XML")
+                            put("drive_file_id", xmlDoc.driveRowId ?: JSONObject.NULL)
+                            put("storage_path", xmlDoc.storagePath)
+                            put("sha256_hash", xmlDoc.sha256Hex.ifBlank { draft.fileSha256.take(128) })
+                            put("file_name", xmlDoc.fileName.ifBlank { draft.xmlFileName?.take(200) ?: "factura.xml" })
+                            put("byte_size", xmlDoc.byteSize)
+                            put("organization_id", MATHERRAM_ORG_ID)
+                        },
+                    )
+                }
+                val itemsArr = JSONArray()
+                draft.items.forEach { item ->
+                    val itemId = "itm_${item.lineNumber}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                    itemsArr.put(
+                        JSONObject().apply {
+                            put("id", itemId)
+                            put("invoice_id", invoiceId)
+                            put("organization_id", MATHERRAM_ORG_ID)
+                            put("line_number", item.lineNumber.toLong())
+                            put("source_page", item.sourcePage.coerceAtLeast(1).toLong())
+                            put("product_code", item.productCode.trim().take(64))
+                            put("alternative_codes", JSONArray(item.alternativeCodes.take(10)))
+                            put("scanned_barcode", item.scannedBarcode?.take(64) ?: JSONObject.NULL)
+                            put("sat_clave_prod_serv", item.satClaveProdServ?.take(32) ?: JSONObject.NULL)
+                            put("sat_clave_unidad", item.satClaveUnidad?.take(32) ?: JSONObject.NULL)
+                            put("description", item.description.trim().take(300))
+                            put("unit_of_measure", item.unitOfMeasure.trim().take(32).ifBlank { null } ?: JSONObject.NULL)
+                            put("original_invoice_quantity", item.originalQuantity.coerceAtLeast(1).toLong())
+                            put("original_invoice_unit", item.originalUnitOfMeasure.trim().take(32).ifBlank { null } ?: JSONObject.NULL)
+                            put("conversion_factor", item.conversionFactor.coerceAtLeast(1).toLong())
+                            put("expected_quantity", item.expectedQuantity.coerceAtLeast(1).toLong())
+                            put("doubtful_data", item.doubtfulData)
+                            put("doubtful_reason", item.doubtfulReason?.trim()?.take(300)?.ifBlank { null } ?: JSONObject.NULL)
+                            put("consolidated_count", item.consolidatedCount.coerceAtLeast(1).toLong())
+                            put("internal_product_id", item.internalProductId ?: JSONObject.NULL)
+                            put("matched_product_name", item.matchedProductName?.take(240) ?: JSONObject.NULL)
+                            put("catalog_code1", item.matchedCode1?.take(64) ?: JSONObject.NULL)
+                            put("catalog_code2", item.matchedCode2?.take(64) ?: JSONObject.NULL)
+                            put("association_status", item.associationStatus.name)
+                            put("association_justification", item.compatibility?.justification?.take(400) ?: JSONObject.NULL)
+                            put("association_override_by_uid", item.overrideByUid ?: JSONObject.NULL)
+                            put("association_override_by_name", item.overrideByName ?: JSONObject.NULL)
+                            put("association_override_reason", item.overrideReason?.take(300) ?: JSONObject.NULL)
+                            put("excluded_non_inventory", item.excludedNonInventory)
+                            put("exclusion_reason", item.exclusionReason?.take(200) ?: JSONObject.NULL)
+                            put("status", ItemCountStatus.PENDING.name)
+                            put("movement_count", 0L)
+                            put("zero_confirmed", false)
+                            put("version", 1L)
+                        },
+                    )
+                }
+
                 try {
-                    http.restUpsert("invoices", JSONArray().put(invObj).toString(), onConflict = "id")
-
-                    val docsArr = JSONArray()
-                    uploadedPdf?.let { pdfDoc ->
-                        docsArr.put(
-                            JSONObject().apply {
-                                put("id", "doc_${invoiceId}_pdf")
-                                put("invoice_id", invoiceId)
-                                put("doc_kind", "PDF")
-                                put("drive_file_id", pdfDoc.driveRowId ?: JSONObject.NULL)
-                                put("storage_path", pdfDoc.storagePath)
-                                put("sha256_hash", pdfDoc.sha256Hex.ifBlank { draft.fileSha256.take(128) })
-                                put("file_name", pdfDoc.fileName.ifBlank { draft.pdfFileName.take(200) })
-                                put("byte_size", pdfDoc.byteSize)
-                                put("organization_id", MATHERRAM_ORG_ID)
-                            },
-                        )
-                    }
-                    uploadedXml?.let { xmlDoc ->
-                        docsArr.put(
-                            JSONObject().apply {
-                                put("id", "doc_${invoiceId}_xml")
-                                put("invoice_id", invoiceId)
-                                put("doc_kind", "XML")
-                                put("drive_file_id", xmlDoc.driveRowId ?: JSONObject.NULL)
-                                put("storage_path", xmlDoc.storagePath)
-                                put("sha256_hash", xmlDoc.sha256Hex.ifBlank { draft.fileSha256.take(128) })
-                                put("file_name", xmlDoc.fileName.ifBlank { draft.xmlFileName?.take(200) ?: "factura.xml" })
-                                put("byte_size", xmlDoc.byteSize)
-                                put("organization_id", MATHERRAM_ORG_ID)
-                            },
-                        )
-                    }
-                    if (docsArr.length() > 0) {
-                        http.restUpsert("invoice_documents", docsArr.toString(), onConflict = "id")
-                    }
-
-                    draft.items.chunked(400).forEach { chunk ->
-                        val itemsArr = JSONArray()
-                        chunk.forEach { item ->
-                            val itemId = "itm_${item.lineNumber}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
-                            itemsArr.put(
-                                JSONObject().apply {
-                                    put("id", itemId)
-                                    put("invoice_id", invoiceId)
-                                    put("organization_id", MATHERRAM_ORG_ID)
-                                    put("line_number", item.lineNumber.toLong())
-                                    put("source_page", item.sourcePage.coerceAtLeast(1).toLong())
-                                    put("product_code", item.productCode.trim().take(64))
-                                    put("alternative_codes", JSONArray(item.alternativeCodes.take(10)))
-                                    put("scanned_barcode", item.scannedBarcode?.take(64) ?: JSONObject.NULL)
-                                    put("sat_clave_prod_serv", item.satClaveProdServ?.take(32) ?: JSONObject.NULL)
-                                    put("sat_clave_unidad", item.satClaveUnidad?.take(32) ?: JSONObject.NULL)
-                                    put("description", item.description.trim().take(300))
-                                    put("unit_of_measure", item.unitOfMeasure.trim().take(32).ifBlank { null } ?: JSONObject.NULL)
-                                    put("original_invoice_quantity", item.originalQuantity.coerceAtLeast(1).toLong())
-                                    put("original_invoice_unit", item.originalUnitOfMeasure.trim().take(32).ifBlank { null } ?: JSONObject.NULL)
-                                    put("conversion_factor", item.conversionFactor.coerceAtLeast(1).toLong())
-                                    put("expected_quantity", item.expectedQuantity.coerceAtLeast(1).toLong())
-                                    put("doubtful_data", item.doubtfulData)
-                                    put("doubtful_reason", item.doubtfulReason?.trim()?.take(300)?.ifBlank { null } ?: JSONObject.NULL)
-                                    put("consolidated_count", item.consolidatedCount.coerceAtLeast(1).toLong())
-                                    put("internal_product_id", item.internalProductId ?: JSONObject.NULL)
-                                    put("matched_product_name", item.matchedProductName?.take(240) ?: JSONObject.NULL)
-                                    put("catalog_code1", item.matchedCode1?.take(64) ?: JSONObject.NULL)
-                                    put("catalog_code2", item.matchedCode2?.take(64) ?: JSONObject.NULL)
-                                    put("association_status", item.associationStatus.name)
-                                    put("association_justification", item.compatibility?.justification?.take(400) ?: JSONObject.NULL)
-                                    put("association_override_by_uid", item.overrideByUid ?: JSONObject.NULL)
-                                    put("association_override_by_name", item.overrideByName ?: JSONObject.NULL)
-                                    put("association_override_reason", item.overrideReason?.take(300) ?: JSONObject.NULL)
-                                    put("excluded_non_inventory", item.excludedNonInventory)
-                                    put("exclusion_reason", item.exclusionReason?.take(200) ?: JSONObject.NULL)
-                                    put("status", ItemCountStatus.PENDING.name)
-                                    put("movement_count", 0L)
-                                    put("zero_confirmed", false)
-                                    put("version", 1L)
-                                },
+                    http.rpc(
+                        "fn_create_invoice_with_items",
+                        JSONObject().apply {
+                            put("p_invoice", invObj)
+                            put("p_items", itemsArr)
+                            put("p_documents", docsArr)
+                            put(
+                                "p_override_duplicate_reason",
+                                duplicateOverrideReason?.trim()?.take(400)?.ifBlank { null } ?: JSONObject.NULL,
                             )
-                        }
-                        http.restUpsert("invoice_items", itemsArr.toString(), onConflict = "id")
-                    }
-                } catch (itemsErr: Exception) {
-                    runCatching { http.restDelete("invoices", mapOf("id" to "eq.$invoiceId")) }
+                        },
+                    )
+                } catch (rpcErr: Exception) {
                     val newlyUploadedDriveIds = listOfNotNull(
                         uploadedPdf?.takeIf { !it.deduplicated }?.googleDriveFileId,
                         uploadedXml?.takeIf { !it.deduplicated }?.googleDriveFileId,
@@ -1161,20 +1175,9 @@ class ReceptionRepository(
                     if (newlyUploadedDriveIds.isNotEmpty()) {
                         runCatching { GoogleDriveEdgeClient(http).deleteDriveFiles(newlyUploadedDriveIds) }
                     }
-                    throw itemsErr
+                    throw rpcErr
                 }
 
-                val auditAction = if (duplicateOverrideReason.isNullOrBlank()) "INVOICE_IMPORTED" else "DUPLICATE_OVERRIDE_IMPORT"
-                val summary = buildString {
-                    append("Factura ${draft.folio} (${draft.sourceType.labelEs} · ${draft.supplierName}) registrada con $totalCodes códigos y $totalExpectedPieces piezas.")
-                    if (draft.deletedLinesAudit.isNotEmpty()) {
-                        append(" Partidas eliminadas en revisión: ${draft.deletedLinesAudit.size}.")
-                    }
-                    if (!duplicateOverrideReason.isNullOrBlank()) {
-                        append(" Excepción de duplicado: $duplicateOverrideReason")
-                    }
-                }.take(600)
-                writeAuditLog(actor, auditAction, "invoices", invoiceId, summary)
                 notifyLocalMutation("invoices")
                 notifyLocalMutation("invoice_items")
                 return Result.success(invoiceId)
@@ -1335,38 +1338,23 @@ class ReceptionRepository(
                         error("No se encontró el archivo PDF complementario en el dispositivo.")
                     }
                 }
-                val patch = JSONObject().apply {
-                    put("source_type", InvoiceSourceType.PDF_AND_XML.name)
-                    put("pdf_file_name", pdfFileName.take(200))
-                    put("local_pdf_path", localPdfPath.take(400))
-                    if (uploadedPdf != null) {
-                        put("storage_pdf_path", uploadedPdf.storagePath)
-                        put("drive_pdf_file_id", uploadedPdf.googleDriveFileId)
-                    }
-                    put("page_count", pageCount.coerceIn(1, 200).toLong())
-                }
                 val http = supabaseHttp()
                 try {
-                    http.restPatch("invoices", mapOf("id" to "eq.$invoiceId"), patch.toString())
-                    if (uploadedPdf != null) {
-                        http.restUpsert(
-                            "invoice_documents",
-                            JSONArray().put(
-                                JSONObject().apply {
-                                    put("id", "doc_${invoiceId}_pdf")
-                                    put("invoice_id", invoiceId)
-                                    put("doc_kind", "PDF")
-                                    put("drive_file_id", uploadedPdf.driveRowId)
-                                    put("storage_path", uploadedPdf.storagePath)
-                                    put("sha256_hash", uploadedPdf.sha256Hex)
-                                    put("file_name", uploadedPdf.fileName.ifBlank { pdfFileName.take(200) })
-                                    put("byte_size", uploadedPdf.byteSize)
-                                    put("organization_id", MATHERRAM_ORG_ID)
-                                },
-                            ).toString(),
-                            onConflict = "id",
-                        )
+                    val pdfDoc = requireNotNull(uploadedPdf) {
+                        "Adjunta un archivo PDF válido para vincularlo."
                     }
+                    http.rpc(
+                        "fn_attach_invoice_document",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoiceId)
+                            put("p_doc_kind", "PDF")
+                            put("p_drive_row_id", pdfDoc.driveRowId ?: "")
+                            put("p_storage_path", pdfDoc.storagePath)
+                            put("p_sha256_hash", pdfDoc.sha256Hex)
+                            put("p_file_name", pdfDoc.fileName.ifBlank { pdfFileName.take(200) })
+                            put("p_byte_size", pdfDoc.byteSize)
+                        },
+                    )
                 } catch (attachErr: Exception) {
                     val newlyUploadedId = uploadedPdf?.takeIf { !it.deduplicated }?.googleDriveFileId
                     if (!newlyUploadedId.isNullOrBlank()) {
@@ -1374,13 +1362,6 @@ class ReceptionRepository(
                     }
                     throw attachErr
                 }
-                writeAuditLog(
-                    actor,
-                    "PDF_ATTACHED_TO_XML",
-                    "invoices",
-                    invoiceId,
-                    "PDF visual ($pdfFileName) adjuntado a factura XML ${inv.folio} sin duplicar partidas.",
-                )
                 notifyLocalMutation("invoices")
                 return Result.success(Unit)
             }
@@ -1440,12 +1421,10 @@ class ReceptionRepository(
             requireUserId()
             require(actor.roleEnum.canValidateInvoices()) { "Solo supervisores o administradores pueden validar facturas." }
             if (useSupabase) {
-                supabaseHttp().restPatch(
-                    "invoices",
-                    mapOf("id" to "eq.$invoiceId"),
-                    JSONObject().apply { put("status", InvoiceStatus.PENDING_RECEPTION.name) }.toString(),
+                supabaseHttp().rpc(
+                    "fn_approve_pending_invoice",
+                    JSONObject().put("p_invoice_id", invoiceId),
                 )
-                writeAuditLog(actor, "INVOICE_VALIDATED", "invoices", invoiceId, "Factura liberada para recepción física.")
                 notifyLocalMutation("invoices")
                 return Result.success(Unit)
             }
@@ -1484,27 +1463,21 @@ class ReceptionRepository(
                 "Solo supervisores o administradores pueden editar la relación con el catálogo."
             }
             if (useSupabase) {
-                val arr = supabaseHttp().restGet("invoice_items", mapOf("id" to "eq.${item.id}", "select" to "version"))
-                val ver = arr.optJSONObject(0)?.optLong("version", item.version) ?: item.version
-                val patch = JSONObject().apply {
-                    put("internal_product_id", internalProductId ?: JSONObject.NULL)
-                    put("matched_product_name", matchedProductName?.take(240) ?: JSONObject.NULL)
-                    put("catalog_code1", catalogCode1?.take(64) ?: JSONObject.NULL)
-                    put("catalog_code2", catalogCode2?.take(64) ?: JSONObject.NULL)
-                    put("association_status", associationStatus.name)
-                    put("association_justification", justification?.take(400) ?: JSONObject.NULL)
-                    put("association_override_by_uid", (if (!overrideReason.isNullOrBlank()) uid else item.associationOverrideByUid) ?: JSONObject.NULL)
-                    put("association_override_by_name", (if (!overrideReason.isNullOrBlank()) actor.displayName else item.associationOverrideByName) ?: JSONObject.NULL)
-                    put("association_override_reason", (overrideReason?.take(300) ?: item.associationOverrideReason) ?: JSONObject.NULL)
-                    put("version", ver + 1L)
-                }
-                supabaseHttp().restPatch("invoice_items", mapOf("id" to "eq.${item.id}"), patch.toString())
-                writeAuditLog(
-                    actor,
-                    "ITEM_CATALOG_ASSOCIATED",
-                    "invoices/$invoiceId/items",
-                    item.id,
-                    "Partida ${item.productCode} asociada a ${matchedProductName ?: internalProductId ?: "sin asignar"} (${associationStatus.labelEs}).",
+                supabaseHttp().rpc(
+                    "fn_update_invoice_item_association",
+                    JSONObject().apply {
+                        put("p_invoice_id", invoiceId)
+                        put("p_item_id", item.id)
+                        put("p_internal_product_id", internalProductId ?: JSONObject.NULL)
+                        put("p_matched_product_name", matchedProductName?.take(240) ?: JSONObject.NULL)
+                        put("p_catalog_code1", catalogCode1?.take(64) ?: JSONObject.NULL)
+                        put("p_catalog_code2", catalogCode2?.take(64) ?: JSONObject.NULL)
+                        put("p_association_status", associationStatus.name)
+                        put(
+                            "p_reason",
+                            (overrideReason?.take(300) ?: justification?.take(300)) ?: JSONObject.NULL,
+                        )
+                    },
                 )
                 notifyLocalMutation("invoice_items")
                 return Result.success(Unit)
@@ -1560,23 +1533,14 @@ class ReceptionRepository(
                 "Solo supervisores o administradores pueden excluir conceptos no inventariables."
             }
             if (useSupabase) {
-                val http = supabaseHttp()
-                val arr = http.restGet("invoice_items", mapOf("id" to "eq.$itemId", "select" to "version"))
-                val ver = arr.optJSONObject(0)?.optLong("version", 1L) ?: 1L
-                val patch = JSONObject().apply {
-                    put("excluded_non_inventory", excluded)
-                    put("exclusion_reason", if (excluded) reason.ifBlank { "Concepto no inventariable" }.take(200) else JSONObject.NULL)
-                    put("association_status", if (excluded) ProductAssociationStatus.NON_INVENTORY.name else ProductAssociationStatus.PENDING.name)
-                    put("version", ver + 1L)
-                }
-                http.restPatch("invoice_items", mapOf("id" to "eq.$itemId"), patch.toString())
-                http.rpc("fn_recompute_invoice_totals", JSONObject().apply { put("p_invoice_id", invoiceId) })
-                writeAuditLog(
-                    actor,
-                    if (excluded) "ITEM_EXCLUDED_NON_INVENTORY" else "ITEM_INCLUDED_INVENTORY",
-                    "invoices/$invoiceId/items",
-                    itemId,
-                    if (excluded) "Concepto excluido del conteo físico ($reason)." else "Concepto reactivado para conteo físico.",
+                supabaseHttp().rpc(
+                    "fn_toggle_item_non_inventory",
+                    JSONObject().apply {
+                        put("p_invoice_id", invoiceId)
+                        put("p_item_id", itemId)
+                        put("p_excluded", excluded)
+                        put("p_reason", reason.ifBlank { "Concepto no inventariable" }.take(200))
+                    },
                 )
                 notifyLocalMutation("invoice_items")
                 notifyLocalMutation("invoices")
@@ -1643,7 +1607,7 @@ class ReceptionRepository(
     // --- CONCURRENT WORK SESSION LOCKS & PHYSICAL LOTS ---
 
     suspend fun acquireOrRenewCountLock(
-        actor: UserAccount,
+        @Suppress("UNUSED_PARAMETER") actor: UserAccount,
         invoiceId: String,
         itemId: String,
         sessionId: String,
@@ -1653,78 +1617,34 @@ class ReceptionRepository(
         val uid = requireUserId()
         if (useSupabase) {
             return try {
-                val http = supabaseHttp()
-                val invArr = http.restGet("invoices", mapOf("id" to "eq.$invoiceId", "limit" to "1"))
-                val inv = invArr.optJSONObject(0)?.toInvoice()
-                    ?: throw IllegalStateException("La factura seleccionada no existe.")
-                if (!inv.statusEnum.isOpenForCounting()) {
-                    throw IllegalStateException("La recepción está ${inv.statusEnum.labelEs.lowercase()} y no admite nuevos conteos.")
-                }
-                val itemArr = http.restGet("invoice_items", mapOf("id" to "eq.$itemId", "limit" to "1"))
-                val item = itemArr.optJSONObject(0)?.toInvoiceItem()
-                    ?: throw IllegalStateException("La partida solicitada no existe.")
-                if (item.excludedNonInventory) {
-                    throw IllegalStateException("Este concepto fue excluido como no inventariable.")
-                }
-
-                val nowMs = System.currentTimeMillis()
-                val lotKey = CodeInterpreter.normalize(boxOrLotId)
-                if (lotKey.isNotBlank()) {
-                    val lotArr = http.restGet(
-                        "physical_lot_reservations",
-                        mapOf("invoice_id" to "eq.$invoiceId", "lot_key" to "eq.$lotKey", "limit" to "1"),
-                    )
-                    if (lotArr.length() > 0) {
-                        val lot = lotArr.optJSONObject(0).toPhysicalLotReservation()
-                        val ownerName = lot.reservedByName.ifBlank { "otro empleado" }
-                        if (lot.status == "CONFIRMED") throw DuplicateLotException(boxOrLotId.trim(), ownerName)
-                        if (lot.status == "IN_PROCESS" && lot.reservedByUid != uid) throw ItemLockedByOtherException(ownerName)
-                    }
-                }
-
-                val existingLocks = http.restGet(
-                    "count_locks",
-                    mapOf("invoice_id" to "eq.$invoiceId", "item_id" to "eq.$itemId", "limit" to "1"),
+                val raw = supabaseHttp().rpc(
+                    "fn_acquire_count_lock",
+                    JSONObject().apply {
+                        put("p_invoice_id", invoiceId)
+                        put("p_item_id", itemId)
+                        put("p_session_id", sessionId.take(128))
+                        put("p_duration_seconds", lockDurationSeconds.coerceIn(60L, 1800L))
+                        put("p_box_or_lot_id", boxOrLotId.trim().ifBlank { null } ?: JSONObject.NULL)
+                    },
                 )
-                if (existingLocks.length() > 0) {
-                    val existing = existingLocks.optJSONObject(0).toCountLock()
-                    if (existing.isEffectivelyActive(nowMs) && existing.lockedByUid != uid) {
-                        throw ItemLockedByOtherException(existing.lockedByName.ifBlank { "otro compañero" })
+                val obj = JSONObject(raw)
+                val acquired = obj.optBoolean("acquired", false)
+                val serverNow = obj.optLong("server_now_epoch_ms", System.currentTimeMillis())
+                val serverExp = obj.optLong("expires_at_epoch_ms", serverNow + (lockDurationSeconds.coerceIn(60L, 1800L) * 1000L))
+                if (!acquired) {
+                    val lockedUid = obj.optString("locked_by_uid", "")
+                    val lockedName = obj.optString("locked_by_name", "otro compañero").ifBlank { "otro compañero" }
+                    val otherSession = obj.optString("session_id", "")
+                    if (lockedUid == uid) {
+                        throw ItemLockedByOtherSessionException(lockedName, otherSession)
+                    } else {
+                        throw ItemLockedByOtherException(lockedName)
                     }
                 }
-
-                val newExpiresAt = nowMs + (lockDurationSeconds.coerceIn(60L, 1800L) * 1000L)
-                val lockRow = JSONObject().apply {
-                    put("id", "${invoiceId}__${itemId}".take(120))
-                    put("invoice_id", invoiceId)
-                    put("item_id", itemId)
-                    put("organization_id", MATHERRAM_ORG_ID)
-                    put("locked_by_uid", uid)
-                    put("locked_by_name", actor.displayName.take(120))
-                    put("session_id", sessionId.take(128))
-                    put("active", true)
-                    put("expires_at_epoch_ms", newExpiresAt)
-                }
-                http.restUpsert("count_locks", JSONArray().put(lockRow).toString(), onConflict = "invoice_id,item_id")
-
-                if (lotKey.isNotBlank()) {
-                    val lotRow = JSONObject().apply {
-                        put("id", "${invoiceId}_$lotKey".take(120))
-                        put("invoice_id", invoiceId)
-                        put("item_id", itemId)
-                        put("lot_key", lotKey)
-                        put("raw_lot_label", boxOrLotId.trim().take(64))
-                        put("status", "IN_PROCESS")
-                        put("reserved_by_uid", uid)
-                        put("reserved_by_name", actor.displayName.take(120))
-                        put("quantity", 0L)
-                        put("organization_id", MATHERRAM_ORG_ID)
-                    }
-                    http.restUpsert("physical_lot_reservations", JSONArray().put(lotRow).toString(), onConflict = "id")
-                }
+                val alignedExpiresAt = System.currentTimeMillis() + (serverExp - serverNow).coerceAtLeast(1000L)
                 notifyLocalMutation("count_locks")
                 notifyLocalMutation("physical_lot_reservations")
-                Result.success(newExpiresAt)
+                Result.success(alignedExpiresAt)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1826,20 +1746,39 @@ class ReceptionRepository(
         invoiceId: String,
         itemId: String,
         lockDurationSeconds: Long = DEFAULT_LOCK_DURATION_SECONDS,
+        sessionId: String = "",
     ): Result<Long> {
         val uid = requireUserId()
         if (useSupabase) {
             return try {
-                val newExpiresAt = System.currentTimeMillis() + (lockDurationSeconds.coerceIn(60L, 1800L) * 1000L)
-                supabaseHttp().restPatch(
-                    "count_locks",
-                    mapOf("invoice_id" to "eq.$invoiceId", "item_id" to "eq.$itemId", "locked_by_uid" to "eq.$uid"),
+                val effectiveSession = sessionId.trim()
+                if (effectiveSession.isBlank()) {
+                    return Result.failure(IllegalStateException("Sesión de dispositivo faltante para renovar reserva."))
+                }
+                val raw = supabaseHttp().rpc(
+                    "fn_renew_count_lock",
                     JSONObject().apply {
-                        put("active", true)
-                        put("expires_at_epoch_ms", newExpiresAt)
-                    }.toString(),
+                        put("p_invoice_id", invoiceId)
+                        put("p_item_id", itemId)
+                        put("p_session_id", effectiveSession)
+                        put("p_duration_seconds", lockDurationSeconds.coerceIn(60L, 1800L))
+                    },
                 )
-                Result.success(newExpiresAt)
+                val obj = JSONObject(raw)
+                val renewed = obj.optBoolean("renewed", false)
+                val state = obj.optString("state", "CONFLICT")
+                if (!renewed) {
+                    val msg = when (state) {
+                        "TAKEN_BY_OTHER" -> "La partida fue tomada por ${obj.optString("locked_by_name", "otro usuario")}."
+                        "RELEASED" -> "La reserva de esta partida fue liberada."
+                        "EXPIRED" -> "La reserva de esta partida expiró."
+                        else -> "No fue posible renovar la reserva ($state)."
+                    }
+                    return Result.failure(IllegalStateException(msg))
+                }
+                val serverNow = obj.optLong("server_now_epoch_ms", System.currentTimeMillis())
+                val serverExp = obj.optLong("expires_at_epoch_ms", serverNow + (lockDurationSeconds.coerceIn(60L, 1800L) * 1000L))
+                Result.success(System.currentTimeMillis() + (serverExp - serverNow).coerceAtLeast(1000L))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1878,6 +1817,8 @@ class ReceptionRepository(
         invoiceId: String,
         lockOrItemId: String,
         forceBySupervisor: Boolean = false,
+        sessionId: String = "",
+        reason: String = "Liberación administrativa de partida",
     ): Result<Unit> {
         val uid = requireUserId()
         if (useSupabase) {
@@ -1887,61 +1828,32 @@ class ReceptionRepository(
                     require(actor.roleEnum.canApproveCorrections()) {
                         "Solo un supervisor o administrador puede liberar reservas de otro empleado."
                     }
-                    val arr = http.restGet(
-                        "count_locks",
-                        mapOf(
-                            "invoice_id" to "eq.$invoiceId",
-                            "or" to "(id.eq.$lockOrItemId,item_id.eq.$lockOrItemId)",
-                            "limit" to "1",
-                        ),
-                    )
-                    if (arr.length() > 0) {
-                        val existing = arr.optJSONObject(0).toCountLock()
-                        http.restPatch(
-                            "count_locks",
-                            mapOf("id" to "eq.${existing.id}"),
-                            JSONObject().apply {
-                                put("active", false)
-                                put("expires_at_epoch_ms", 0L)
-                            }.toString(),
-                        )
-                        http.restDelete(
-                            "physical_lot_reservations",
-                            mapOf(
-                                "invoice_id" to "eq.$invoiceId",
-                                "item_id" to "eq.${existing.itemId}",
-                                "status" to "eq.IN_PROCESS",
-                            ),
-                        )
-                        writeAuditLog(
-                            actor = actor,
-                            action = "LOCK_FORCE_RELEASED",
-                            targetCollection = "invoices/$invoiceId/locks",
-                            targetId = existing.id,
-                            summary = "Sesión de revisión liberada por supervisor (empleado: ${existing.lockedByName}).",
-                        )
+                    val targetItemId = if (lockOrItemId.startsWith("${invoiceId}__")) {
+                        lockOrItemId.removePrefix("${invoiceId}__")
+                    } else {
+                        lockOrItemId
                     }
-                } else {
-                    http.restPatch(
-                        "count_locks",
-                        mapOf("invoice_id" to "eq.$invoiceId", "item_id" to "eq.$lockOrItemId", "locked_by_uid" to "eq.$uid"),
+                    http.rpc(
+                        "fn_admin_force_release_count_lock",
                         JSONObject().apply {
-                            put("active", false)
-                            put("expires_at_epoch_ms", 0L)
-                        }.toString(),
+                            put("p_invoice_id", invoiceId)
+                            put("p_item_id", targetItemId)
+                            put("p_reason", reason.trim().ifBlank { "Liberación administrativa de partida" }.take(300))
+                        },
                     )
-                    http.restDelete(
-                        "physical_lot_reservations",
-                        mapOf(
-                            "invoice_id" to "eq.$invoiceId",
-                            "item_id" to "eq.$lockOrItemId",
-                            "reserved_by_uid" to "eq.$uid",
-                            "status" to "eq.IN_PROCESS",
-                        ),
+                } else {
+                    http.rpc(
+                        "fn_release_count_lock",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoiceId)
+                            put("p_item_id", lockOrItemId)
+                            put("p_session_id", sessionId.trim())
+                        },
                     )
                 }
                 notifyLocalMutation("count_locks")
                 notifyLocalMutation("physical_lot_reservations")
+                notifyLocalMutation("invoice_items")
                 Result.success(Unit)
             } catch (e: CancellationException) {
                 throw e
@@ -2022,6 +1934,7 @@ class ReceptionRepository(
         evidencePhotos: List<EvidencePhotoRecord>,
         receivedAtDeviceMs: Long = System.currentTimeMillis(),
         accommodatedAtDeviceMs: Long = System.currentTimeMillis(),
+        sessionId: String = "",
     ): Result<Unit> {
         if (useSupabase) {
             return submitReceptionMovementSupabase(
@@ -2038,6 +1951,7 @@ class ReceptionRepository(
                 evidencePhotos = evidencePhotos,
                 receivedAtDeviceMs = receivedAtDeviceMs,
                 accommodatedAtDeviceMs = accommodatedAtDeviceMs,
+                sessionId = sessionId,
             )
         }
         val itemPath = "invoices/$invoiceId/items/$itemId"
@@ -2439,6 +2353,7 @@ class ReceptionRepository(
         evidencePhotos: List<EvidencePhotoRecord>,
         receivedAtDeviceMs: Long,
         accommodatedAtDeviceMs: Long,
+        sessionId: String = "",
     ): Result<Unit> {
         val uid = requireUserId()
         val cleanOpId = operationId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120)
@@ -2499,23 +2414,6 @@ class ReceptionRepository(
             }
         }
 
-        val cleanLot = CodeInterpreter.normalize(boxOrLotId)
-        val lotResJson = if (cleanLot.isNotBlank()) {
-            JSONObject().apply {
-                put("id", "${invoiceId}_$cleanLot".take(120))
-                put("invoice_id", invoiceId)
-                put("item_id", itemId)
-                put("lot_key", cleanLot)
-                put("raw_lot_label", boxOrLotId.trim().take(64))
-                put("status", "CONFIRMED")
-                put("reserved_by_uid", uid)
-                put("reserved_by_name", actor.displayName.take(120))
-                put("operation_id", cleanOpId)
-                put("quantity", receivedQuantity.toLong())
-                put("organization_id", MATHERRAM_ORG_ID)
-            }
-        } else null
-
         val rpcPayload = JSONObject().apply {
             put("p_operation_id", cleanOpId)
             put("p_invoice_id", invoiceId)
@@ -2531,45 +2429,12 @@ class ReceptionRepository(
             put("p_zero_confirmed", zeroConfirmed)
             put("p_received_at_device_ms", receivedAtDeviceMs)
             put("p_accommodated_at_device_ms", accommodatedAtDeviceMs)
+            put("p_session_id", sessionId.trim().ifBlank { null } ?: JSONObject.NULL)
+            put("p_evidence_photos_payload", evidencePhotosJson)
         }
 
         return try {
-            val http = supabaseHttp()
-            if (cleanLot.isNotBlank()) {
-                val existingLots = http.restGet(
-                    "physical_lot_reservations",
-                    mapOf("invoice_id" to "eq.$invoiceId", "lot_key" to "eq.$cleanLot", "limit" to "1"),
-                )
-                if (existingLots.length() > 0) {
-                    val existing = existingLots.optJSONObject(0).toPhysicalLotReservation()
-                    val ownerName = existing.reservedByName.ifBlank { "otro compañero" }
-                    if (existing.status == "CONFIRMED") throw DuplicateLotException(boxOrLotId.trim(), ownerName)
-                    if (existing.status == "IN_PROCESS" && existing.reservedByUid != uid) {
-                        throw ItemLockedByOtherException(ownerName)
-                    }
-                }
-            }
-
-            if (evidencePhotosJson.length() > 0) {
-                http.restUpsert("evidence_photos", evidencePhotosJson.toString(), onConflict = "id")
-            }
-            if (lotResJson != null) {
-                http.restUpsert(
-                    "physical_lot_reservations",
-                    JSONArray().put(lotResJson).toString(),
-                    onConflict = "id",
-                )
-            }
-            http.rpc("fn_record_reception_movement", rpcPayload)
-
-            val whDesc = allocations.joinToString(", ") { "${it.warehouseId}:${it.quantity}" }.ifBlank { "Solo anaquel" }
-            writeAuditLog(
-                actor = actor,
-                action = "MOVEMENT_CONFIRMED",
-                targetCollection = "invoices/$invoiceId/movements",
-                targetId = cleanOpId,
-                summary = "Movimiento registrado: +$receivedQuantity pzas (anaquel $shelfQuantity / $whDesc).",
-            )
+            supabaseHttp().rpc("fn_record_reception_movement_v2", rpcPayload)
             notifyLocalMutation("*")
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -2577,10 +2442,6 @@ class ReceptionRepository(
         } catch (e: SupabaseException) {
             val transient = e.httpStatus == 0 || e.isServerPaused || e.isRateLimited || e.httpStatus >= 500
             if (transient && appContext != null) {
-                val queuedPayload = JSONObject(rpcPayload.toString()).apply {
-                    if (evidencePhotosJson.length() > 0) put("_evidencePhotos", evidencePhotosJson)
-                    if (lotResJson != null) put("_lotReservation", lotResJson)
-                }
                 withContext(Dispatchers.IO) {
                     localCache()?.enqueuePendingSyncOp(
                         PendingSyncOp(
@@ -2588,7 +2449,7 @@ class ReceptionRepository(
                             invoiceId = invoiceId,
                             itemId = itemId,
                             opType = SyncOpType.RECORD_MOVEMENT,
-                            payloadJson = queuedPayload.toString(),
+                            payloadJson = rpcPayload.toString(),
                         ),
                     )
                     OfflineSyncWorker.schedule(appContext, immediate = false)
@@ -2652,25 +2513,12 @@ class ReceptionRepository(
         targetId: String,
         summary: String,
     ) {
-        val logId = "aud_${UUID.randomUUID().toString().replace("-", "").take(20)}"
-        val safeTarget = targetId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120).ifBlank { "ref" }
         if (useSupabase) {
-            runCatching {
-                val obj = JSONObject().apply {
-                    put("id", logId)
-                    put("action", action.take(64))
-                    put("actor_uid", actor.userId)
-                    put("actor_name", actor.displayName.take(120))
-                    put("actor_role", actor.role)
-                    put("target_collection", targetCollection.take(64))
-                    put("target_id", safeTarget)
-                    put("summary", summary.take(600))
-                    put("organization_id", MATHERRAM_ORG_ID)
-                }
-                supabaseHttp().restUpsert("audit_logs", JSONArray().put(obj).toString(), onConflict = "id")
-            }
+            // En Supabase las funciones RPC registran audit_logs transaccionalmente en el servidor.
             return
         }
+        val logId = "aud_${UUID.randomUUID().toString().replace("-", "").take(20)}"
+        val safeTarget = targetId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120).ifBlank { "ref" }
         runCatching {
             db.collection("auditLogs").document(logId).set(
                 mapOf(
@@ -2699,27 +2547,12 @@ class ReceptionRepository(
         referenceId: String,
         createdByUid: String,
     ) {
-        val notifId = "ntf_${UUID.randomUUID().toString().replace("-", "").take(18)}"
-        val roleStr = targetRole?.name ?: "USER"
         if (useSupabase) {
-            runCatching {
-                val obj = JSONObject().apply {
-                    put("id", notifId)
-                    put("target_role", roleStr)
-                    if (!targetUid.isNullOrBlank()) put("target_uid", targetUid)
-                    put("type", type.name)
-                    put("title", title.take(160))
-                    put("body", body.take(500))
-                    put("reference_collection", referenceCollection.take(64))
-                    put("reference_id", referenceId.take(128))
-                    put("read_by_uids", JSONArray())
-                    put("created_by_uid", createdByUid)
-                    put("organization_id", MATHERRAM_ORG_ID)
-                }
-                supabaseHttp().restUpsert("notifications", JSONArray().put(obj).toString(), onConflict = "id")
-            }
+            // En Supabase las notificaciones operativas se emiten de forma atómica desde los RPCs.
             return
         }
+        val notifId = "ntf_${UUID.randomUUID().toString().replace("-", "").take(18)}"
+        val roleStr = targetRole?.name ?: "USER"
         runCatching {
             db.collection("notifications").document(notifId).set(
                 mutableMapOf<String, Any?>(

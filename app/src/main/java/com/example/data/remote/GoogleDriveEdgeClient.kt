@@ -150,6 +150,25 @@ data class RetryDriveDeletionsResult(
     val manualReviewFolderItems: List<FolderCleanupItem> = emptyList(),
 )
 
+data class TaskDeleteResult(
+    val taskId: String,
+    val title: String = "",
+    val driveRowsDeleted: Int = 0,
+    val driveFilesDeleted: Int = 0,
+    val pendingQueueCount: Int = 0,
+    val foldersDeleted: Int = 0,
+    val pendingFolderQueueCount: Int = 0,
+    val foldersPendingReview: Int = 0,
+    val alreadyDeleted: Boolean = false,
+)
+
+data class UserDeleteResult(
+    val targetUserId: String,
+    val mode: String = "SOFT_DELETED_TOMBSTONE",
+    val authDeleted: Boolean = true,
+    val sessionsRevoked: Boolean = true,
+)
+
 class GoogleDriveEdgeClient(
     private val httpClient: SupabaseHttpClient,
 ) {
@@ -287,6 +306,29 @@ class GoogleDriveEdgeClient(
         JSONObject(raw)
     }
 
+    suspend fun adminDeleteEmployee(
+        targetUserId: String,
+        reason: String,
+    ): Result<UserDeleteResult> = runCatching {
+        val payload = JSONObject().apply {
+            put("action", "delete_user")
+            put("targetUserId", targetUserId)
+            put("reason", reason)
+        }.toString()
+        val raw = httpClient.callEdgeFunctionRaw(
+            functionName = "admin-users",
+            method = "POST",
+            body = payload.toRequestBody(JSON_MEDIA),
+        ).decodeToString()
+        val json = JSONObject(raw)
+        UserDeleteResult(
+            targetUserId = json.optString("targetUserId", targetUserId),
+            mode = json.optString("deletionMode").ifBlank { json.optString("mode", "TOMBSTONE") },
+            authDeleted = json.optBoolean("authDeleted", true),
+            sessionsRevoked = json.optBoolean("sessionsRevoked", true),
+        )
+    }
+
     suspend fun triggerBackupToDrive(): Result<BackupExportResult> = runCatching {
         val raw = httpClient.callEdgeFunctionRaw(
             functionName = "backup-export",
@@ -354,6 +396,43 @@ class GoogleDriveEdgeClient(
             )
         }
         parseDeleteResult(raw, invoiceId, operationId)
+    }
+
+    suspend fun deleteTask(
+        taskId: String,
+        reason: String,
+        operationId: String? = null,
+    ): Result<TaskDeleteResult> = runCatching {
+        val payload = JSONObject().apply {
+            put("taskId", taskId)
+            put("reason", reason)
+            if (!operationId.isNullOrBlank()) put("operationId", operationId)
+        }.toString()
+        val raw = try {
+            httpClient.callEdgeFunctionRaw(
+                functionName = "drive-proxy",
+                queryParams = mapOf("action" to "delete_task"),
+                method = "POST",
+                body = payload.toRequestBody(JSON_MEDIA),
+            ).decodeToString()
+        } catch (err: SupabaseException) {
+            throw mapDriveProxyError(
+                err,
+                "Despliega la Edge Function actualizada 'drive-proxy' y la migración '202612220004_security_deletions_and_sync_hardening.sql' en Supabase para eliminar tareas.",
+            )
+        }
+        val json = JSONObject(raw)
+        TaskDeleteResult(
+            taskId = json.optString("taskId", taskId),
+            title = json.optString("title", ""),
+            driveRowsDeleted = json.optInt("driveRowsDeleted", 0),
+            driveFilesDeleted = json.optInt("driveFilesDeleted", 0),
+            pendingQueueCount = json.optInt("pendingQueueCount", 0),
+            foldersDeleted = json.optInt("foldersDeleted", 0),
+            pendingFolderQueueCount = json.optInt("pendingFolderQueueCount", 0),
+            foldersPendingReview = json.optInt("foldersPendingReview", 0),
+            alreadyDeleted = json.optBoolean("alreadyDeleted", false),
+        )
     }
 
     private fun mapDriveProxyError(

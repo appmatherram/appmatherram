@@ -49,6 +49,7 @@ data class LocalPdfExtractionResult(
     val warnings: List<String>,
     val digitalPagesCount: Int,
     val ocrPagesCount: Int,
+    val failedOcrPages: List<Int> = emptyList(),
 )
 
 /**
@@ -86,7 +87,14 @@ class LocalInvoiceExtractor(private val context: Context) {
     ): Result<LocalPdfExtractionResult> = withContext(Dispatchers.IO) {
         try {
             onProgress("Verificando documento PDF…")
-            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            val maxPdfBytes = 25L * 1024L * 1024L
+            val preSize = resolveUriByteSize(uri)
+            if (preSize != null && preSize > maxPdfBytes) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("El archivo PDF supera el límite operativo de 25 MB."),
+                )
+            }
+            val rawBytes = readUriWithLimit(uri, maxPdfBytes)
                 ?: return@withContext Result.failure(IllegalArgumentException("No se pudo leer el archivo seleccionado."))
 
             if (rawBytes.size < 8 || !isPdfHeader(rawBytes)) {
@@ -94,14 +102,10 @@ class LocalInvoiceExtractor(private val context: Context) {
                     IllegalArgumentException("El archivo seleccionado no es un documento PDF válido."),
                 )
             }
-            if (rawBytes.size > 25 * 1024 * 1024) {
-                return@withContext Result.failure(
-                    IllegalArgumentException("El archivo PDF supera el límite operativo de 25 MB."),
-                )
-            }
 
             onProgress("Optimizando estructura PDF localmente…")
             ensurePdfBoxInitialized()
+            val originalSha256 = computeSha256Hex(rawBytes)
             val optResult = PdfOptimizer.optimizePdfBytes(rawBytes, context)
             val effectiveBytes = optResult.bytes
             val sha256 = computeSha256Hex(effectiveBytes)
@@ -109,6 +113,13 @@ class LocalInvoiceExtractor(private val context: Context) {
             val invoicesDir = File(context.filesDir, "invoices").apply { mkdirs() }
             val localFile = File(invoicesDir, "$sha256.pdf")
             FileOutputStream(localFile).use { it.write(effectiveBytes) }
+            val localOriginalFile = if (sha256 != originalSha256) {
+                File(invoicesDir, "${originalSha256}_orig.pdf").also { orig ->
+                    if (!orig.exists()) FileOutputStream(orig).use { it.write(rawBytes) }
+                }
+            } else {
+                localFile
+            }
             if (optResult.status == PdfOptimizationStatus.OPTIMIZED && optResult.originalBytes > optResult.finalBytes) {
                 Log.i(
                     TAG,
@@ -119,6 +130,7 @@ class LocalInvoiceExtractor(private val context: Context) {
             val tokensByPage = linkedMapOf<Int, List<PositionedToken>>()
             var digitalPages = 0
             var ocrPages = 0
+            val failedOcrPages = mutableListOf<Int>()
             var pageCount = 0
 
             // Paso 1: Intentar extracción digital nativa con coordenadas X/Y vía PDFBox-Android
@@ -164,9 +176,16 @@ class LocalInvoiceExtractor(private val context: Context) {
                             onProgress("Ejecutando OCR local en página escaneada $pageNum de $pageCount…")
                             val bmp = renderPageToBitmap(renderer, pageIdx, targetWidth = OCR_RENDER_WIDTH_PX)
                             try {
-                                val visionText = runCatching {
+                                val visionResult = runCatching {
                                     localTextRecognizer.process(InputImage.fromBitmap(bmp, 0)).await()
-                                }.getOrNull()
+                                }
+                                if (visionResult.isFailure) {
+                                    Log.w(TAG, "Fallo OCR en página $pageNum", visionResult.exceptionOrNull())
+                                    failedOcrPages.add(pageNum)
+                                    tokensByPage[pageNum] = emptyList()
+                                    continue
+                                }
+                                val visionText = visionResult.getOrNull()
                                 val ocrTokens = mutableListOf<PositionedToken>()
                                 visionText?.textBlocks?.forEach { block ->
                                     block.lines.forEach { line ->
@@ -224,11 +243,25 @@ class LocalInvoiceExtractor(private val context: Context) {
                 knownSupplierRules = knownSupplierRules,
             )
 
+            val combinedWarnings = parsed.warnings.toMutableList()
+            if (failedOcrPages.isNotEmpty()) {
+                combinedWarnings.add(
+                    0,
+                    "El reconocimiento OCR falló en la(s) página(s) ${failedOcrPages.joinToString(", ")}; revisa y completa esas partidas manualmente.",
+                )
+            }
+
             val modeSummary = buildString {
                 when {
-                    digitalPages > 0 && ocrPages == 0 -> append("PDF digital ($digitalPages pág.)")
-                    ocrPages > 0 && digitalPages == 0 -> append("OCR local ML Kit ($ocrPages pág.)")
-                    else -> append("Híbrido local: $digitalPages pág. digitales + $ocrPages pág. OCR")
+                    digitalPages > 0 && ocrPages == 0 && failedOcrPages.isEmpty() ->
+                        append("PDF digital ($digitalPages pág.)")
+                    ocrPages > 0 && digitalPages == 0 && failedOcrPages.isEmpty() ->
+                        append("OCR local ML Kit ($ocrPages pág.)")
+                    else ->
+                        append("Híbrido local: $digitalPages pág. digitales + $ocrPages pág. OCR")
+                }
+                if (failedOcrPages.isNotEmpty()) {
+                    append(" · ${failedOcrPages.size} pág. sin OCR")
                 }
                 parsed.appliedRule?.let { r ->
                     append(" · Plantilla ${r.templateId} (v${r.formatVersion})")
@@ -250,6 +283,8 @@ class LocalInvoiceExtractor(private val context: Context) {
                 items = parsed.items,
                 extractionNote = modeSummary,
                 appliedTemplateId = parsed.appliedRule?.templateId,
+                localOriginalPdfPath = localOriginalFile.absolutePath,
+                originalFileSha256 = originalSha256,
             )
 
             Result.success(
@@ -259,9 +294,10 @@ class LocalInvoiceExtractor(private val context: Context) {
                     previewRows = parsed.previewRows,
                     layoutSignature = parsed.layoutSignature,
                     appliedRule = parsed.appliedRule,
-                    warnings = parsed.warnings,
+                    warnings = combinedWarnings,
                     digitalPagesCount = digitalPages,
                     ocrPagesCount = ocrPages,
+                    failedOcrPages = failedOcrPages,
                 ),
             )
         } catch (e: CancellationException) {
@@ -392,6 +428,41 @@ class LocalInvoiceExtractor(private val context: Context) {
     private fun computeSha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun resolveUriByteSize(uri: Uri): Long? {
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                    val sz = cursor.getLong(0)
+                    if (sz > 0L) return sz
+                }
+            }
+        }
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                afd.length.takeIf { it > 0L }
+            }
+        }.getOrNull()
+    }
+
+    private fun readUriWithLimit(uri: Uri, maxBytes: Long): ByteArray? {
+        val stream = context.contentResolver.openInputStream(uri) ?: return null
+        return stream.use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("El archivo PDF supera el límite operativo de 25 MB.")
+                }
+                out.write(buf, 0, read)
+            }
+            out.toByteArray()
+        }
     }
 
     private fun resolveFileName(uri: Uri): String? {

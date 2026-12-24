@@ -151,7 +151,10 @@ test("Storage optimization and reception deletion migration + Edge Functions + m
 
   const adminTs = fs.readFileSync("supabase/functions/admin-users/index.ts", "utf8");
   assert.ok(adminTs.includes('action === "prune_storage"'));
-  assert.ok(adminTs.includes("fn_prune_ephemeral_tables"));
+  assert.ok(
+    adminTs.includes("fn_admin_prune_ephemeral_tables") || adminTs.includes("fn_prune_ephemeral_tables"),
+    "admin-users must invoke org-scoped or ephemeral table pruning RPC",
+  );
 
   const mappersKt = fs.readFileSync("app/src/main/java/com/example/data/remote/SupabaseMappers.kt", "utf8");
   const toSupabaseJsonBlock = mappersKt.slice(mappersKt.indexOf("fun MasterProduct.toSupabaseJson()"));
@@ -489,12 +492,20 @@ test("Migration 202612200002, drive-proxy, and Android enforce real Drive ID lin
   const teamKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/AccountTeamScreen.kt", "utf8");
   assert.ok(repoKt.includes('put("drive_pdf_file_id"'));
   assert.ok(repoKt.includes('put("drive_xml_file_id"'));
-  assert.ok(repoKt.includes('http.restUpsert("invoice_documents"'));
+  assert.ok(
+    repoKt.includes('http.rpc(\n                        "fn_create_invoice_with_items"') ||
+      repoKt.includes('http.restUpsert("invoice_documents"'),
+    "ReceptionRepository must persist invoice_documents atomically via fn_create_invoice_with_items or restUpsert",
+  );
+  assert.ok(repoKt.includes('put("p_documents", docsArr)') || repoKt.includes('http.restUpsert("invoice_documents"'));
   assert.ok(repoKt.includes('put("sha256_hash", photo.sha256Hash)'));
   assert.ok(repoKt.includes("takeIf { !it.deduplicated }?.googleDriveFileId"));
   assert.ok(edgeKt.includes("require(dryRun || confirmDelete)"));
   assert.ok(teamKt.includes("orphan_delete_confirm_checkbox"));
-  assert.ok(workerKt.includes('put("organization_id"'));
+  assert.ok(
+    workerKt.includes('put("organization_id"') || workerKt.includes('fn_attach_reception_evidence_photo'),
+    "OfflineSyncWorker must scope evidence photos via server RPC or explicit organization_id",
+  );
 });
 
 test("Fictitious-file end-to-end simulation validates upload linking, safe deletion, missing-link guard, and orphan recovery", () => {
@@ -2652,5 +2663,213 @@ test("Legacy ownership recovery + immediate new-folder cleanup simulation handle
   assert.equal(driveFolders.has("fld_new_inv_leased"), true, "Leased folder must stay intact in MANUAL_REVIEW");
 });
 
+test("Migration 202612220004, hardened Edge Functions, and Android labels enforce user/task/announcement deletions, org metrics, and read-vs-confirm separation", () => {
+  const mig0013 = fs.readFileSync("supabase/migrations/202612220004_security_deletions_and_sync_hardening.sql", "utf8");
+  const adminTs = fs.readFileSync("supabase/functions/admin-users/index.ts", "utf8");
+  const backupTs = fs.readFileSync("supabase/functions/backup-export/index.ts", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+  const tasksRepoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/TasksAnnouncementsRepository.kt", "utf8");
+  const mainVmKt = fs.readFileSync("app/src/main/java/com/example/ui/viewmodel/MainViewModel.kt", "utf8");
+  const compKt = fs.readFileSync("app/src/main/java/com/example/ui/components/MatherramComponents.kt", "utf8");
 
+  // 1. Product catalog untouched
+  assert.ok(!/\b(TRUNCATE|DROP|ALTER TABLE|DELETE FROM|UPDATE)\s+public\.products\b/i.test(mig0013));
 
+  // 2. User deletion & DELETED status
+  assert.ok(mig0013.includes("DROP CONSTRAINT IF EXISTS users_id_fkey"));
+  assert.ok(mig0013.includes("'DELETED'"));
+  assert.ok(mig0013.includes("ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ"));
+  const delUserBody = extractFunctionBody(mig0013, "fn_admin_delete_user");
+  assert.ok(delUserBody.includes("p_actor_uid = p_target_uid"));
+  assert.ok(delUserBody.includes("FOR UPDATE"));
+  assert.ok(delUserBody.includes("v_active_admin_count <= 1"));
+  assert.ok(delUserBody.includes("v_has_restrict_refs"));
+  assert.ok(delUserBody.includes("'EMPLOYEE_DELETED'"));
+
+  // 3. Org-scoped health & pruning
+  const healthBody = extractFunctionBody(mig0013, "fn_get_org_system_health_metrics");
+  assert.ok(healthBody.includes("WHERE organization_id = v_org_id"));
+  const pruneBody = extractFunctionBody(mig0013, "fn_admin_prune_ephemeral_tables");
+  assert.ok(pruneBody.includes("v_target_org_id"));
+
+  // 4. Tombstones, task & announcement deletion, MATHERRAM/Tareas dedicated leaf cleanup
+  assert.ok(mig0013.includes("CREATE TABLE IF NOT EXISTS public.deleted_entity_tombstones"));
+  assert.ok(mig0013.includes("CREATE OR REPLACE FUNCTION public.fn_delete_announcement"));
+  assert.ok(mig0013.includes("CREATE OR REPLACE FUNCTION public.fn_delete_task"));
+  assert.ok(mig0013.includes("fn_extract_matherram_task_id_from_text"));
+  assert.ok(mig0013.includes("fn_is_dedicated_leaf_folder_path"));
+  assert.ok(mig0013.includes("'matherram/tareas'"));
+  assert.ok(mig0013.includes("NOT LIKE 'matherram/tareas/%'"));
+
+  // 5. Read vs confirmation separation
+  const markReadBody = extractFunctionBody(mig0013, "fn_mark_announcement_read");
+  assert.ok(markReadBody.includes("public.announcement_reads.confirmed_at"));
+  assert.ok(markReadBody.includes("CASE WHEN COALESCE(p_confirm, FALSE) OR NOT v_ann.requires_read_confirmation THEN NOW() ELSE NULL END"));
+  const badgesBody = extractFunctionBody(mig0013, "fn_get_internal_inbox_badges");
+  assert.ok(badgesBody.includes("pending_confirm_announcements"));
+
+  // 6. Strict PUBLIC / anon revocations + PostgREST schema reload
+  for (const fnSig of [
+    "public.fn_admin_update_employee(TEXT, UUID, UUID, TEXT, TEXT, BOOLEAN, TEXT)",
+    "public.fn_admin_delete_user(TEXT, UUID, UUID, TEXT)",
+    "public.fn_admin_prune_ephemeral_tables(INT, TEXT, UUID)",
+    "public.fn_delete_announcement(TEXT, TEXT)",
+    "public.fn_delete_task(TEXT, TEXT, UUID)",
+    "public.fn_mark_announcement_read(TEXT, BOOLEAN)",
+    "public.fn_get_internal_inbox_badges()",
+  ]) {
+    assert.ok(mig0013.includes(`REVOKE ALL ON FUNCTION ${fnSig} FROM PUBLIC, anon`), `Missing PUBLIC/anon REVOKE on ${fnSig}`);
+  }
+  assert.ok(mig0013.includes("NOTIFY pgrst, 'reload schema';"));
+
+  // 7. Edge functions: admin-users delete_user + backup-export org-scoping & error checks + drive-proxy delete_task & zero .catch()
+  assert.ok(adminTs.includes('action === "delete_user"'));
+  assert.ok(adminTs.includes("auth.admin.deleteUser"));
+  assert.ok(adminTs.includes("auth.admin.signOut"));
+  assert.ok(adminTs.includes("fn_get_org_system_health_metrics"));
+  assert.ok(backupTs.includes('query.eq("organization_id", targetOrgId)'));
+  assert.ok(backupTs.includes("if (driveInsErr)"));
+  assert.ok(backupTs.includes("if (manifestErr)"));
+  assert.ok(proxyTs.includes('action === "delete_task"'));
+  assert.ok(proxyTs.includes("source_task_id: taskId"));
+  assert.ok(proxyTs.includes("if (insertErr)"));
+  assert.equal(backupTs.match(/\.catch\s*\(/g), null);
+
+  // 8. Android normalized folder labels & safe AlertDialog entrance animation
+  assert.ok(mainVmKt.includes('let { "${it}_$invoiceId" }'));
+  assert.ok(tasksRepoKt.includes('val taskLabel = "${safeTitle}_${task.id}"'));
+  const dialogEntranceBlock = compKt.slice(compKt.indexOf("fun MatherramDialogEntrance("), compKt.indexOf("fun MatherramIndeterminateProgressBar("));
+  assert.ok(dialogEntranceBlock.includes("graphicsLayer"), "MatherramDialogEntrance must use graphicsLayer fade instead of AnimatedVisibility+scaleIn");
+  assert.ok(!dialogEntranceBlock.includes("AnimatedVisibility"), "MatherramDialogEntrance must avoid AnimatedVisibility inside AlertDialog intrinsic measurement");
+});
+
+test("Hardened user deletion, task deletion, and announcement read/confirm simulation guards last admin, protects shared task evidence, and preserves history", () => {
+  // 1. User deletion atomic guards (no self-delete, no last-active-admin delete, tombstone vs hard delete)
+  const users = [
+    { id: "u_adm_1", org: "matherram", role: "ADMIN", active: true, status: "ACTIVE", username: "admin1", hasRestrictRefs: true },
+    { id: "u_adm_2", org: "matherram", role: "ADMIN", active: true, status: "ACTIVE", username: "admin2", hasRestrictRefs: false },
+    { id: "u_emp_1", org: "matherram", role: "EMPLOYEE", active: true, status: "ACTIVE", username: "ana", hasRestrictRefs: true },
+    { id: "u_emp_fresh", org: "matherram", role: "EMPLOYEE", active: true, status: "PENDING_AUTHORIZATION", username: "nuevo", hasRestrictRefs: false },
+  ];
+
+  function deleteUser(actorId, targetId) {
+    if (actorId === targetId) throw new Error("SELF_DELETE_BLOCKED");
+    const target = users.find((u) => u.id === targetId && u.org === "matherram");
+    if (!target || target.status === "DELETED") return { deleted: true, idempotent: true };
+    const activeAdmins = users.filter((u) => u.org === "matherram" && u.role === "ADMIN" && u.active && u.status === "ACTIVE").length;
+    if (target.role === "ADMIN" && target.active && target.status === "ACTIVE" && activeAdmins <= 1) {
+      throw new Error("LAST_ADMIN_PROTECTED");
+    }
+    if (target.hasRestrictRefs) {
+      target.active = false;
+      target.status = "DELETED";
+      target.username = `deleted_${target.id}`;
+      return { deleted: true, mode: "TOMBSTONE" };
+    }
+    users.splice(users.indexOf(target), 1);
+    return { deleted: true, mode: "HARD_DELETE" };
+  }
+
+  assert.throws(() => deleteUser("u_adm_1", "u_adm_1"), /SELF_DELETE_BLOCKED/);
+  assert.equal(deleteUser("u_adm_1", "u_adm_2").mode, "HARD_DELETE");
+  assert.throws(() => deleteUser("u_adm_2", "u_adm_1"), /LAST_ADMIN_PROTECTED/);
+  assert.equal(deleteUser("u_adm_1", "u_emp_1").mode, "TOMBSTONE");
+  assert.equal(deleteUser("u_adm_1", "u_emp_fresh").mode, "HARD_DELETE");
+  assert.equal(deleteUser("u_adm_1", "u_emp_1").idempotent, true);
+
+  // 2. Announcement read vs confirm separation
+  const reads = new Map();
+  function markAnnouncementRead(userId, confirm) {
+    const existing = reads.get(userId) ?? { read_at: null, confirmed_at: null };
+    const nextRead = existing.read_at ?? "2026-12-22T10:00:00Z";
+    const nextConfirm = existing.confirmed_at ?? (confirm ? "2026-12-22T10:05:00Z" : null);
+    reads.set(userId, { read_at: nextRead, confirmed_at: nextConfirm });
+    return reads.get(userId);
+  }
+  const afterOpen = markAnnouncementRead("u_emp_1", false);
+  assert.ok(afterOpen.read_at !== null);
+  assert.equal(afterOpen.confirmed_at, null);
+  const afterConfirm = markAnnouncementRead("u_emp_1", true);
+  assert.ok(afterConfirm.confirmed_at !== null);
+  // Opening again without confirm must NOT erase confirmed_at
+  const afterReopen = markAnnouncementRead("u_emp_1", false);
+  assert.equal(afterReopen.confirmed_at, afterConfirm.confirmed_at);
+});
+
+test("Migrations 202612230001..202612230005 harden RLS, session locks, atomic RPCs, catalog classification, reports, and never destroy public.products", () => {
+  const migs = [
+    "supabase/migrations/202612230001_security_rls_and_locks.sql",
+    "supabase/migrations/202612230002_reception_transactions_and_evidence.sql",
+    "supabase/migrations/202612230003_invoice_intake_incidents_and_rules_rpcs.sql",
+    "supabase/migrations/202612230004_catalog_locator_reports_and_tasks_hardening.sql",
+    "supabase/migrations/202612230005_settings_and_catalog_admin_rpcs.sql",
+  ];
+  const contents = Object.fromEntries(migs.map((m) => [m, fs.readFileSync(m, "utf8")]));
+
+  for (const [file, sql] of Object.entries(contents)) {
+    assert.ok(!/\b(TRUNCATE|DROP TABLE|DELETE FROM)\s+public\.products\b/i.test(sql),
+      `${file} must NEVER drop/truncate/delete public.products catalog`);
+    assert.ok(sql.includes("NOTIFY pgrst, 'reload schema';"), `${file} must reload PostgREST schema cache`);
+  }
+
+  const m1 = contents["supabase/migrations/202612230001_security_rls_and_locks.sql"];
+  assert.ok(m1.includes("u.active = TRUE") && m1.includes("u.status = 'ACTIVE'"), "Must use actual users.active/status columns");
+  assert.ok(!m1.includes("u.is_active"), "Must NOT reference nonexistent users.is_active column");
+  assert.ok(m1.includes("session_id TEXT"), "count_locks must support same-account session_id isolation");
+  assert.ok(
+    m1.includes("v_existing.session_id IS DISTINCT FROM v_clean_session"),
+    "fn_acquire_count_lock must distinguish same-account multi-device sessions",
+  );
+  assert.ok(m1.includes("REVOKE ALL ON FUNCTION public.fn_acquire_count_lock(TEXT, TEXT, TEXT, BIGINT, TEXT) FROM PUBLIC, anon;"));
+
+  const m2 = contents["supabase/migrations/202612230002_reception_transactions_and_evidence.sql"];
+  assert.ok(m2.includes("CREATE OR REPLACE FUNCTION public.fn_record_reception_movement_v2("));
+  assert.ok(m2.includes("CREATE OR REPLACE FUNCTION public.fn_attach_reception_evidence_photo("));
+  assert.ok(m2.includes("CREATE OR REPLACE FUNCTION public.fn_approve_correction_v2("));
+  assert.ok(m2.includes("REVOKE ALL ON FUNCTION public.fn_record_reception_movement_v2("));
+  assert.ok(m2.includes("REVOKE ALL ON FUNCTION public.fn_approve_correction_v2("));
+
+  const m3 = contents["supabase/migrations/202612230003_invoice_intake_incidents_and_rules_rpcs.sql"];
+  assert.ok(m3.includes("CREATE OR REPLACE FUNCTION public.fn_check_invoice_duplicate("));
+  assert.ok(m3.includes("CREATE OR REPLACE FUNCTION public.fn_create_invoice_with_items("));
+  assert.ok(m3.includes("CREATE OR REPLACE FUNCTION public.fn_attach_invoice_document("));
+  assert.ok(m3.includes("REVOKE ALL ON FUNCTION public.fn_check_invoice_duplicate("));
+  assert.ok(m3.includes("REVOKE ALL ON FUNCTION public.fn_create_invoice_with_items("));
+
+  const m4 = contents["supabase/migrations/202612230004_catalog_locator_reports_and_tasks_hardening.sql"];
+  assert.ok(m4.includes("CREATE OR REPLACE FUNCTION public.fn_locate_merchandise("));
+  assert.ok(m4.includes("CREATE OR REPLACE FUNCTION public.fn_report_analytics_summary("));
+  assert.ok(m4.includes("CREATE OR REPLACE FUNCTION public.fn_list_movements_page("));
+  assert.ok(m4.includes("CREATE OR REPLACE FUNCTION public.fn_list_incidents_page("));
+  assert.ok(m4.includes("CREATE OR REPLACE FUNCTION public.fn_create_announcement_revision("));
+  assert.ok(m4.includes("CREATE OR REPLACE FUNCTION public.fn_admin_confirm_product_classification("));
+
+  const m5 = contents["supabase/migrations/202612230005_settings_and_catalog_admin_rpcs.sql"];
+  assert.ok(m5.includes("CREATE OR REPLACE FUNCTION public.fn_update_operational_settings("));
+  assert.ok(m5.includes("CREATE OR REPLACE FUNCTION public.fn_admin_upsert_single_product("));
+  assert.ok(m5.includes("CREATE OR REPLACE FUNCTION public.fn_list_catalog_classification_candidates("));
+  assert.ok(m5.includes("REVOKE EXECUTE ON FUNCTION public.fn_update_operational_settings("));
+});
+
+test("Hardened Edge Functions avoid direct .catch() on Supabase queries, export full schema in backups, and verify Drive state", () => {
+  const backupTs = fs.readFileSync("supabase/functions/backup-export/index.ts", "utf8");
+  const adminTs = fs.readFileSync("supabase/functions/admin-users/index.ts", "utf8");
+  const driveTs = fs.readFileSync("supabase/functions/_shared/driveClient.ts", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+
+  for (const [name, code] of [
+    ["backup-export", backupTs],
+    ["admin-users", adminTs],
+    ["driveClient", driveTs],
+    ["drive-proxy", proxyTs],
+  ]) {
+    assert.equal(code.match(/\.rpc\([^;]*?\)\s*\.catch\s*\(/g), null, `${name} must not chain .catch() on .rpc()`);
+    assert.equal(code.match(/\.from\([^;]*?\)\s*\.catch\s*\(/g), null, `${name} must not chain .catch() on .from()`);
+  }
+
+  for (const tbl of ["tasks", "task_assignments", "task_evidences", "announcements", "announcement_reads", "deleted_entity_tombstones", "backup_manifests"]) {
+    assert.ok(backupTs.includes(`"${tbl}"`), `backup-export must back up ${tbl}`);
+  }
+  assert.ok(!backupTs.includes("fcm_token: row.fcm_token"), "backup-export must omit fcm_token");
+  assert.ok(driveTs.includes("supportsAllDrives") || driveTs.includes("deletePrivateFileFromDrive"));
+});

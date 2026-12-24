@@ -161,11 +161,12 @@ object PdfOptimizer {
                     )
                 }
 
-                // Verificación de integridad posterior: páginas y texto seleccionable preservado >= 95%
+                // Verificación de integridad posterior: todas las páginas, texto y códigos preservados
                 val integrityOk = verifyCandidateIntegrity(
                     candidate = candidate,
                     expectedPages = pageCount,
                     originalTextChars = analysis.totalTextChars,
+                    originalCodeTokens = analysis.codeTokenCount,
                 )
                 if (!integrityOk) {
                     return@runCatching PdfOptimizationResult(
@@ -220,25 +221,32 @@ object PdfOptimizer {
         return sigFlags > 0
     }
 
-    private data class DocClassification(val kind: PdfDocumentKind, val totalTextChars: Int)
+    private data class DocClassification(
+        val kind: PdfDocumentKind,
+        val totalTextChars: Int,
+        val codeTokenCount: Int,
+    )
+
+    private val CODE_OR_QTY_TOKEN_REGEX = Regex("[A-Za-z0-9]{3,}")
 
     private fun classifyDocument(doc: PDDocument): DocClassification {
         val pages = doc.numberOfPages.coerceAtLeast(0)
-        if (pages == 0) return DocClassification(PdfDocumentKind.UNKNOWN, 0)
+        if (pages == 0) return DocClassification(PdfDocumentKind.UNKNOWN, 0, 0)
         var digitalPages = 0
         var imageOnlyPages = 0
         var totalChars = 0
-        val sampleLimit = minOf(pages, 12)
-        for (idx in 0 until sampleLimit) {
+        var totalCodeTokens = 0
+        for (idx in 0 until pages) {
             val pageNum = idx + 1
-            val textChars = runCatching {
-                val stripper = PDFTextStripper().apply {
+            val rawText = runCatching {
+                PDFTextStripper().apply {
                     startPage = pageNum
                     endPage = pageNum
-                }
-                stripper.getText(doc).replace(Regex("\\s+"), "").length
-            }.getOrDefault(0)
+                }.getText(doc)
+            }.getOrDefault("")
+            val textChars = rawText.replace(Regex("\\s+"), "").length
             totalChars += textChars
+            totalCodeTokens += CODE_OR_QTY_TOKEN_REGEX.findAll(rawText).count()
             val hasImages = pageHasImages(doc.getPage(idx))
             when {
                 textChars >= MIN_DIGITAL_CHARS_PER_PAGE -> digitalPages++
@@ -252,7 +260,7 @@ object PdfOptimizer {
             totalChars > 0 -> PdfDocumentKind.DIGITAL
             else -> PdfDocumentKind.SCANNED
         }
-        return DocClassification(kind, totalChars)
+        return DocClassification(kind, totalChars, totalCodeTokens)
     }
 
     private fun pageHasImages(page: PDPage): Boolean = runCatching {
@@ -289,22 +297,28 @@ object PdfOptimizer {
         candidate: ByteArray,
         expectedPages: Int,
         originalTextChars: Int,
+        originalCodeTokens: Int = 0,
     ): Boolean = runCatching {
         PDDocument.load(candidate).use { checkDoc ->
             if (checkDoc.numberOfPages != expectedPages) return false
-            if (originalTextChars > 0) {
-                val sampleLimit = minOf(expectedPages, 12)
+            if (originalTextChars > 0 || originalCodeTokens > 0) {
                 var candidateChars = 0
-                for (idx in 0 until sampleLimit) {
+                var candidateCodeTokens = 0
+                for (idx in 0 until expectedPages) {
                     val pageNum = idx + 1
-                    candidateChars += runCatching {
+                    val rawText = runCatching {
                         PDFTextStripper().apply {
                             startPage = pageNum
                             endPage = pageNum
-                        }.getText(checkDoc).replace(Regex("\\s+"), "").length
-                    }.getOrDefault(0)
+                        }.getText(checkDoc)
+                    }.getOrDefault("")
+                    candidateChars += rawText.replace(Regex("\\s+"), "").length
+                    candidateCodeTokens += CODE_OR_QTY_TOKEN_REGEX.findAll(rawText).count()
                 }
-                if (candidateChars < (originalTextChars * 0.95).toInt()) {
+                if (originalTextChars > 0 && candidateChars < (originalTextChars * 0.95).toInt()) {
+                    return false
+                }
+                if (originalCodeTokens > 0 && candidateCodeTokens < (originalCodeTokens * 0.98).toInt()) {
                     return false
                 }
             }

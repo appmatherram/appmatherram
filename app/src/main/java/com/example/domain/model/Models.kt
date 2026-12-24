@@ -57,7 +57,8 @@ enum class UserStatus(val labelEs: String) {
     PENDING_AUTHORIZATION("Pendiente de autorización"),
     ACTIVE("Activo"),
     REJECTED("Rechazado"),
-    SUSPENDED("Suspendido");
+    SUSPENDED("Suspendido"),
+    DELETED("Eliminado");
 
     companion object {
         fun fromRaw(raw: String?, legacyActive: Boolean = false): UserStatus =
@@ -831,6 +832,8 @@ data class ExtractedInvoiceDraft(
     val deletedLinesAudit: List<String> = emptyList(),
     val extractionNote: String? = null,
     val appliedTemplateId: String? = null,
+    val localOriginalPdfPath: String? = null,
+    val originalFileSha256: String? = null,
 )
 
 data class ExtractedLineItemDraft(

@@ -89,20 +89,19 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: `Error al registrar perfil: ${profErr.message}` }, 500);
       }
 
-      try {
-        await adminClient.from("audit_logs").insert({
-          id: `aud_${crypto.randomUUID().replace(/-/g, "")}`,
-          action: "EMPLOYEE_CREATED",
-          actor_uid: staff.userId,
-          actor_name: staff.displayName,
-          actor_role: staff.role,
-          target_collection: "users",
-          target_id: userId,
-          summary: `Creó empleado @${username} con rol ${role}`,
-          organization_id: staff.organizationId,
-        });
-      } catch (auditErr) {
-        console.warn("[admin-users] audit_logs insert warning:", auditErr);
+      const { error: auditErr } = await adminClient.from("audit_logs").insert({
+        id: `aud_${crypto.randomUUID().replace(/-/g, "")}`,
+        action: "EMPLOYEE_CREATED",
+        actor_uid: staff.userId,
+        actor_name: staff.displayName,
+        actor_role: staff.role,
+        target_collection: "users",
+        target_id: userId,
+        summary: `Creó empleado @${username} con rol ${role}`,
+        organization_id: staff.organizationId,
+      });
+      if (auditErr) {
+        console.warn("[admin-users] audit_logs insert warning:", auditErr.message);
       }
 
       return jsonResponse({ user: insertedProfile }, 201);
@@ -115,13 +114,17 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: "Usuario o contraseña temporal inválida (mín. 8 caract. alfanuméricos)." }, 400);
       }
 
-      const { data: targetProfile } = await adminClient
+      const { data: targetProfile, error: targetErr } = await adminClient
         .from("users")
-        .select("id, username")
+        .select("id, username, status")
         .eq("id", targetUserId)
+        .eq("organization_id", staff.organizationId)
         .maybeSingle();
-      if (!targetProfile) {
-        return jsonResponse({ error: "Empleado no encontrado." }, 404);
+      if (targetErr) {
+        return jsonResponse({ error: targetErr.message }, 500);
+      }
+      if (!targetProfile || targetProfile.status === "DELETED") {
+        return jsonResponse({ error: "Empleado no encontrado en esta organización." }, 404);
       }
 
       const { error: updAuthErr } = await adminClient.auth.admin.updateUserById(targetUserId, {
@@ -131,28 +134,36 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: updAuthErr.message }, 400);
       }
 
-      await adminClient
+      const { error: updProfileErr } = await adminClient
         .from("users")
         .update({ must_change_password: true, updated_at: new Date().toISOString() })
-        .eq("id", targetUserId);
-
-      try {
-        await adminClient.from("audit_logs").insert({
-          id: `aud_${crypto.randomUUID().replace(/-/g, "")}`,
-          action: "ADMIN_RESET_PASSWORD",
-          actor_uid: staff.userId,
-          actor_name: staff.displayName,
-          actor_role: staff.role,
-          target_collection: "users",
-          target_id: targetUserId,
-          summary: `Restableció contraseña temporal de @${targetProfile.username}`,
-          organization_id: staff.organizationId,
-        });
-      } catch (auditErr) {
-        console.warn("[admin-users] audit_logs reset_password warning:", auditErr);
+        .eq("id", targetUserId)
+        .eq("organization_id", staff.organizationId);
+      if (updProfileErr) {
+        return jsonResponse({ error: updProfileErr.message }, 500);
       }
 
-      return jsonResponse({ updated: true, targetUserId }, 200);
+      const { error: signOutErr } = await adminClient.auth.admin.signOut(targetUserId, "global");
+      if (signOutErr) {
+        console.warn("[admin-users] reset_password signOut warning:", signOutErr.message);
+      }
+
+      const { error: auditErr } = await adminClient.from("audit_logs").insert({
+        id: `aud_${crypto.randomUUID().replace(/-/g, "")}`,
+        action: "ADMIN_RESET_PASSWORD",
+        actor_uid: staff.userId,
+        actor_name: staff.displayName,
+        actor_role: staff.role,
+        target_collection: "users",
+        target_id: targetUserId,
+        summary: `Restableció contraseña temporal de @${targetProfile.username}`,
+        organization_id: staff.organizationId,
+      });
+      if (auditErr) {
+        console.warn("[admin-users] audit_logs reset_password warning:", auditErr.message);
+      }
+
+      return jsonResponse({ updated: true, targetUserId, sessionsRevoked: !signOutErr }, 200);
     }
 
     if (action === "update_employee") {
@@ -166,93 +177,129 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: "Datos inválidos para actualizar cuenta." }, 400);
       }
 
-      const { data: currentTarget } = await adminClient
-        .from("users")
-        .select("*")
-        .eq("id", targetUserId)
-        .maybeSingle();
-      if (!currentTarget) {
-        return jsonResponse({ error: "Usuario no encontrado." }, 404);
-      }
-
-      if (currentTarget.role === "ADMIN" && currentTarget.active && (role !== "ADMIN" || !active)) {
-        const { count: adminCount } = await adminClient
-          .from("users")
-          .select("id", { count: "exact", head: true })
-          .eq("organization_id", staff.organizationId)
-          .eq("role", "ADMIN")
-          .eq("active", true)
-          .eq("status", "ACTIVE");
-        if ((adminCount ?? 0) <= 1) {
-          return jsonResponse({ error: "Debe permanecer al menos un Administrador activo en MATHERRAM." }, 409);
-        }
-      }
-
-      const nextStatus = active ? "ACTIVE" : "SUSPENDED";
-      const { data: updatedUser, error: updErr } = await adminClient
-        .from("users")
-        .update({
-          display_name: displayName,
-          role,
-          active,
-          status: nextStatus,
-          status_reason: statusReason,
-          suspended_by_uid: active ? null : staff.userId,
-          suspended_by_name: active ? null : staff.displayName,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", targetUserId)
-        .select("*")
-        .single();
+      const { data: updatedUser, error: updErr } = await adminClient.rpc("fn_admin_update_employee", {
+        p_org_id: staff.organizationId,
+        p_actor_uid: staff.userId,
+        p_target_uid: targetUserId,
+        p_display_name: displayName,
+        p_role: role,
+        p_active: active,
+        p_status_reason: statusReason,
+      });
 
       if (updErr) {
-        return jsonResponse({ error: updErr.message }, 500);
+        const msg = updErr.message ?? "No se pudo actualizar la cuenta.";
+        const status = msg.includes("no encontrado")
+          ? 404
+          : msg.includes("al menos un Administrador")
+            ? 409
+            : 400;
+        return jsonResponse({ error: msg }, status);
       }
 
-      try {
-        await adminClient.from("audit_logs").insert({
-          id: `aud_${crypto.randomUUID().replace(/-/g, "")}`,
-          action: "EMPLOYEE_UPDATED",
-          actor_uid: staff.userId,
-          actor_name: staff.displayName,
-          actor_role: staff.role,
-          target_collection: "users",
-          target_id: targetUserId,
-          summary: `Actualizó a @${updatedUser.username}: rol=${role}, activo=${active}`,
-          organization_id: staff.organizationId,
-        });
-      } catch (auditErr) {
-        console.warn("[admin-users] audit_logs update_employee warning:", auditErr);
+      if (!active) {
+        try {
+          await adminClient.auth.admin.signOut(targetUserId, "global");
+        } catch {
+          // Best-effort session revocation
+        }
       }
 
       return jsonResponse({ user: updatedUser }, 200);
     }
 
+    if (action === "delete_user" || action === "delete_employee") {
+      const targetUserId = String(body.targetUserId ?? "").trim();
+      const reason = String(body.reason ?? "Baja definitiva de usuario desde Panel Administrativo").trim();
+      if (!targetUserId) {
+        return jsonResponse({ error: "Se requiere targetUserId." }, 400);
+      }
+      if (targetUserId === staff.userId) {
+        return jsonResponse({ error: "No puedes eliminar tu propia cuenta de Administrador." }, 409);
+      }
+
+      const { data: deleteRes, error: delErr } = await adminClient.rpc("fn_admin_delete_user", {
+        p_org_id: staff.organizationId,
+        p_actor_uid: staff.userId,
+        p_target_uid: targetUserId,
+        p_reason: reason || "Baja definitiva de usuario desde Panel Administrativo",
+      });
+      if (delErr) {
+        const msg = delErr.message ?? "No se pudo eliminar al usuario.";
+        const status = msg.includes("no encontrado")
+          ? 404
+          : (msg.includes("al menos un Administrador") || msg.includes("propia cuenta"))
+            ? 409
+            : 400;
+        return jsonResponse({ error: msg }, status);
+      }
+
+      try {
+        await adminClient.auth.admin.signOut(targetUserId, "global");
+      } catch {
+        // Best-effort global session revocation
+      }
+
+      let authDeleted = true;
+      let authDeleteWarning: string | null = null;
+      const { error: authDelErr } = await adminClient.auth.admin.deleteUser(targetUserId);
+      if (authDelErr) {
+        const lowerMsg = (authDelErr.message ?? "").toLowerCase();
+        if (!lowerMsg.includes("not found") && !lowerMsg.includes("no user")) {
+          authDeleted = false;
+          authDeleteWarning = authDelErr.message;
+          return jsonResponse({
+            error: `Se revocó el perfil operativo, pero falló eliminar la cuenta de autenticación: ${authDelErr.message}`,
+          }, 500);
+        }
+      }
+
+      return jsonResponse({
+        deleted: true,
+        targetUserId,
+        deletionMode: String((deleteRes as Record<string, unknown> | null)?.deletion_mode ?? "TOMBSTONE"),
+        idempotentReplay: Boolean((deleteRes as Record<string, unknown> | null)?.idempotent_replay ?? false),
+        authDeleted,
+        authDeleteWarning,
+      }, 200);
+    }
+
     if (action === "system_metrics") {
-      const { data: dbMetrics, error: rpcErr } = await adminClient.rpc("fn_get_system_health_metrics");
+      const { data: dbMetrics, error: rpcErr } = await adminClient.rpc("fn_get_org_system_health_metrics", {
+        p_org_id: staff.organizationId,
+      });
       if (rpcErr) {
         return jsonResponse({ error: rpcErr.message }, 500);
       }
-      const driveQuota = await getDriveStorageQuota().catch((err) => ({
-        configured: false,
-        error: err instanceof Error ? err.message : "No disponible",
-        limitBytes: 0,
-        usageBytes: 0,
-        usageInDriveBytes: 0,
-        availableBytes: 0,
-      }));
+      let driveQuota: Record<string, unknown>;
+      try {
+        driveQuota = await getDriveStorageQuota();
+      } catch (err) {
+        driveQuota = {
+          configured: false,
+          error: err instanceof Error ? err.message : "No disponible",
+          limitBytes: 0,
+          usageBytes: 0,
+          usageInDriveBytes: 0,
+          availableBytes: 0,
+        };
+      }
       return jsonResponse({ database: dbMetrics, drive: driveQuota }, 200);
     }
 
     if (action === "prune_storage") {
       const retentionDays = Number(body.retentionDays ?? 14);
-      const { data: pruneData, error: pruneErr } = await adminClient.rpc("fn_prune_ephemeral_tables", {
+      const { data: pruneData, error: pruneErr } = await adminClient.rpc("fn_admin_prune_ephemeral_tables", {
         p_retention_days: Number.isFinite(retentionDays) ? retentionDays : 14,
+        p_org_id: staff.organizationId,
+        p_actor_uid: staff.userId,
       });
       if (pruneErr) {
         return jsonResponse({ error: pruneErr.message }, 500);
       }
-      const { data: dbMetrics } = await adminClient.rpc("fn_get_system_health_metrics");
+      const { data: dbMetrics } = await adminClient.rpc("fn_get_org_system_health_metrics", {
+        p_org_id: staff.organizationId,
+      });
       return jsonResponse({ pruned: pruneData, database: dbMetrics ?? null }, 200);
     }
 

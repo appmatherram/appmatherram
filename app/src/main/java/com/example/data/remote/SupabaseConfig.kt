@@ -2,6 +2,19 @@ package com.example.data.remote
 
 import com.example.BuildConfig
 
+enum class SupabaseErrorCategory {
+    EXPIRED_SESSION,
+    SUSPENDED_ACCOUNT,
+    NO_NETWORK,
+    SERVER_UNREACHABLE,
+    PERMISSION_DENIED,
+    VERSION_CONFLICT,
+    SERVER_BUSY,
+    VALIDATION_ERROR,
+    SCHEMA_MISSING,
+    UNKNOWN,
+}
+
 class SupabaseException(
     val httpStatus: Int,
     override val message: String,
@@ -9,6 +22,7 @@ class SupabaseException(
     val isRateLimited: Boolean = false,
     val isAuthExpired: Boolean = false,
     val isSchemaMissing: Boolean = false,
+    val category: SupabaseErrorCategory = SupabaseErrorCategory.UNKNOWN,
 ) : IllegalStateException(message)
 
 object SupabaseConfig {

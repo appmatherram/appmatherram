@@ -248,7 +248,7 @@ fun HomeScreen(
                             onSyncPendingDraft(firstDraft)
                             syncConfirmBanner = "Subiendo conteo pendiente…"
                         }) {
-                            Text("Subir ahora", color = ext.brandRed)
+                            Text("Subir ahora", color = ext.brandRedText)
                         }
                     }
                 }
@@ -265,9 +265,12 @@ fun HomeScreen(
                 }
                 if (inboxBadges.unreadAnnouncements > 0) {
                     add("${inboxBadges.unreadAnnouncements} comunicado(s) nuevo(s)")
+                } else if (inboxBadges.pendingConfirmAnnouncements > 0) {
+                    add("${inboxBadges.pendingConfirmAnnouncements} comunicado(s) por confirmar")
                 }
             }
         }
+        val showAnnouncementBannerCta = inboxBadges.unreadAnnouncements > 0 || inboxBadges.pendingConfirmAnnouncements > 0
         AnimatedVisibility(
             visible = inboxBannerParts.isNotEmpty(),
             enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) +
@@ -280,7 +283,7 @@ fun HomeScreen(
                     .fillMaxWidth()
                     .background(ext.brandRedTint.copy(alpha = 0.65f))
                     .clickable {
-                        if (inboxBadges.unreadAnnouncements > 0 && inboxBadges.pendingTasks == 0 && inboxBadges.reviewTasks == 0) {
+                        if (showAnnouncementBannerCta && inboxBadges.pendingTasks == 0 && inboxBadges.reviewTasks == 0) {
                             onOpenAnnouncements()
                         } else {
                             onOpenTasks()
@@ -305,13 +308,13 @@ fun HomeScreen(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (inboxBadges.unreadAnnouncements > 0) {
+                if (showAnnouncementBannerCta) {
                     TextButton(onClick = onOpenAnnouncements) {
-                        Text("Comunicados", color = ext.brandRed)
+                        Text("Comunicados", color = ext.brandRedText)
                     }
                 } else {
                     TextButton(onClick = onOpenTasks) {
-                        Text("Ver", color = ext.brandRed)
+                        Text("Ver", color = ext.brandRedText)
                     }
                 }
             }
@@ -451,10 +454,17 @@ fun HomeScreen(
                                     "${inboxBadges.pendingTasks} pendiente(s)"
                                 else -> "Asignaciones y evidencias"
                             }
-                            val announcementsSubtitle = if (inboxBadges.unreadAnnouncements > 0) {
-                                "${inboxBadges.unreadAnnouncements} sin leer"
+                            val announcementsBadge = if (inboxBadges.unreadAnnouncements > 0) {
+                                inboxBadges.unreadAnnouncements
                             } else {
-                                "Avisos internos"
+                                inboxBadges.pendingConfirmAnnouncements
+                            }
+                            val announcementsSubtitle = when {
+                                inboxBadges.unreadAnnouncements > 0 ->
+                                    "${inboxBadges.unreadAnnouncements} sin leer"
+                                inboxBadges.pendingConfirmAnnouncements > 0 ->
+                                    "${inboxBadges.pendingConfirmAnnouncements} por confirmar"
+                                else -> "Avisos internos"
                             }
 
                             Row(
@@ -475,7 +485,7 @@ fun HomeScreen(
                                     title = "Comunicados",
                                     subtitle = announcementsSubtitle,
                                     icon = MatherramIcons.Campaign,
-                                    badgeCount = inboxBadges.unreadAnnouncements,
+                                    badgeCount = announcementsBadge,
                                     onClick = onOpenAnnouncements,
                                     modifier = Modifier
                                         .weight(1f)

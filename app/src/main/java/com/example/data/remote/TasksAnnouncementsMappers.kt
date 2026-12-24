@@ -151,6 +151,7 @@ object TasksAnnouncementsMappers {
             pendingTasks = obj.optInt("pending_tasks", 0),
             reviewTasks = obj.optInt("review_tasks", 0),
             unreadAnnouncements = obj.optInt("unread_announcements", 0),
+            pendingConfirmAnnouncements = obj.optInt("pending_confirm_announcements", 0),
         )
     }
 }

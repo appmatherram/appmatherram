@@ -33,12 +33,20 @@ class TasksAnnouncementsViewModel(
     val announcements: StateFlow<List<AnnouncementItem>> = repository.announcements
     val badges: StateFlow<InternalInboxBadges> = repository.badges
     val backendMigrationPending: StateFlow<Boolean> = repository.backendMigrationPending
+    val hasMoreTasks: StateFlow<Boolean> = repository.hasMoreTasks
+    val hasMoreAnnouncements: StateFlow<Boolean> = repository.hasMoreAnnouncements
 
     private val _isLoadingTasks = MutableStateFlow(false)
     val isLoadingTasks: StateFlow<Boolean> = _isLoadingTasks.asStateFlow()
 
+    private val _isLoadingMoreTasks = MutableStateFlow(false)
+    val isLoadingMoreTasks: StateFlow<Boolean> = _isLoadingMoreTasks.asStateFlow()
+
     private val _isLoadingAnnouncements = MutableStateFlow(false)
     val isLoadingAnnouncements: StateFlow<Boolean> = _isLoadingAnnouncements.asStateFlow()
+
+    private val _isLoadingMoreAnnouncements = MutableStateFlow(false)
+    val isLoadingMoreAnnouncements: StateFlow<Boolean> = _isLoadingMoreAnnouncements.asStateFlow()
 
     private val _isSaving = MutableStateFlow(false)
     val isSaving: StateFlow<Boolean> = _isSaving.asStateFlow()
@@ -57,6 +65,13 @@ class TasksAnnouncementsViewModel(
 
     fun clearFeedbackMessage() {
         _feedbackMessage.value = null
+    }
+
+    fun clearSessionState() {
+        repository.clearSessionState()
+        _statusFilter.value = TaskFilterStatus.ALL
+        _dueFilter.value = TaskDueFilter.ALL
+        _assigneeFilterUid.value = null
     }
 
     fun syncOnLoginOrManualRefresh(
@@ -135,6 +150,26 @@ class TasksAnnouncementsViewModel(
         }
     }
 
+    fun loadMoreTasks(account: UserAccount? = currentAccountProvider()) {
+        val actor = account ?: return
+        if (_isLoadingMoreTasks.value || !hasMoreTasks.value) return
+        viewModelScope.launch {
+            _isLoadingMoreTasks.value = true
+            repository.refreshTasks(
+                account = actor,
+                statusFilter = _statusFilter.value,
+                assigneeUid = _assigneeFilterUid.value,
+                dueFilter = _dueFilter.value,
+                limit = 35,
+                offset = tasks.value.size,
+                forceProbe = false,
+            ).onFailure { err ->
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudieron cargar más tareas.")
+            }
+            _isLoadingMoreTasks.value = false
+        }
+    }
+
     fun refreshAnnouncements(
         account: UserAccount? = currentAccountProvider(),
         forceProbe: Boolean = false,
@@ -151,6 +186,23 @@ class TasksAnnouncementsViewModel(
                 repository.refreshInboxBadges(actor)
             }
             _isLoadingAnnouncements.value = false
+        }
+    }
+
+    fun loadMoreAnnouncements(account: UserAccount? = currentAccountProvider()) {
+        val actor = account ?: return
+        if (_isLoadingMoreAnnouncements.value || !hasMoreAnnouncements.value) return
+        viewModelScope.launch {
+            _isLoadingMoreAnnouncements.value = true
+            repository.refreshAnnouncements(
+                account = actor,
+                limit = 35,
+                offset = announcements.value.size,
+                forceProbe = false,
+            ).onFailure { err ->
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudieron cargar más comunicados.")
+            }
+            _isLoadingMoreAnnouncements.value = false
         }
     }
 
@@ -234,6 +286,35 @@ class TasksAnnouncementsViewModel(
                 }
                 .onFailure { err ->
                     _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo cancelar la tarea.")
+                }
+            _isSaving.value = false
+        }
+    }
+
+    fun deleteTask(
+        task: TaskItem,
+        reason: String,
+        onSuccess: () -> Unit = {},
+    ) {
+        val actor = currentAccountProvider() ?: return
+        viewModelScope.launch {
+            _isSaving.value = true
+            repository.deleteTask(actor, task.id, reason)
+                .onSuccess { res ->
+                    val summary = buildString {
+                        append("Tarea eliminada.")
+                        if (res.driveFilesDeleted > 0 || res.foldersDeleted > 0) {
+                            append(" Drive: ${res.driveFilesDeleted} foto(s) y ${res.foldersDeleted} carpeta(s) vacía(s) eliminada(s).")
+                        }
+                        if (res.pendingFolderQueueCount > 0 || res.pendingQueueCount > 0) {
+                            append(" Limpieza en segundo plano pendiente: ${res.pendingQueueCount + res.pendingFolderQueueCount}.")
+                        }
+                    }
+                    _feedbackMessage.value = summary
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo eliminar la tarea.")
                 }
             _isSaving.value = false
         }
@@ -415,6 +496,58 @@ class TasksAnnouncementsViewModel(
             }.onFailure { err ->
                 _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo actualizar el comunicado.")
             }
+            _isSaving.value = false
+        }
+    }
+
+    fun createAnnouncementRevision(
+        parentAnnouncement: AnnouncementItem,
+        title: String,
+        message: String,
+        priority: AnnouncementPriority,
+        audienceType: AnnouncementAudience,
+        requiresReadConfirmation: Boolean,
+        targetUids: List<String>,
+        onSuccess: () -> Unit = {},
+    ) {
+        val actor = currentAccountProvider() ?: return
+        viewModelScope.launch {
+            _isSaving.value = true
+            repository.createAnnouncementRevision(
+                actor = actor,
+                parentAnnouncementId = parentAnnouncement.id,
+                title = title,
+                message = message,
+                priority = priority,
+                audienceType = audienceType,
+                requiresReadConfirmation = requiresReadConfirmation,
+                targetUids = targetUids,
+            ).onSuccess {
+                _feedbackMessage.value = "Corrección del comunicado publicada."
+                onSuccess()
+            }.onFailure { err ->
+                _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo publicar la corrección del comunicado.")
+            }
+            _isSaving.value = false
+        }
+    }
+
+    fun deleteAnnouncement(
+        announcement: AnnouncementItem,
+        reason: String,
+        onSuccess: () -> Unit = {},
+    ) {
+        val actor = currentAccountProvider() ?: return
+        viewModelScope.launch {
+            _isSaving.value = true
+            repository.deleteAnnouncement(actor, announcement.id, reason)
+                .onSuccess {
+                    _feedbackMessage.value = "Comunicado eliminado."
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    _feedbackMessage.value = toUserFacingErrorMessage(err, "No se pudo eliminar el comunicado.")
+                }
             _isSaving.value = false
         }
     }

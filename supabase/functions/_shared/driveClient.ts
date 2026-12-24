@@ -257,28 +257,27 @@ export async function ensureDriveFolderHierarchy(
 
   if (cached?.drive_folder_id && !cached.deletion_locked_at) {
     const driveCheck = isDriveOAuthConfigured()
-      ? await verifyPrivateFileExistsInDrive(cached.drive_folder_id).catch(() => ({
-        exists: true,
-        trashed: false,
-      }))
-      : { exists: true, trashed: false };
+      ? await verifyPrivateFileExistsInDrive(cached.drive_folder_id)
+      : { exists: true, trashed: false, verified: true };
 
     if (driveCheck.exists && !driveCheck.trashed) {
-      try {
-        await adminClient
-          .from("drive_folders_cache")
-          .update({ last_write_at: new Date().toISOString() })
-          .eq("organization_id", organizationId)
-          .in("folder_path", hierarchyPaths);
-      } catch {
-        // Best-effort timestamp touch
+      const { error: touchErr } = await adminClient
+        .from("drive_folders_cache")
+        .update({ last_write_at: new Date().toISOString() })
+        .eq("organization_id", organizationId)
+        .in("folder_path", hierarchyPaths);
+      if (touchErr) {
+        console.warn("[driveClient] drive_folders_cache touch warning:", touchErr.message);
       }
 
-      const { data: cachedEntries } = await adminClient
+      const { data: cachedEntries, error: cacheEntriesErr } = await adminClient
         .from("drive_folders_cache")
         .select("folder_path, drive_folder_id")
         .eq("organization_id", organizationId)
         .in("folder_path", hierarchyPaths);
+      if (cacheEntriesErr) {
+        console.warn("[driveClient] drive_folders_cache read warning:", cacheEntriesErr.message);
+      }
 
       const resolvedEntries = Array.isArray(cachedEntries)
         ? cachedEntries.map((r: { folder_path: string; drive_folder_id: string }) => ({
@@ -291,8 +290,8 @@ export async function ensureDriveFolderHierarchy(
         try {
           const accessToken = await getDriveAccessToken();
           await patchFolderEntriesIfNeeded(accessToken, resolvedEntries);
-        } catch {
-          // Best-effort metadata tagging on cached folders
+        } catch (patchErr) {
+          console.warn("[driveClient] patchFolderEntriesIfNeeded warning:", patchErr instanceof Error ? patchErr.message : String(patchErr));
         }
       }
 
@@ -317,7 +316,7 @@ export async function ensureDriveFolderHierarchy(
 
     if (i === 0 && seg === "MATHERRAM" && explicitRootId) {
       currentParentId = explicitRootId;
-      await adminClient.from("drive_folders_cache").upsert({
+      const { error: rootUpsertErr } = await adminClient.from("drive_folders_cache").upsert({
         folder_path: runningPath,
         drive_folder_id: explicitRootId,
         parent_drive_id: null,
@@ -327,6 +326,9 @@ export async function ensureDriveFolderHierarchy(
         deletion_lock_owner: null,
         last_write_at: new Date().toISOString(),
       });
+      if (rootUpsertErr) {
+        throw new Error(`No se pudo registrar carpeta raíz en drive_folders_cache: ${rootUpsertErr.message}`);
+      }
       folderEntries.push({ folder_path: runningPath, drive_folder_id: explicitRootId });
       continue;
     }
@@ -339,24 +341,26 @@ export async function ensureDriveFolderHierarchy(
       .maybeSingle();
 
     if (cachedStep?.drive_folder_id && !cachedStep.deletion_locked_at) {
-      currentParentId = cachedStep.drive_folder_id;
-      const kind = PROTECTED_ROOT_FOLDER_SEGMENTS.has(seg.toLowerCase()) ? "MANAGED_ROOT" : "MANAGED_FOLDER";
-      try {
-        await patchDriveFolderAppProperties(accessToken, cachedStep.drive_folder_id, organizationId, kind);
-      } catch {
-        // Best-effort metadata tagging
-      }
-      try {
-        await adminClient
+      const stepExists = await verifyPrivateFileExistsInDrive(cachedStep.drive_folder_id);
+      if (stepExists.exists && !stepExists.trashed) {
+        currentParentId = cachedStep.drive_folder_id;
+        const kind = PROTECTED_ROOT_FOLDER_SEGMENTS.has(seg.toLowerCase()) ? "MANAGED_ROOT" : "MANAGED_FOLDER";
+        try {
+          await patchDriveFolderAppProperties(accessToken, cachedStep.drive_folder_id, organizationId, kind);
+        } catch (patchErr) {
+          console.warn("[driveClient] patchDriveFolderAppProperties warning:", patchErr instanceof Error ? patchErr.message : String(patchErr));
+        }
+        const { error: stepTouchErr } = await adminClient
           .from("drive_folders_cache")
           .update({ last_write_at: new Date().toISOString() })
           .eq("organization_id", organizationId)
           .eq("folder_path", runningPath);
-      } catch {
-        // Best-effort timestamp touch
+        if (stepTouchErr) {
+          console.warn("[driveClient] drive_folders_cache step touch warning:", stepTouchErr.message);
+        }
+        folderEntries.push({ folder_path: runningPath, drive_folder_id: cachedStep.drive_folder_id });
+        continue;
       }
-      folderEntries.push({ folder_path: runningPath, drive_folder_id: cachedStep.drive_folder_id });
-      continue;
     }
 
     let folderId = await findDriveFolder(accessToken, seg, currentParentId);
@@ -370,12 +374,12 @@ export async function ensureDriveFolderHierarchy(
     } else {
       try {
         await patchDriveFolderAppProperties(accessToken, folderId, organizationId, kind);
-      } catch {
-        // Best-effort metadata tagging on reused Drive folder
+      } catch (patchErr) {
+        console.warn("[driveClient] patchDriveFolderAppProperties warning:", patchErr instanceof Error ? patchErr.message : String(patchErr));
       }
     }
 
-    await adminClient.from("drive_folders_cache").upsert({
+    const { error: upsertErr } = await adminClient.from("drive_folders_cache").upsert({
       folder_path: runningPath,
       drive_folder_id: folderId,
       parent_drive_id: currentParentId ?? null,
@@ -385,6 +389,9 @@ export async function ensureDriveFolderHierarchy(
       deletion_lock_owner: null,
       last_write_at: new Date().toISOString(),
     });
+    if (upsertErr) {
+      throw new Error(`No se pudo guardar carpeta ${runningPath} en drive_folders_cache: ${upsertErr.message}`);
+    }
     folderEntries.push({ folder_path: runningPath, drive_folder_id: folderId });
     currentParentId = folderId;
   }
@@ -495,6 +502,7 @@ export async function deletePrivateEmptyFolderFromDrive(
 export async function verifyPrivateFileExistsInDrive(driveFileId: string): Promise<{
   exists: boolean;
   trashed: boolean;
+  verified: boolean;
   name?: string;
 }> {
   const accessToken = await getDriveAccessToken();
@@ -505,7 +513,7 @@ export async function verifyPrivateFileExistsInDrive(driveFileId: string): Promi
     },
   );
   if (res.status === 404) {
-    return { exists: false, trashed: true };
+    return { exists: false, trashed: true, verified: true };
   }
   if (!res.ok) {
     const t = await res.text();
@@ -516,6 +524,7 @@ export async function verifyPrivateFileExistsInDrive(driveFileId: string): Promi
   return {
     exists: !trashed,
     trashed,
+    verified: true,
     name: typeof json.name === "string" ? json.name : undefined,
   };
 }
@@ -967,18 +976,22 @@ export async function inspectDriveFolderMetadataForScan(
   };
 }
 
-export async function listManagedEmptyFolderCandidatesForScan(
-  maxFolders = 250,
+export async function listManagedEmptyFolderCandidatesDetailed(
+  maxFolders = 500,
   minAgeMinutes = 15,
-): Promise<DriveEmptyFolderCandidate[]> {
+): Promise<{
+  candidates: DriveEmptyFolderCandidate[];
+  truncated: boolean;
+  maxFolders: number;
+}> {
   if (!isDriveOAuthConfigured()) {
-    return [];
+    return { candidates: [], truncated: false, maxFolders };
   }
   const accessToken = await getDriveAccessToken();
   const explicitRootId = (Deno.env.get("DRIVE_ROOT_FOLDER_ID") ?? "").trim();
   const rootFolderId = explicitRootId || (await findDriveFolder(accessToken, "MATHERRAM"));
   if (!rootFolderId) {
-    return [];
+    return { candidates: [], truncated: false, maxFolders };
   }
 
   const cutoffMs = Date.now() - Math.max(5, minAgeMinutes) * 60_000;
@@ -1091,8 +1104,18 @@ export async function listManagedEmptyFolderCandidatesForScan(
     }
   }
 
+  const truncated = queue.length > 0 && results.length >= maxFolders;
   // Deepest folders first so nested empty parents can be rolled up cleanly
-  return results.sort((a, b) => b.depth - a.depth || b.folder_path.length - a.folder_path.length);
+  const sorted = results.sort((a, b) => b.depth - a.depth || b.folder_path.length - a.folder_path.length);
+  return { candidates: sorted, truncated, maxFolders };
+}
+
+export async function listManagedEmptyFolderCandidatesForScan(
+  maxFolders = 500,
+  minAgeMinutes = 15,
+): Promise<DriveEmptyFolderCandidate[]> {
+  const { candidates } = await listManagedEmptyFolderCandidatesDetailed(maxFolders, minAgeMinutes);
+  return candidates;
 }
 
 export async function listManagedDocumentFilesForOrphanScan(

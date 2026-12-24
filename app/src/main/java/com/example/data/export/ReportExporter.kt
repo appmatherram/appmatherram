@@ -241,12 +241,30 @@ class ReportExporter(private val context: Context) {
             }
         }
         if (warehouseAgg.isNotEmpty()) {
-            ensureSpace(34f)
+            val entries = warehouseAgg.entries.map { "${it.key}: ${it.value} pzas" }
+            val wrappedLines = mutableListOf<String>()
+            var currentLine = StringBuilder()
+            entries.forEach { token ->
+                if (currentLine.isEmpty()) {
+                    currentLine.append(token)
+                } else if (currentLine.length + 3 + token.length <= 100) {
+                    currentLine.append(" · ").append(token)
+                } else {
+                    wrappedLines.add(currentLine.toString())
+                    currentLine = StringBuilder(token)
+                }
+            }
+            if (currentLine.isNotEmpty()) wrappedLines.add(currentLine.toString())
+
+            ensureSpace(24f + wrappedLines.size * 12f)
             canvas.drawText("DISTRIBUCIÓN POR BODEGAS (M1–M1000)", margin, y, sectionPaint)
             y += 13f
-            val summaryText = warehouseAgg.entries.joinToString(" · ") { "${it.key}: ${it.value} pzas" }
-            canvas.drawText(summaryText.take(105), margin, y, bodyPaint)
-            y += 14f
+            wrappedLines.forEach { line ->
+                ensureSpace(14f)
+                canvas.drawText(line, margin, y, bodyPaint)
+                y += 12f
+            }
+            y += 4f
         }
 
         // Item-by-item Detail Table
@@ -310,8 +328,16 @@ class ReportExporter(private val context: Context) {
             y += 12f
 
             if (itemMoves.isNotEmpty()) {
-                itemMoves.take(8).forEach { mv ->
-                    ensureSpace(12f)
+                itemMoves.forEach { mv ->
+                    if (y + 14f > pageHeight - 54f) {
+                        drawFooter()
+                        pdf.finishPage(page)
+                        pageNumber++
+                        page = pdf.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNumber).create())
+                        canvas = page.canvas
+                        y = margin
+                        drawItemsTableHeader()
+                    }
                     val mvTime = if (mv.receivedAtDeviceMs > 0L) timeFormat.format(Date(mv.receivedAtDeviceMs)) else "—"
                     val allocTxt = mv.allocations.joinToString(", ") { a ->
                         buildString {
@@ -566,9 +592,20 @@ class ReportExporter(private val context: Context) {
         if (code.isBlank()) "" else "=\"${code.replace("\"", "\"\"")}\""
 
     private fun escapeCsv(value: String): String {
-        if (value.startsWith("=\"")) return value
-        val needsQuotes = value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r")
-        return if (needsQuotes) "\"${value.replace("\"", "\"\"")}\"" else value
+        if (value.startsWith("=\"") && value.endsWith("\"")) return value
+        val normalized = value.replace("\r\n", " ").replace('\r', ' ').replace('\n', ' ')
+        val isPlainNegativeNumber = NEGATIVE_NUMBER_REGEX.matches(normalized)
+        val firstChar = normalized.firstOrNull()
+        val needsFormulaGuard = !isPlainNegativeNumber &&
+            firstChar != null &&
+            (firstChar == '=' || firstChar == '+' || firstChar == '-' || firstChar == '@' || firstChar == '\t')
+        val safeValue = if (needsFormulaGuard) "'$normalized" else normalized
+        val needsQuotes = safeValue.contains(",") || safeValue.contains("\"") || safeValue.contains("\n") || safeValue.contains("\r") || needsFormulaGuard
+        return if (needsQuotes) "\"${safeValue.replace("\"", "\"\"")}\"" else safeValue
+    }
+
+    companion object {
+        private val NEGATIVE_NUMBER_REGEX = Regex("^-\\d+(\\.\\d+)?$")
     }
 
     private fun formatTimestamp(ts: Timestamp?): String =

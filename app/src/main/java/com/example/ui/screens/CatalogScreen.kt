@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -53,6 +54,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.model.CatalogSyncPhase
 import com.example.domain.model.MasterProduct
@@ -105,6 +107,12 @@ fun CatalogScreen(
     val customSynonyms by catalogViewModel.customSynonyms.collectAsStateWithLifecycle()
     val statusMessage by catalogViewModel.statusMessage.collectAsStateWithLifecycle()
     val catalogSyncStatus by catalogViewModel.catalogSyncStatus.collectAsStateWithLifecycle()
+    val classificationCandidates by catalogViewModel.classificationCandidates.collectAsStateWithLifecycle()
+    val classificationTotal by catalogViewModel.classificationTotal.collectAsStateWithLifecycle()
+    val classificationHasMore by catalogViewModel.classificationHasMore.collectAsStateWithLifecycle()
+    val isLoadingClassification by catalogViewModel.isLoadingClassification.collectAsStateWithLifecycle()
+    val classificationQuery by catalogViewModel.classificationQuery.collectAsStateWithLifecycle()
+    val classificationOnlyPending by catalogViewModel.classificationOnlyPending.collectAsStateWithLifecycle()
 
     var editingProduct by remember { mutableStateOf<MasterProduct?>(null) }
     var showCreateProduct by remember { mutableStateOf(false) }
@@ -112,6 +120,7 @@ fun CatalogScreen(
     var togglingActiveProduct by remember { mutableStateOf<MasterProduct?>(null) }
     var showSupplierRulesDialog by remember { mutableStateOf(false) }
     var showSynonymsDialog by remember { mutableStateOf(false) }
+    var showClassificationDialog by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
 
     val spreadsheetPicker = rememberLauncherForActivityResult(
@@ -175,6 +184,16 @@ fun CatalogScreen(
                             modifier = Modifier.testTag("catalog_synonyms_button"),
                         )
                         if (canManage) {
+                            DropdownMenuItem(
+                                text = { Text("Revisar clasificación") },
+                                leadingIcon = { Icon(MatherramIcons.TaskAlt, contentDescription = null) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showClassificationDialog = true
+                                    catalogViewModel.loadClassificationCandidates(reset = true)
+                                },
+                                modifier = Modifier.testTag("catalog_classification_menu_button"),
+                            )
                             DropdownMenuItem(
                                 text = { Text("Reglas por proveedor (RFC)") },
                                 leadingIcon = { Icon(MatherramIcons.Rule, contentDescription = null) },
@@ -305,6 +324,17 @@ fun CatalogScreen(
                         testTag = "catalog_import_excel_button",
                     )
                 }
+                MatherramSecondaryButton(
+                    text = "Revisar clasificación y códigos",
+                    icon = MatherramIcons.TaskAlt,
+                    enabled = isOnline,
+                    onClick = {
+                        showClassificationDialog = true
+                        catalogViewModel.loadClassificationCandidates(reset = true)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "catalog_review_classification_button",
+                )
             }
         }
         HorizontalDivider(color = ext.divider)
@@ -565,6 +595,32 @@ fun CatalogScreen(
             onAddSynonym = onAddCustomSynonym,
             onRemoveSynonym = onRemoveCustomSynonym,
             onDismiss = { showSynonymsDialog = false },
+        )
+    }
+
+    if (showClassificationDialog) {
+        ClassificationReviewDialog(
+            candidates = classificationCandidates,
+            totalCount = classificationTotal,
+            hasMore = classificationHasMore,
+            isLoading = isLoadingClassification,
+            query = classificationQuery,
+            onlyPending = classificationOnlyPending,
+            isOnline = isOnline,
+            onQueryChange = { q -> catalogViewModel.loadClassificationCandidates(query = q, onlyPending = classificationOnlyPending, reset = true) },
+            onToggleOnlyPending = { only -> catalogViewModel.loadClassificationCandidates(query = classificationQuery, onlyPending = only, reset = true) },
+            onLoadMore = { catalogViewModel.loadClassificationCandidates(reset = false) },
+            onConfirmProduct = { prod, provCode, barcode, format, note, onDone ->
+                catalogViewModel.confirmProductClassification(
+                    product = prod,
+                    providerCode = provCode,
+                    barcode = barcode,
+                    barcodeFormat = format,
+                    note = note,
+                    onConfirmed = onDone,
+                )
+            },
+            onDismiss = { showClassificationDialog = false },
         )
     }
 }
@@ -840,3 +896,216 @@ private fun SupplierRulesDialog(
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cerrar") } },
     )
 }
+
+@Composable
+private fun ClassificationReviewDialog(
+    candidates: List<MasterProduct>,
+    totalCount: Int,
+    hasMore: Boolean,
+    isLoading: Boolean,
+    query: String,
+    onlyPending: Boolean,
+    isOnline: Boolean,
+    onQueryChange: (String) -> Unit,
+    onToggleOnlyPending: (Boolean) -> Unit,
+    onLoadMore: () -> Unit,
+    onConfirmProduct: (
+        product: MasterProduct,
+        providerCode: String?,
+        barcode: String?,
+        barcodeFormat: String?,
+        note: String,
+        onDone: () -> Unit,
+    ) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val ext = MatherramTheme.colors
+    var reviewingItem by remember { mutableStateOf<MasterProduct?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .widthIn(max = 520.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Revisar clasificación", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = "$totalCount producto(s) en vista",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ext.textSecondary,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp),
+                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                MatherramTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    label = "Buscar producto o código",
+                    leadingIcon = Icons.Default.Search,
+                    testTag = "classification_search_input",
+                )
+                MatherramSegmentedControl(
+                    options = listOf(
+                        "PENDING" to "Por revisar",
+                        "ALL" to "Todos",
+                    ),
+                    selectedKey = if (onlyPending) "PENDING" else "ALL",
+                    onSelect = { onToggleOnlyPending(it == "PENDING") },
+                )
+                if (isLoading && candidates.isEmpty()) {
+                    MatherramIndeterminateProgressBar()
+                } else if (candidates.isEmpty()) {
+                    EmptyStateBlock(
+                        title = "Sin pendientes",
+                        description = "No hay productos pendientes de clasificar con este filtro.",
+                        icon = MatherramIcons.TaskAlt,
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 300.dp),
+                        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                    ) {
+                        items(candidates, key = { it.internalProductId }) { prod ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(MaterialTheme.shapes.small)
+                                    .background(ext.surfaceSubtle)
+                                    .border(1.dp, ext.divider, MaterialTheme.shapes.small)
+                                    .padding(MatherramSpacing.sm),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = prod.productName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = listOfNotNull(
+                                        prod.originalCode1.takeIf { it.isNotBlank() }?.let { "Cód.1: $it" },
+                                        prod.originalCode2.takeIf { it.isNotBlank() }?.let { "Cód.2: $it" },
+                                        prod.supplierName?.takeIf { it.isNotBlank() },
+                                    ).joinToString(" · ").ifBlank { "Sin códigos capturados" },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ext.textSecondary,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val isPendingClass = prod.hasCorruptedCode ||
+                                        prod.identifiedProviderCode.isNullOrBlank() ||
+                                        prod.identifiedBarcode.isNullOrBlank() ||
+                                        prod.codeClassificationNote.isNullOrBlank()
+                                    StatusTag(
+                                        label = if (prod.hasCorruptedCode) {
+                                            "Código dañado"
+                                        } else if (isPendingClass) {
+                                            "Pendiente"
+                                        } else {
+                                            "Clasificado"
+                                        },
+                                        tone = if (isPendingClass) StatusTone.REVIEW else StatusTone.CORRECT,
+                                    )
+                                    TextButton(
+                                        enabled = isOnline,
+                                        onClick = { reviewingItem = prod },
+                                        modifier = Modifier.testTag("classification_confirm_${prod.internalProductId}"),
+                                    ) {
+                                        Text("Confirmar", color = ext.brandRedText)
+                                    }
+                                }
+                            }
+                        }
+                        if (hasMore) {
+                            item(key = "classification_more") {
+                                MatherramSecondaryButton(
+                                    text = if (isLoading) "Cargando…" else "Ver más",
+                                    enabled = !isLoading && isOnline,
+                                    onClick = onLoadMore,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Cerrar", color = ext.brandRedText) }
+        },
+    )
+
+    reviewingItem?.let { target ->
+        var provCode by remember(target.internalProductId) { mutableStateOf(target.originalCode1) }
+        var barcode by remember(target.internalProductId) { mutableStateOf(target.originalCode2) }
+        var format by remember(target.internalProductId) { mutableStateOf("EAN_13") }
+        var note by remember(target.internalProductId) { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { reviewingItem = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Confirmar clasificación", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(target.productName, style = MaterialTheme.typography.titleSmall)
+                    MatherramTextField(
+                        value = provCode,
+                        onValueChange = { provCode = it },
+                        label = "Código de proveedor",
+                    )
+                    MatherramTextField(
+                        value = barcode,
+                        onValueChange = { barcode = it },
+                        label = "Código de barras (opcional)",
+                    )
+                    MatherramTextField(
+                        value = note,
+                        onValueChange = { note = it },
+                        label = "Nota de revisión (opcional)",
+                        singleLine = false,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isOnline && (provCode.isNotBlank() || barcode.isNotBlank()),
+                    onClick = {
+                        onConfirmProduct(
+                            target,
+                            provCode.trim().ifBlank { null },
+                            barcode.trim().ifBlank { null },
+                            if (barcode.isNotBlank()) format else null,
+                            note.trim().ifBlank { "Clasificación validada desde catálogo." },
+                        ) {
+                            reviewingItem = null
+                        }
+                    },
+                    modifier = Modifier.testTag("classification_save_confirm_button"),
+                ) {
+                    Text("Guardar", color = ext.brandRedText)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { reviewingItem = null }) { Text("Cancelar") }
+            },
+        )
+    }
+}
+

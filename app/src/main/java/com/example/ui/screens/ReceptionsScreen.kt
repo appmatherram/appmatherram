@@ -232,11 +232,11 @@ fun ReceptionsScreen(
                         Icon(
                             imageVector = MatherramIcons.Sync,
                             contentDescription = "Reintentar eliminaciones pendientes",
-                            tint = ext.brandRed,
+                            tint = ext.brandRedText,
                         )
                         Text(
                             text = if (isRetryingDeletions) "Reintentando…" else "Reintentar",
-                            color = ext.brandRed,
+                            color = ext.brandRedText,
                             modifier = Modifier.padding(start = 4.dp),
                         )
                     }

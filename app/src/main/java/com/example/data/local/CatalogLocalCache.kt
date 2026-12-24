@@ -27,7 +27,7 @@ import java.util.Date
 import java.util.Locale
 
 private const val CACHE_DB_NAME = "matherram_catalog_cache.db"
-const val CATALOG_CACHE_DB_VERSION = 4
+const val CATALOG_CACHE_DB_VERSION = 6
 
 data class LocalManifestState(
     val manifestVersion: Long = 0L,
@@ -78,6 +78,7 @@ class CatalogLocalCache(
         createV2IndexesAndTables(db)
         createV3SyncAndDriveTables(db)
         createV4TasksAnnouncementsTables(db)
+        ensureV6PendingSyncColumns(db)
     }
 
     private fun createCoreTables(db: SQLiteDatabase) {
@@ -282,6 +283,38 @@ class CatalogLocalCache(
         if (oldVersion < 4) {
             createV4TasksAnnouncementsTables(db)
         }
+        if (oldVersion < 5) {
+            ensureInboxBadgesPendingConfirmColumn(db)
+        }
+        if (oldVersion < 6) {
+            ensureV6PendingSyncColumns(db)
+        }
+    }
+
+    private fun ensureV6PendingSyncColumns(db: SQLiteDatabase) {
+        val existingCols = mutableSetOf<String>()
+        db.rawQuery("PRAGMA table_info(pending_sync_ops)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0) existingCols.add(c.getString(nameIdx))
+            }
+        }
+        if ("owner_uid" !in existingCols) {
+            db.execSQL("ALTER TABLE pending_sync_ops ADD COLUMN owner_uid TEXT NOT NULL DEFAULT ''")
+        }
+        if ("organization_id" !in existingCols) {
+            db.execSQL("ALTER TABLE pending_sync_ops ADD COLUMN organization_id TEXT NOT NULL DEFAULT '${com.example.domain.model.MATHERRAM_ORG_ID}'")
+        }
+        if ("depends_on_op_id" !in existingCols) {
+            db.execSQL("ALTER TABLE pending_sync_ops ADD COLUMN depends_on_op_id TEXT")
+        }
+        if ("error_category" !in existingCols) {
+            db.execSQL("ALTER TABLE pending_sync_ops ADD COLUMN error_category TEXT")
+        }
+        if ("failure_reason_code" !in existingCols) {
+            db.execSQL("ALTER TABLE pending_sync_ops ADD COLUMN failure_reason_code TEXT")
+        }
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_pending_sync_owner ON pending_sync_ops(owner_uid, organization_id, created_at_ms)")
     }
 
     private fun createV3SyncAndDriveTables(db: SQLiteDatabase) {
@@ -297,12 +330,18 @@ class CatalogLocalCache(
                 retry_count INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
                 next_retry_at_ms INTEGER NOT NULL DEFAULT 0,
-                created_at_ms INTEGER NOT NULL
+                created_at_ms INTEGER NOT NULL,
+                owner_uid TEXT NOT NULL DEFAULT '',
+                organization_id TEXT NOT NULL DEFAULT '${com.example.domain.model.MATHERRAM_ORG_ID}',
+                depends_on_op_id TEXT,
+                error_category TEXT,
+                failure_reason_code TEXT
             )
             """.trimIndent(),
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_pending_sync_inv ON pending_sync_ops(invoice_id, status)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_pending_sync_retry ON pending_sync_ops(status, next_retry_at_ms)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_pending_sync_owner ON pending_sync_ops(owner_uid, organization_id, created_at_ms)")
 
         db.execSQL(
             """
@@ -358,10 +397,24 @@ class CatalogLocalCache(
                 pending_tasks INTEGER NOT NULL DEFAULT 0,
                 review_tasks INTEGER NOT NULL DEFAULT 0,
                 unread_announcements INTEGER NOT NULL DEFAULT 0,
+                pending_confirm_announcements INTEGER NOT NULL DEFAULT 0,
                 updated_at_ms INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
+    }
+
+    private fun ensureInboxBadgesPendingConfirmColumn(db: SQLiteDatabase) {
+        val existingCols = mutableSetOf<String>()
+        db.rawQuery("PRAGMA table_info(inbox_badges_cache)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0) existingCols.add(c.getString(nameIdx))
+            }
+        }
+        if ("pending_confirm_announcements" !in existingCols) {
+            db.execSQL("ALTER TABLE inbox_badges_cache ADD COLUMN pending_confirm_announcements INTEGER NOT NULL DEFAULT 0")
+        }
     }
 
     private fun backfillV2IndexesFromExistingProducts(db: SQLiteDatabase) {
@@ -781,6 +834,85 @@ class CatalogLocalCache(
             }
         }
         return list
+    }
+
+    fun searchCatalogFiltered(
+        query: String = "",
+        filterMode: String = "ALL",
+        limit: Int = 60,
+        offset: Int = 0,
+        customSynonyms: Map<String, String> = emptyMap(),
+    ): List<MasterProduct> {
+        val clean = query.trim()
+        if (filterMode == "ALL") {
+            return searchProductsLocal(
+                query = clean,
+                limit = limit,
+                offset = offset,
+                customSynonyms = customSynonyms,
+            )
+        }
+        val base = if (clean.isNotEmpty()) {
+            searchProductsLocal(
+                query = clean,
+                limit = 400,
+                offset = 0,
+                customSynonyms = customSynonyms,
+            ).filter { matchesCatalogFilterMode(it, filterMode) }
+                .drop(offset.coerceAtLeast(0))
+                .take(limit)
+        } else {
+            val whereClause = catalogFilterSqlWhere(filterMode)
+            val list = mutableListOf<MasterProduct>()
+            readableDatabase.rawQuery(
+                "SELECT * FROM products WHERE $whereClause ORDER BY product_name COLLATE NOCASE ASC LIMIT ? OFFSET ?",
+                arrayOf(limit.toString(), offset.coerceAtLeast(0).toString()),
+            ).use { c ->
+                while (c.moveToNext()) list.add(c.toMasterProduct())
+            }
+            list
+        }
+        return base
+    }
+
+    fun countCatalogFiltered(filterMode: String = "ALL"): Int {
+        val whereClause = catalogFilterSqlWhere(filterMode)
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM products WHERE $whereClause", null).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    private fun catalogFilterSqlWhere(filterMode: String): String = when (filterMode) {
+        "CORRUPTED" -> "has_corrupted_code = 1"
+        "MISSING_PROVIDER" -> "(identified_provider_code IS NULL OR TRIM(identified_provider_code) = '')"
+        "MISSING_BARCODE" -> "(identified_barcode IS NULL OR TRIM(identified_barcode) = '')"
+        "DUPLICATE_CODE" -> """
+            internal_product_id IN (
+                SELECT pci.internal_product_id FROM product_code_index pci
+                WHERE pci.normalized_code IN (
+                    SELECT normalized_code FROM product_code_index
+                    GROUP BY normalized_code HAVING COUNT(DISTINCT internal_product_id) > 1
+                )
+            )
+        """.trimIndent()
+        else -> "1 = 1"
+    }
+
+    private fun matchesCatalogFilterMode(prod: MasterProduct, filterMode: String): Boolean = when (filterMode) {
+        "CORRUPTED" -> prod.hasCorruptedCode
+        "MISSING_PROVIDER" -> prod.identifiedProviderCode.isNullOrBlank()
+        "MISSING_BARCODE" -> prod.identifiedBarcode.isNullOrBlank()
+        "DUPLICATE_CODE" -> {
+            val codes = collectAllNormalizedCodesForProduct(prod).toList()
+            if (codes.isEmpty()) false else {
+                val ph = codes.joinToString(",") { "?" }
+                readableDatabase.rawQuery(
+                    "SELECT COUNT(*) FROM (SELECT normalized_code FROM product_code_index WHERE normalized_code IN ($ph) GROUP BY normalized_code HAVING COUNT(DISTINCT internal_product_id) > 1)",
+                    codes.toTypedArray(),
+                ).use { c -> c.moveToFirst() && c.getInt(0) > 0 }
+            }
+        }
+        else -> true
     }
 
     fun getProductsByIds(ids: List<String>): Map<String, MasterProduct> {
@@ -1207,19 +1339,42 @@ class CatalogLocalCache(
     // --- V3: COLA PERSISTENTE OFFLINE (pending_sync_ops) & CACHÉ DRIVE (drive_file_cache) ---
 
     fun enqueuePendingSyncOp(op: PendingSyncOp) {
-        val cv = ContentValues().apply {
-            put("operation_id", op.operationId)
-            put("invoice_id", op.invoiceId)
-            put("item_id", op.itemId)
-            put("op_type", op.opType.name)
-            put("payload_json", op.payloadJson)
-            put("status", op.status.name)
-            put("retry_count", op.retryCount)
-            put("last_error", op.lastError)
-            put("next_retry_at_ms", op.nextRetryAtMs)
-            put("created_at_ms", op.createdAtMs)
+        val db = writableDatabase
+        var resolvedOp = op
+        if (op.opType == SyncOpType.ANNOUNCEMENT_READ) {
+            val existingPayload = db.rawQuery(
+                "SELECT payload_json FROM pending_sync_ops WHERE operation_id = ? LIMIT 1",
+                arrayOf(op.operationId),
+            ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            val existingConfirmed = existingPayload?.let { raw ->
+                runCatching { org.json.JSONObject(raw).optBoolean("confirm", false) }.getOrDefault(false)
+            } == true
+            val incomingPayload = runCatching { org.json.JSONObject(op.payloadJson) }.getOrNull()
+            val incomingConfirmed = incomingPayload?.optBoolean("confirm", false) == true
+            if (existingConfirmed && !incomingConfirmed && incomingPayload != null) {
+                incomingPayload.put("confirm", true)
+                incomingPayload.optJSONObject("rpcParams")?.put("p_confirm", true)
+                resolvedOp = op.copy(payloadJson = incomingPayload.toString())
+            }
         }
-        writableDatabase.insertWithOnConflict("pending_sync_ops", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        val cv = ContentValues().apply {
+            put("operation_id", resolvedOp.operationId)
+            put("invoice_id", resolvedOp.invoiceId)
+            put("item_id", resolvedOp.itemId)
+            put("op_type", resolvedOp.opType.name)
+            put("payload_json", resolvedOp.payloadJson)
+            put("status", resolvedOp.status.name)
+            put("retry_count", resolvedOp.retryCount)
+            put("last_error", resolvedOp.lastError)
+            put("next_retry_at_ms", resolvedOp.nextRetryAtMs)
+            put("created_at_ms", resolvedOp.createdAtMs)
+            put("owner_uid", resolvedOp.ownerUid)
+            put("organization_id", resolvedOp.organizationId)
+            put("depends_on_op_id", resolvedOp.dependsOnOpId)
+            put("error_category", resolvedOp.errorCategory)
+            put("failure_reason_code", resolvedOp.failureReasonCode)
+        }
+        db.insertWithOnConflict("pending_sync_ops", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         refreshPendingSyncFlows()
     }
 
@@ -1285,6 +1440,11 @@ class CatalogLocalCache(
             put("last_error", op.lastError)
             put("next_retry_at_ms", op.nextRetryAtMs)
             put("created_at_ms", op.createdAtMs)
+            put("owner_uid", op.ownerUid)
+            put("organization_id", op.organizationId)
+            put("depends_on_op_id", op.dependsOnOpId)
+            put("error_category", op.errorCategory)
+            put("failure_reason_code", op.failureReasonCode)
         }
         db.insertWithOnConflict("pending_sync_ops", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
         refreshPendingSyncFlows()
@@ -1322,17 +1482,129 @@ class CatalogLocalCache(
         }
     }
 
-    fun getPendingSyncOps(limit: Int = 50): List<PendingSyncOp> {
+    fun getPendingSyncOps(
+        limit: Int = 50,
+        ownerUid: String? = null,
+        organizationId: String? = null,
+    ): List<PendingSyncOp> {
         val list = mutableListOf<PendingSyncOp>()
+        val whereParts = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        if (!ownerUid.isNullOrBlank()) {
+            whereParts.add("(owner_uid = '' OR owner_uid = ?)")
+            args.add(ownerUid)
+        }
+        if (!organizationId.isNullOrBlank()) {
+            whereParts.add("organization_id = ?")
+            args.add(organizationId)
+        }
+        val whereSql = if (whereParts.isEmpty()) "" else "WHERE ${whereParts.joinToString(" AND ")}"
+        args.add(limit.toString())
         readableDatabase.rawQuery(
-            "SELECT * FROM pending_sync_ops ORDER BY created_at_ms ASC LIMIT ?",
-            arrayOf(limit.toString()),
+            "SELECT * FROM pending_sync_ops $whereSql ORDER BY created_at_ms ASC LIMIT ?",
+            args.toTypedArray(),
         ).use { c ->
             while (c.moveToNext()) {
                 list.add(c.toPendingSyncOp())
             }
         }
         return list
+    }
+
+    fun getPermanentFailedSyncOps(ownerUid: String? = null): List<PendingSyncOp> {
+        val list = mutableListOf<PendingSyncOp>()
+        val sql = if (ownerUid.isNullOrBlank()) {
+            "SELECT * FROM pending_sync_ops WHERE failure_reason_code IS NOT NULL AND failure_reason_code <> '' ORDER BY created_at_ms DESC"
+        } else {
+            "SELECT * FROM pending_sync_ops WHERE (owner_uid = '' OR owner_uid = ?) AND failure_reason_code IS NOT NULL AND failure_reason_code <> '' ORDER BY created_at_ms DESC"
+        }
+        val args = if (ownerUid.isNullOrBlank()) null else arrayOf(ownerUid)
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                list.add(c.toPendingSyncOp())
+            }
+        }
+        return list
+    }
+
+    fun isSyncOpStillPending(operationId: String): Boolean {
+        if (operationId.isBlank()) return false
+        readableDatabase.rawQuery(
+            "SELECT 1 FROM pending_sync_ops WHERE operation_id = ? LIMIT 1",
+            arrayOf(operationId),
+        ).use { c ->
+            return c.moveToFirst()
+        }
+    }
+
+    fun attachUploadedEvidenceToPendingMovement(
+        movementOperationId: String,
+        photoId: String,
+        storagePath: String,
+        driveFileRowId: String,
+        sha256: String,
+        byteSize: Long,
+        warehouseId: String,
+        storedQuantity: Long,
+    ): Boolean {
+        if (movementOperationId.isBlank()) return false
+        val db = writableDatabase
+        val existingRaw = db.rawQuery(
+            "SELECT payload_json FROM pending_sync_ops WHERE operation_id = ? AND op_type = ? LIMIT 1",
+            arrayOf(movementOperationId, SyncOpType.RECORD_MOVEMENT.name),
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return false
+
+        return runCatching {
+            val payload = org.json.JSONObject(existingRaw)
+            val evidenceArr = payload.optJSONArray("p_evidence_photos_payload")
+                ?: payload.optJSONArray("_evidencePhotos")
+                ?: JSONArray()
+            var updated = false
+            for (i in 0 until evidenceArr.length()) {
+                val obj = evidenceArr.optJSONObject(i) ?: continue
+                if (obj.optString("photo_id", obj.optString("photoId")) == photoId) {
+                    obj.put("storage_path", storagePath)
+                    obj.put("storagePath", storagePath)
+                    obj.put("drive_file_id", driveFileRowId)
+                    obj.put("driveFileRowId", driveFileRowId)
+                    if (sha256.isNotBlank()) {
+                        obj.put("sha256_hash", sha256)
+                        obj.put("sha256Hash", sha256)
+                    }
+                    if (byteSize > 0L) {
+                        obj.put("compressed_bytes", byteSize)
+                        obj.put("compressedBytes", byteSize)
+                    }
+                    updated = true
+                }
+            }
+            if (!updated) {
+                evidenceArr.put(
+                    org.json.JSONObject().apply {
+                        put("id", photoId)
+                        put("photo_id", photoId)
+                        put("warehouse_id", warehouseId)
+                        put("stored_quantity", storedQuantity)
+                        put("storage_path", storagePath)
+                        put("drive_file_id", driveFileRowId)
+                        put("sha256_hash", sha256)
+                        put("compressed_bytes", byteSize)
+                    },
+                )
+            }
+            payload.put("p_evidence_photos_payload", evidenceArr)
+            val allocs = payload.optJSONArray("p_allocations")
+            if (allocs != null) {
+                for (i in 0 until allocs.length()) {
+                    val a = allocs.optJSONObject(i) ?: continue
+                    if (a.optString("evidencePhotoId", a.optString("evidence_photo_id")) == photoId) {
+                        a.put("evidenceStoragePath", storagePath)
+                    }
+                }
+            }
+            val cv = ContentValues().apply { put("payload_json", payload.toString()) }
+            db.update("pending_sync_ops", cv, "operation_id = ?", arrayOf(movementOperationId)) > 0
+        }.getOrDefault(false)
     }
 
     private fun android.database.Cursor.toPendingSyncOp(): PendingSyncOp =
@@ -1342,7 +1614,7 @@ class CatalogLocalCache(
             itemId = getString(getColumnIndexOrThrow("item_id")),
             opType = runCatching {
                 SyncOpType.valueOf(getString(getColumnIndexOrThrow("op_type")))
-            }.getOrDefault(SyncOpType.RECORD_MOVEMENT),
+            }.getOrDefault(SyncOpType.UNKNOWN),
             payloadJson = getString(getColumnIndexOrThrow("payload_json")),
             status = runCatching {
                 SyncOpStatus.valueOf(getString(getColumnIndexOrThrow("status")))
@@ -1351,6 +1623,13 @@ class CatalogLocalCache(
             lastError = getStringOrNull("last_error"),
             nextRetryAtMs = getLong(getColumnIndexOrThrow("next_retry_at_ms")),
             createdAtMs = getLong(getColumnIndexOrThrow("created_at_ms")),
+            ownerUid = runCatching { getStringOrNull("owner_uid").orEmpty() }.getOrDefault(""),
+            organizationId = runCatching {
+                getStringOrNull("organization_id").orEmpty().ifBlank { com.example.domain.model.MATHERRAM_ORG_ID }
+            }.getOrDefault(com.example.domain.model.MATHERRAM_ORG_ID),
+            dependsOnOpId = runCatching { getStringOrNull("depends_on_op_id") }.getOrNull(),
+            errorCategory = runCatching { getStringOrNull("error_category") }.getOrNull(),
+            failureReasonCode = runCatching { getStringOrNull("failure_reason_code") }.getOrNull(),
         )
 
     fun getPendingSyncCountForInvoice(invoiceId: String): Int {
@@ -1405,6 +1684,19 @@ class CatalogLocalCache(
         writableDatabase.execSQL(
             "UPDATE pending_sync_ops SET status = 'FAILED', retry_count = retry_count + 1, last_error = ?, next_retry_at_ms = ? WHERE operation_id = ?",
             arrayOf<Any>(error.take(240), nextRetryAtMs, operationId),
+        )
+        refreshPendingSyncFlows()
+    }
+
+    fun markPendingSyncPermanentFailure(
+        operationId: String,
+        category: String,
+        reasonCode: String,
+        error: String,
+    ) {
+        writableDatabase.execSQL(
+            "UPDATE pending_sync_ops SET status = 'FAILED', error_category = ?, failure_reason_code = ?, last_error = ?, next_retry_at_ms = ? WHERE operation_id = ?",
+            arrayOf<Any>(category.take(64), reasonCode.take(64), error.take(240), Long.MAX_VALUE / 4, operationId),
         )
         refreshPendingSyncFlows()
     }
@@ -1739,6 +2031,7 @@ class CatalogLocalCache(
             put("pending_tasks", badges.pendingTasks)
             put("review_tasks", badges.reviewTasks)
             put("unread_announcements", badges.unreadAnnouncements)
+            put("pending_confirm_announcements", badges.pendingConfirmAnnouncements)
             put("updated_at_ms", System.currentTimeMillis())
         }
         writableDatabase.insertWithOnConflict("inbox_badges_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -1747,7 +2040,7 @@ class CatalogLocalCache(
     fun getCachedInboxBadges(userId: String): com.example.domain.model.InternalInboxBadges {
         if (userId.isBlank()) return com.example.domain.model.InternalInboxBadges()
         readableDatabase.rawQuery(
-            "SELECT pending_tasks, review_tasks, unread_announcements FROM inbox_badges_cache WHERE user_id = ? LIMIT 1",
+            "SELECT pending_tasks, review_tasks, unread_announcements, pending_confirm_announcements FROM inbox_badges_cache WHERE user_id = ? LIMIT 1",
             arrayOf(userId),
         ).use { c ->
             if (!c.moveToFirst()) return com.example.domain.model.InternalInboxBadges()
@@ -1755,8 +2048,168 @@ class CatalogLocalCache(
                 pendingTasks = c.getInt(0),
                 reviewTasks = c.getInt(1),
                 unreadAnnouncements = c.getInt(2),
+                pendingConfirmAnnouncements = c.getInt(3),
             )
         }
+    }
+
+    fun markAnnouncementReadOptimistically(
+        announcementId: String,
+        userId: String,
+        userName: String,
+        confirm: Boolean,
+        nowIso: String,
+    ) {
+        if (announcementId.isBlank() || userId.isBlank()) return
+        val db = writableDatabase
+        val existingRaw = db.rawQuery(
+            "SELECT raw_json FROM announcements_cache WHERE announcement_id = ? LIMIT 1",
+            arrayOf(announcementId),
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+
+        if (!existingRaw.isNullOrBlank()) {
+            runCatching {
+                val obj = org.json.JSONObject(existingRaw)
+                val myRead = obj.optJSONObject("my_read") ?: org.json.JSONObject()
+                val hadReadAt = myRead.optString("read_at", "").takeIf { it.isNotBlank() && it != "null" } != null
+                val hadConfirmedAt = myRead.optString("confirmed_at", "").takeIf { it.isNotBlank() && it != "null" } != null
+                if (!hadReadAt) {
+                    myRead.put("read_at", nowIso)
+                    obj.put("read_count", obj.optInt("read_count", 0) + 1)
+                }
+                if (confirm && !hadConfirmedAt) {
+                    myRead.put("confirmed_at", nowIso)
+                }
+                obj.put("my_read", myRead)
+
+                val readsArr = obj.optJSONArray("reads") ?: JSONArray()
+                var found = false
+                for (i in 0 until readsArr.length()) {
+                    val r = readsArr.optJSONObject(i) ?: continue
+                    if (r.optString("user_id", "") == userId) {
+                        if (r.optString("read_at", "").isBlank()) r.put("read_at", nowIso)
+                        if (confirm && r.optString("confirmed_at", "").isBlank()) r.put("confirmed_at", nowIso)
+                        found = true
+                        break
+                    }
+                }
+                if (!found) {
+                    readsArr.put(
+                        org.json.JSONObject().apply {
+                            put("user_id", userId)
+                            put("user_name", userName)
+                            put("read_at", nowIso)
+                            put("confirmed_at", if (confirm) nowIso else org.json.JSONObject.NULL)
+                        },
+                    )
+                }
+                obj.put("reads", readsArr)
+                val cv = ContentValues().apply {
+                    put("raw_json", obj.toString())
+                    put("cached_at_ms", System.currentTimeMillis())
+                }
+                db.update("announcements_cache", cv, "announcement_id = ?", arrayOf(announcementId))
+
+                val requiresConf = obj.optBoolean("requires_read_confirmation", false)
+                val currentBadges = getCachedInboxBadges(userId)
+                val nextUnread = if (!hadReadAt) (currentBadges.unreadAnnouncements - 1).coerceAtLeast(0) else currentBadges.unreadAnnouncements
+                val nextPendingConfirm = when {
+                    !requiresConf -> currentBadges.pendingConfirmAnnouncements
+                    !hadReadAt && !confirm -> currentBadges.pendingConfirmAnnouncements + 1
+                    hadReadAt && !hadConfirmedAt && confirm -> (currentBadges.pendingConfirmAnnouncements - 1).coerceAtLeast(0)
+                    else -> currentBadges.pendingConfirmAnnouncements
+                }
+                saveInboxBadges(
+                    userId,
+                    currentBadges.copy(
+                        unreadAnnouncements = nextUnread,
+                        pendingConfirmAnnouncements = nextPendingConfirm,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun removeTaskFromCache(taskId: String) {
+        if (taskId.isBlank()) return
+        val db = writableDatabase
+        val pathsToClean = mutableListOf<String>()
+        db.rawQuery(
+            "SELECT payload_json FROM pending_sync_ops WHERE invoice_id = ? AND op_type = ?",
+            arrayOf(taskId, SyncOpType.TASK_UPLOAD_EVIDENCE.name),
+        ).use { c ->
+            while (c.moveToNext()) {
+                runCatching {
+                    val p = org.json.JSONObject(c.getString(0)).optString("localFilePath", "")
+                    if (p.isNotBlank()) pathsToClean.add(p)
+                }
+            }
+        }
+        db.delete("tasks_cache", "task_id = ?", arrayOf(taskId))
+        db.delete(
+            "pending_sync_ops",
+            "invoice_id = ? AND op_type IN (?, ?, ?)",
+            arrayOf(
+                taskId,
+                SyncOpType.TASK_UPLOAD_EVIDENCE.name,
+                SyncOpType.TASK_START.name,
+                SyncOpType.TASK_SUBMIT.name,
+            ),
+        )
+        pathsToClean.forEach { path -> runCatching { File(path).delete() } }
+        refreshPendingSyncFlows()
+    }
+
+    fun removeAnnouncementFromCache(announcementId: String) {
+        if (announcementId.isBlank()) return
+        val db = writableDatabase
+        db.delete("announcements_cache", "announcement_id = ?", arrayOf(announcementId))
+        db.delete(
+            "pending_sync_ops",
+            "invoice_id = ? AND op_type = ?",
+            arrayOf(announcementId, SyncOpType.ANNOUNCEMENT_READ.name),
+        )
+        refreshPendingSyncFlows()
+    }
+
+    /**
+     * Limpia estado operativo ligado a la sesión del usuario al cerrar sesión.
+     * Conserva intacto el catálogo maestro de >16,000 productos, índices y equivalencias
+     * para evitar descargas masivas en el siguiente inicio de sesión.
+     */
+    fun clearUserScopedOperationalStateOnSignOut() {
+        val db = writableDatabase
+        val cachedPaths = mutableListOf<String>()
+        db.rawQuery("SELECT local_path FROM drive_file_cache", null).use { c ->
+            while (c.moveToNext()) {
+                val p = c.getString(0)
+                if (!p.isNullOrBlank()) cachedPaths.add(p)
+            }
+        }
+        db.rawQuery(
+            "SELECT payload_json FROM pending_sync_ops WHERE op_type IN (?, ?)",
+            arrayOf(SyncOpType.UPLOAD_EVIDENCE_PHOTO.name, SyncOpType.TASK_UPLOAD_EVIDENCE.name),
+        ).use { c ->
+            while (c.moveToNext()) {
+                runCatching {
+                    val p = org.json.JSONObject(c.getString(0)).optString("localFilePath", "")
+                    if (p.isNotBlank()) cachedPaths.add(p)
+                }
+            }
+        }
+        db.beginTransaction()
+        try {
+            db.delete("pending_sync_ops", null, null)
+            db.delete("drive_file_cache", null, null)
+            db.delete("tasks_cache", null, null)
+            db.delete("announcements_cache", null, null)
+            db.delete("inbox_badges_cache", null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        cachedPaths.forEach { path -> runCatching { File(path).delete() } }
+        refreshPendingSyncFlows()
     }
 
     companion object {

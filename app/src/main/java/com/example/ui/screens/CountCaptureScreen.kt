@@ -278,11 +278,12 @@ fun CountCaptureScreen(
             receivedQuantity = receivedQty,
             shelfQuantity = shelfQty,
             allocations = allocations.map { alloc ->
+                val localExists = alloc.compressedPhotoPath?.takeIf { it.isNotBlank() }?.let { File(it).exists() } == true
                 ReceptionCalculator.MovementAllocationInput(
                     warehouseId = alloc.warehouseId,
                     quantity = alloc.quantity,
                     boxOrLotId = alloc.boxOrLotId.ifBlank { boxOrLotId },
-                    hasEvidencePhoto = !alloc.compressedPhotoPath.isNullOrBlank() ||
+                    hasEvidencePhoto = localExists ||
                         !alloc.uploadedStoragePath.isNullOrBlank() ||
                         !alloc.reusedFromPhotoId.isNullOrBlank(),
                 )
@@ -322,6 +323,47 @@ fun CountCaptureScreen(
             },
         )
         ConnectivityBanner(isOnline = isOnline)
+        val lockError = lockState.lockErrorMessage
+        if (!lockError.isNullOrBlank() && !postSaveSuccess) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ext.statusIncidentSurface)
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs)
+                    .testTag("count_lock_error_banner"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Icon(
+                    imageVector = MatherramIcons.ErrorOutline,
+                    contentDescription = null,
+                    tint = ext.statusIncident,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = lockError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ext.statusIncident,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isOnline) {
+                    TextButton(
+                        onClick = {
+                            viewModel.acquireLockAndOpenCount(
+                                invoiceId = invoiceId,
+                                itemId = itemId,
+                                onAcquired = { viewModel.showMessage("Reserva renovada.") },
+                                onBlocked = { reason -> viewModel.showMessage(reason) },
+                            )
+                        },
+                        modifier = Modifier.testTag("count_reacquire_lock_button"),
+                    ) {
+                        Text("Reintentar", color = ext.brandRedText)
+                    }
+                }
+            }
+            HorizontalDivider(color = ext.statusIncident.copy(alpha = 0.25f))
+        }
         val useLocalDraftMode = !isOnline || isQuotaExhausted || lockState.isLocalFallback
         if (isOnline && (isQuotaExhausted || lockState.isLocalFallback)) {
             Row(
@@ -1102,7 +1144,10 @@ private fun WarehouseAllocationCard(
 ) {
     val ext = MatherramTheme.colors
     val loc = WarehouseCatalog.findById(allocation.warehouseId)
-    val hasPhoto = !allocation.compressedPhotoPath.isNullOrBlank() ||
+    val localPhotoAvailable = remember(allocation.compressedPhotoPath) {
+        allocation.compressedPhotoPath?.takeIf { it.isNotBlank() }?.let { File(it).exists() } == true
+    }
+    val hasPhoto = localPhotoAvailable ||
         !allocation.reusedFromPhotoId.isNullOrBlank() ||
         !allocation.uploadedStoragePath.isNullOrBlank()
 
@@ -1177,7 +1222,11 @@ private fun WarehouseAllocationCard(
         if (allocation.quantity > 0) {
             HorizontalDivider(color = ext.divider)
             Text(
-                text = "Evidencia con cámara (${loc?.displayName ?: "Bodega"})",
+                text = if (hasPhoto) {
+                    "Evidencia lista (${loc?.displayName ?: "Bodega"})"
+                } else {
+                    "Falta foto — tómala para confirmar (${loc?.displayName ?: "Bodega"})"
+                },
                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                 color = if (hasPhoto) ext.statusCorrect else ext.statusIncident,
             )

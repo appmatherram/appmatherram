@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -57,6 +58,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.model.AnnouncementAudience
 import com.example.domain.model.AnnouncementItem
@@ -71,6 +73,7 @@ import com.example.ui.components.MatherramDialogEntrance
 import com.example.ui.components.MatherramIndeterminateProgressBar
 import com.example.ui.components.MatherramOperationConfirmBanner
 import com.example.ui.components.MatherramPrimaryButton
+import com.example.ui.components.MatherramSecondaryButton
 import com.example.ui.components.MatherramSegmentedControl
 import com.example.ui.components.MatherramSkeletonList
 import com.example.ui.components.MatherramTopBar
@@ -102,6 +105,8 @@ fun AnnouncementsScreen(
     val isAdmin = account.roleEnum.canManageEmployees()
     val announcements by tasksViewModel.announcements.collectAsStateWithLifecycle()
     val isLoading by tasksViewModel.isLoadingAnnouncements.collectAsStateWithLifecycle()
+    val hasMoreAnnouncements by tasksViewModel.hasMoreAnnouncements.collectAsStateWithLifecycle()
+    val isLoadingMoreAnnouncements by tasksViewModel.isLoadingMoreAnnouncements.collectAsStateWithLifecycle()
     val isSaving by tasksViewModel.isSaving.collectAsStateWithLifecycle()
     val backendMigrationPending by tasksViewModel.backendMigrationPending.collectAsStateWithLifecycle()
 
@@ -113,6 +118,8 @@ fun AnnouncementsScreen(
     var selectedAnnouncement by remember { mutableStateOf<AnnouncementItem?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var editingAnnouncement by remember { mutableStateOf<AnnouncementItem?>(null) }
+    var revisingAnnouncement by remember { mutableStateOf<AnnouncementItem?>(null) }
+    var deletingAnnouncement by remember { mutableStateOf<AnnouncementItem?>(null) }
 
     val activeStaff = remember(staffMembers) {
         staffMembers.filter { it.isOperational }.sortedBy { it.displayName }
@@ -142,7 +149,13 @@ fun AnnouncementsScreen(
         }
     }
 
-    val unreadCount = remember(announcements) {
+    val unreadOnlyCount = remember(announcements) {
+        announcements.count { !it.isReadByCurrentUser }
+    }
+    val pendingConfirmCount = remember(announcements) {
+        announcements.count { it.isConfirmationPending }
+    }
+    val actionRequiredCount = remember(announcements) {
         announcements.count { it.needsUserAction }
     }
 
@@ -238,12 +251,20 @@ fun AnnouncementsScreen(
         }
 
         AnimatedVisibility(
-            visible = !isAdmin && unreadCount > 0,
+            visible = !isAdmin && actionRequiredCount > 0,
             enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)) +
                 fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
             exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)) +
                 fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
         ) {
+            val bannerText = when {
+                unreadOnlyCount > 0 && pendingConfirmCount > 0 ->
+                    "Tienes $unreadOnlyCount comunicado(s) sin leer y $pendingConfirmCount por confirmar."
+                unreadOnlyCount > 0 ->
+                    "Tienes $unreadOnlyCount comunicado(s) sin leer."
+                else ->
+                    "Tienes $pendingConfirmCount comunicado(s) pendiente(s) de confirmar lectura."
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -259,7 +280,7 @@ fun AnnouncementsScreen(
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
-                    text = "Tienes $unreadCount comunicado(s) nuevo(s) o pendiente(s) de confirmar.",
+                    text = bannerText,
                     style = MaterialTheme.typography.labelLarge,
                     color = ext.statusReview,
                 )
@@ -270,8 +291,8 @@ fun AnnouncementsScreen(
             MatherramSegmentedControl(
                 options = listOf(
                     "ALL" to "Todos (${announcements.size})",
-                    "UNREAD" to "Por leer ($unreadCount)",
-                    "READ" to "Anteriores",
+                    "UNREAD" to "Pendientes ($actionRequiredCount)",
+                    "READ" to "Completados",
                 ),
                 selectedKey = filterTab,
                 onSelect = { filterTab = it },
@@ -318,7 +339,32 @@ fun AnnouncementsScreen(
                                 tasksViewModel.markAnnouncementRead(ann, confirm = false)
                             }
                         },
+                        onDeleteClick = if (isAdmin) {
+                            { deletingAnnouncement = ann }
+                        } else null,
                     )
+                }
+                if (hasMoreAnnouncements || isLoadingMoreAnnouncements) {
+                    item(key = "announcements_load_more_footer") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = MatherramSpacing.xs),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (isLoadingMoreAnnouncements) {
+                                MatherramIndeterminateProgressBar()
+                            } else {
+                                MatherramSecondaryButton(
+                                    text = "Cargar más comunicados",
+                                    enabled = isOnline,
+                                    onClick = { tasksViewModel.loadMoreAnnouncements(account) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "announcements_load_more_button",
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -357,13 +403,13 @@ fun AnnouncementsScreen(
 
                     if (ann.requiresReadConfirmation) {
                         StatusTag(
-                            label = if (ann.isConfirmedByCurrentUser) "Lectura confirmada" else "Requiere confirmar lectura",
+                            label = if (ann.isConfirmedByCurrentUser) "Lectura confirmada" else "Confirmación pendiente",
                             tone = if (ann.isConfirmedByCurrentUser) StatusTone.CORRECT else StatusTone.REVIEW,
                             icon = if (ann.isConfirmedByCurrentUser) MatherramIcons.MarkEmailRead else MatherramIcons.NotificationsActive,
                         )
                     }
 
-                    if (!isAdmin && (!ann.isReadByCurrentUser || !ann.isConfirmedByCurrentUser)) {
+                    if (!isAdmin && (!ann.isReadByCurrentUser || ann.isConfirmationPending)) {
                         MatherramPrimaryButton(
                             text = if (ann.requiresReadConfirmation) "Confirmar lectura" else "Marcar leído",
                             onClick = { tasksViewModel.markAnnouncementRead(ann, confirm = true) },
@@ -381,7 +427,7 @@ fun AnnouncementsScreen(
                                     selectedAnnouncement = null
                                     editingAnnouncement = ann
                                 },
-                                modifier = Modifier.heightIn(min = 48.dp).testTag("announcement_edit_button"),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("announcement_edit_button"),
                             ) {
                                 Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
@@ -393,6 +439,32 @@ fun AnnouncementsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ext.statusReview,
                             )
+                            OutlinedButton(
+                                enabled = isOnline && !isSaving,
+                                onClick = {
+                                    selectedAnnouncement = null
+                                    revisingAnnouncement = ann
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("announcement_publish_revision_button"),
+                            ) {
+                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.brandRedText)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Publicar corrección", color = ext.brandRedText)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                selectedAnnouncement = null
+                                deletingAnnouncement = ann
+                            },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("announcement_detail_delete_button"),
+                        ) {
+                            Icon(MatherramIcons.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.statusIncident)
+                            Spacer(Modifier.width(4.dp))
+                            Text("Eliminar comunicado", color = ext.statusIncident)
                         }
 
                         Text(
@@ -463,6 +535,91 @@ fun AnnouncementsScreen(
             },
         )
     }
+
+    revisingAnnouncement?.let { parent ->
+        AnnouncementEditorDialog(
+            dialogTitle = "Publicar corrección",
+            initial = parent.copy(
+                title = if (parent.title.startsWith("Corrección:", ignoreCase = true)) parent.title else "Corrección: ${parent.title}",
+            ),
+            staffMembers = activeStaff,
+            isSaving = isSaving,
+            onDismiss = { revisingAnnouncement = null },
+            onConfirm = { t, m, prio, aud, reqConf, targets ->
+                tasksViewModel.createAnnouncementRevision(
+                    parentAnnouncement = parent,
+                    title = t,
+                    message = m,
+                    priority = prio,
+                    audienceType = aud,
+                    requiresReadConfirmation = reqConf,
+                    targetUids = targets,
+                ) { revisingAnnouncement = null }
+            },
+        )
+    }
+
+    deletingAnnouncement?.let { annToDelete ->
+        var deleteReason by remember(annToDelete.id) { mutableStateOf("") }
+        val cleanReason = deleteReason.trim()
+        val validReason = cleanReason.isEmpty() || cleanReason.length >= 4
+        AlertDialog(
+            onDismissRequest = { if (!isSaving) deletingAnnouncement = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).widthIn(max = 480.dp),
+            title = { Text("Eliminar comunicado") },
+            text = {
+                MatherramDialogEntrance {
+                    Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm)) {
+                        Text(
+                            text = "Se eliminará el comunicado \"${annToDelete.title}\" y desaparecerá de las bandejas del personal, conservando el historial de auditoría.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary,
+                        )
+                        if (!isOnline) {
+                            Text(
+                                text = "Se requiere conexión con el servidor para eliminar comunicados.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.statusIncident,
+                            )
+                        }
+                        OutlinedTextField(
+                            value = deleteReason,
+                            onValueChange = { deleteReason = it },
+                            label = { Text("Motivo (opcional)") },
+                            placeholder = { Text("Ej. Aviso corregido o vencido") },
+                            singleLine = false,
+                            minLines = 2,
+                            enabled = !isSaving,
+                            modifier = Modifier.fillMaxWidth().testTag("announcement_delete_reason_input"),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isOnline && !isSaving && validReason,
+                    onClick = {
+                        tasksViewModel.deleteAnnouncement(annToDelete, deleteReason) {
+                            deletingAnnouncement = null
+                        }
+                    },
+                    modifier = Modifier.testTag("announcement_delete_confirm_button"),
+                ) {
+                    Text(
+                        text = if (isSaving) "Eliminando…" else "Eliminar comunicado",
+                        color = if (isOnline && !isSaving && validReason) ext.statusIncident else ext.textTertiary,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isSaving,
+                    onClick = { deletingAnnouncement = null },
+                ) { Text("Cancelar") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -470,9 +627,12 @@ private fun AnnouncementCard(
     announcement: AnnouncementItem,
     isAdmin: Boolean,
     onClick: () -> Unit,
+    onDeleteClick: (() -> Unit)? = null,
 ) {
     val ext = MatherramTheme.colors
-    val unread = announcement.needsUserAction && !isAdmin
+    val isUnread = !announcement.isReadByCurrentUser && !isAdmin
+    val needsConfirm = announcement.isConfirmationPending && !isAdmin
+    val highlight = isUnread || needsConfirm
     val reducedMotion = LocalReducedMotion.current
     val interactionSource = remember { MutableInteractionSource() }
     Column(
@@ -483,10 +643,10 @@ private fun AnnouncementCard(
             .clip(MaterialTheme.shapes.medium)
             .background(MaterialTheme.colorScheme.surface)
             .border(
-                width = if (unread || announcement.priority == AnnouncementPriority.IMPORTANT) 1.5.dp else 1.dp,
+                width = if (highlight || announcement.priority == AnnouncementPriority.IMPORTANT) 1.5.dp else 1.dp,
                 color = when {
-                    announcement.priority == AnnouncementPriority.IMPORTANT && unread -> ext.brandRed
-                    unread -> ext.statusReview
+                    announcement.priority == AnnouncementPriority.IMPORTANT && highlight -> ext.brandRed
+                    highlight -> ext.statusReview
                     else -> ext.divider
                 },
                 shape = MaterialTheme.shapes.medium,
@@ -505,32 +665,55 @@ private fun AnnouncementCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 StatusTag(
                     label = announcement.priority.labelEs,
                     tone = if (announcement.priority == AnnouncementPriority.IMPORTANT) StatusTone.INCIDENT else StatusTone.NEUTRAL,
                 )
-                if (unread) {
+                if (isUnread) {
                     StatusTag(label = "Nuevo", tone = StatusTone.REVIEW, icon = MatherramIcons.NotificationsActive)
                 }
             }
-            if (isAdmin) {
-                StatusTag(
-                    label = "${announcement.readCount} lectura(s)",
-                    tone = if (announcement.readCount > 0) StatusTone.CORRECT else StatusTone.PENDING,
-                )
-            } else if (announcement.requiresReadConfirmation) {
-                StatusTag(
-                    label = if (announcement.isConfirmedByCurrentUser) "Confirmado" else "Confirmar lectura",
-                    tone = if (announcement.isConfirmedByCurrentUser) StatusTone.CORRECT else StatusTone.REVIEW,
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (isAdmin) {
+                    StatusTag(
+                        label = "${announcement.readCount} lectura(s)",
+                        tone = if (announcement.readCount > 0) StatusTone.CORRECT else StatusTone.PENDING,
+                    )
+                    if (onDeleteClick != null) {
+                        IconButton(
+                            onClick = onDeleteClick,
+                            modifier = Modifier.testTag("announcement_delete_button_${announcement.id}"),
+                        ) {
+                            Icon(
+                                imageVector = MatherramIcons.DeleteOutline,
+                                contentDescription = "Eliminar comunicado ${announcement.title}",
+                                tint = ext.statusIncident,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                } else if (announcement.requiresReadConfirmation) {
+                    StatusTag(
+                        label = if (announcement.isConfirmedByCurrentUser) "Confirmado" else "Confirmación pendiente",
+                        tone = if (announcement.isConfirmedByCurrentUser) StatusTone.CORRECT else StatusTone.REVIEW,
+                        icon = if (announcement.isConfirmedByCurrentUser) MatherramIcons.MarkEmailRead else MatherramIcons.Schedule,
+                    )
+                }
             }
         }
 
         Text(
             text = announcement.title,
             style = MaterialTheme.typography.titleMedium.copy(
-                fontWeight = if (unread) FontWeight.Bold else FontWeight.SemiBold,
+                fontWeight = if (isUnread) FontWeight.Bold else FontWeight.SemiBold,
             ),
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 2,
@@ -593,6 +776,8 @@ private fun AnnouncementEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).widthIn(max = 520.dp),
         title = { Text(dialogTitle) },
         text = {
             val reducedMotion = LocalReducedMotion.current

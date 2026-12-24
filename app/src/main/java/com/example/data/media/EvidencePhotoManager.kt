@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
+import android.util.LruCache
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import com.example.data.local.CatalogLocalCache
@@ -42,6 +43,19 @@ object EvidencePhotoManager {
     private const val MAX_INVOICE_XML_BYTES = 15L * 1024L * 1024L
     private const val MAX_THUMB_EDGE_PX = 220
     private const val MAX_THUMB_CACHE_BYTES = 20L * 1024L * 1024L
+
+    private val memoryThumbCache: LruCache<String, Bitmap> by lazy {
+        val maxMemKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt().coerceAtLeast(16 * 1024)
+        val cacheSizeKb = minOf(12 * 1024, (maxMemKb / 16).coerceAtLeast(2048))
+        object : LruCache<String, Bitmap>(cacheSizeKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int =
+                (value.byteCount / 1024).coerceAtLeast(1)
+        }
+    }
+
+    fun clearMemoryThumbCache() {
+        memoryThumbCache.evictAll()
+    }
 
     data class CompressedBytePayload(
         val bytes: ByteArray,
@@ -230,6 +244,43 @@ object EvidencePhotoManager {
         }
         val bytes = rawBytes ?: sourceFile?.takeIf { it.exists() }?.readBytes() ?: return@withContext null
         createLocalThumbnailFromBytes(context, safeKey, bytes, maxEdgePx)
+    }
+
+    suspend fun loadThumbnailBitmap(
+        context: Context,
+        key: String,
+        sourceFile: File? = null,
+        storagePath: String? = null,
+        maxEdgePx: Int = MAX_THUMB_EDGE_PX,
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val safeKey = key.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { return@withContext null }
+        val memKey = "${safeKey}_$maxEdgePx"
+        memoryThumbCache.get(memKey)?.takeIf { !it.isRecycled }?.let { return@withContext it }
+
+        var thumbFile = getOrCreateLocalThumbnail(
+            context = context,
+            key = safeKey,
+            sourceFile = sourceFile,
+            maxEdgePx = maxEdgePx,
+        )
+        if (thumbFile == null && !storagePath.isNullOrBlank()) {
+            val bytes = fetchEvidenceBytes(storagePath = storagePath, context = context).getOrNull()
+            if (bytes != null) {
+                thumbFile = createLocalThumbnailFromBytes(context, safeKey, bytes, maxEdgePx)
+            }
+        }
+        val decoded = thumbFile?.takeIf { it.exists() }?.let { file ->
+            runCatching {
+                val opts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeFile(file.absolutePath, opts)
+            }.getOrNull()
+        }
+        if (decoded != null && !decoded.isRecycled) {
+            memoryThumbCache.put(memKey, decoded)
+        }
+        decoded
     }
 
     private fun createLocalThumbnailFromBytes(

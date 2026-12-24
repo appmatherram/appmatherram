@@ -150,6 +150,7 @@ fun AccountTeamScreen(
     var showChangePassword by remember { mutableStateOf(false) }
     var showCreateEmployeeDialog by remember { mutableStateOf(false) }
     var editingEmployee by remember { mutableStateOf<UserAccount?>(null) }
+    var deletingEmployee by remember { mutableStateOf<UserAccount?>(null) }
     var resetPasswordEmployee by remember { mutableStateOf<UserAccount?>(null) }
     var approvingRequest by remember { mutableStateOf<AccessRequest?>(null) }
     var rejectingRequest by remember { mutableStateOf<AccessRequest?>(null) }
@@ -396,6 +397,38 @@ fun AccountTeamScreen(
 
             if (isAdmin && activeSection == "TEAM") {
                 item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = MatherramSpacing.md)
+                            .clip(MaterialTheme.shapes.medium)
+                            .background(ext.brandRedTint.copy(alpha = 0.65f))
+                            .border(1.dp, ext.brandRed.copy(alpha = 0.25f), MaterialTheme.shapes.medium)
+                            .padding(MatherramSpacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                    ) {
+                        Icon(
+                            imageVector = MatherramIcons.Group,
+                            contentDescription = null,
+                            tint = ext.brandRed,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Gestión de personal",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Autoriza accesos, ajusta roles o suspende y elimina cuentas sin perder auditoría.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.textSecondary,
+                            )
+                        }
+                    }
+                }
+                item {
                     SectionHeader(title = "Equipo (${allUsers.size})")
                     HairlineSection {
                         Column {
@@ -562,6 +595,38 @@ fun AccountTeamScreen(
             }
 
             if (isAdmin && activeSection == "SYSTEM") {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = MatherramSpacing.md)
+                            .clip(MaterialTheme.shapes.medium)
+                            .background(ext.surfaceSubtle)
+                            .border(1.dp, ext.borderStrong, MaterialTheme.shapes.medium)
+                            .padding(MatherramSpacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
+                    ) {
+                        Icon(
+                            imageVector = MatherramIcons.AdminPanelSettings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Control del sistema y respaldos",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Reglas de almacén, salud del servidor, catálogo y limpieza segura de Drive.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.textSecondary,
+                            )
+                        }
+                    }
+                }
                 item {
                     SectionHeader(title = "Reglas de almacén")
                     HairlineSection {
@@ -1395,6 +1460,20 @@ fun AccountTeamScreen(
                         modifier = Modifier.fillMaxWidth(),
                         testTag = "admin_open_reset_pwd_button",
                     )
+                    if (empToEdit.userId != account.userId) {
+                        MatherramSecondaryButton(
+                            text = "Eliminar usuario",
+                            icon = MatherramIcons.DeleteForever,
+                            destructive = true,
+                            enabled = isOnline && !isSaving,
+                            onClick = {
+                                editingEmployee = null
+                                deletingEmployee = empToEdit
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTag = "admin_open_delete_user_button",
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -1423,6 +1502,91 @@ fun AccountTeamScreen(
                 TextButton(
                     enabled = !isSaving,
                     onClick = { editingEmployee = null },
+                ) { Text("Cancelar") }
+            },
+        )
+    }
+
+    val empToDelete = deletingEmployee
+    if (empToDelete != null) {
+        var deleteReason by remember(empToDelete.userId) { mutableStateOf("") }
+        var isDeletingUser by remember(empToDelete.userId) { mutableStateOf(false) }
+        var deleteError by remember(empToDelete.userId) { mutableStateOf<String?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { if (!isDeletingUser) deletingEmployee = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Eliminar cuenta de usuario", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                MatherramDialogEntrance {
+                    Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                        Text(
+                            text = "${empToDelete.displayName} (@${empToDelete.username})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Esta acción revoca inmediatamente el acceso y sesiones de esta cuenta en la app y autenticación. Las recepciones, tareas e historial ya registrados se conservarán intactos.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary,
+                        )
+                        if (!deleteError.isNullOrBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.errorContainer)
+                                    .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs),
+                            ) {
+                                Text(
+                                    text = deleteError.orEmpty(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                            }
+                        }
+                        MatherramTextField(
+                            value = deleteReason,
+                            onValueChange = { deleteReason = it; deleteError = null },
+                            label = "Motivo (opcional)",
+                            placeholder = "Ej. Baja de personal",
+                            enabled = !isDeletingUser,
+                            testTag = "admin_delete_user_reason_input",
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isOnline && !isDeletingUser,
+                    onClick = {
+                        isDeletingUser = true
+                        deleteError = null
+                        viewModel.deleteEmployee(
+                            targetUid = empToDelete.userId,
+                            reason = deleteReason,
+                        ) { ok, errMsg ->
+                            isDeletingUser = false
+                            if (ok) {
+                                deletingEmployee = null
+                            } else {
+                                deleteError = errMsg ?: "No se pudo eliminar la cuenta."
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("admin_delete_user_confirm_button"),
+                ) {
+                    Text(
+                        text = if (isDeletingUser) "Eliminando…" else "Eliminar usuario",
+                        color = if (isOnline && !isDeletingUser) ext.statusIncident else ext.textTertiary,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isDeletingUser,
+                    onClick = { deletingEmployee = null },
                 ) { Text("Cancelar") }
             },
         )
@@ -1901,7 +2065,7 @@ internal fun EmptyDriveFoldersPreviewDialog(
                             "No hay carpetas vacías listas para eliminar."
                         },
                         style = MaterialTheme.typography.titleSmall,
-                        color = if (folderPreview.emptyFoldersFound > 0) ext.brandRed else MaterialTheme.colorScheme.onSurface,
+                        color = if (folderPreview.emptyFoldersFound > 0) ext.brandRedText else MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
                         text = if (folderPreview.emptyFoldersFound > 0) {

@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.import.SpreadsheetParser
 import com.example.data.local.LocalPreferencesStore
 import com.example.data.media.EvidencePhotoManager
+import com.example.data.repository.ClassificationReviewPage
 import com.example.data.repository.MerchandiseLocationResult
 import com.example.data.repository.MigrationInspectionResult
 import com.example.data.repository.MigrationProgress
@@ -96,8 +97,38 @@ class CatalogAndSearchViewModel(
     private val _locateQuery = MutableStateFlow("")
     val locateQuery: StateFlow<String> = _locateQuery.asStateFlow()
 
+    private val _locateWarehouseFilter = MutableStateFlow<String?>(null)
+    val locateWarehouseFilter: StateFlow<String?> = _locateWarehouseFilter.asStateFlow()
+
     private val _locationResults = MutableStateFlow<UiState<List<MerchandiseLocationResult>>>(UiState.Success(emptyList()))
     val locationResults: StateFlow<UiState<List<MerchandiseLocationResult>>> = _locationResults.asStateFlow()
+
+    private val _hasMoreLocations = MutableStateFlow(false)
+    val hasMoreLocations: StateFlow<Boolean> = _hasMoreLocations.asStateFlow()
+
+    private val _isLoadingMoreLocations = MutableStateFlow(false)
+    val isLoadingMoreLocations: StateFlow<Boolean> = _isLoadingMoreLocations.asStateFlow()
+
+    private var locateNextOffset = 0
+    private val locatePageSize = 30
+
+    private val _classificationCandidates = MutableStateFlow<List<MasterProduct>>(emptyList())
+    val classificationCandidates: StateFlow<List<MasterProduct>> = _classificationCandidates.asStateFlow()
+
+    private val _classificationTotal = MutableStateFlow(0)
+    val classificationTotal: StateFlow<Int> = _classificationTotal.asStateFlow()
+
+    private val _classificationHasMore = MutableStateFlow(false)
+    val classificationHasMore: StateFlow<Boolean> = _classificationHasMore.asStateFlow()
+
+    private val _isLoadingClassification = MutableStateFlow(false)
+    val isLoadingClassification: StateFlow<Boolean> = _isLoadingClassification.asStateFlow()
+
+    private val _classificationQuery = MutableStateFlow("")
+    val classificationQuery: StateFlow<String> = _classificationQuery.asStateFlow()
+
+    private val _classificationOnlyPending = MutableStateFlow(true)
+    val classificationOnlyPending: StateFlow<Boolean> = _classificationOnlyPending.asStateFlow()
 
     private val _evidencePreviewCache = MutableStateFlow<Map<String, ByteArray>>(emptyMap())
     val evidencePreviewCache: StateFlow<Map<String, ByteArray>> = _evidencePreviewCache.asStateFlow()
@@ -666,15 +697,109 @@ class CatalogAndSearchViewModel(
         _bulkImportState.value = BulkImportWizardState.Idle
     }
 
+    fun loadClassificationCandidates(
+        query: String = _classificationQuery.value,
+        onlyPending: Boolean = _classificationOnlyPending.value,
+        reset: Boolean = true,
+    ) {
+        _classificationQuery.value = query
+        _classificationOnlyPending.value = onlyPending
+        if (isPreviewMode) {
+            _classificationCandidates.value = emptyList()
+            _classificationTotal.value = 0
+            _classificationHasMore.value = false
+            return
+        }
+        val currentOffset = if (reset) 0 else _classificationCandidates.value.size
+        if (!reset && (_isLoadingClassification.value || !_classificationHasMore.value)) return
+        viewModelScope.launch {
+            _isLoadingClassification.value = true
+            catalogRepository.listClassificationCandidates(
+                query = query,
+                onlyPending = onlyPending,
+                limit = 40,
+                offset = currentOffset,
+            ).fold(
+                onSuccess = { page: ClassificationReviewPage ->
+                    _classificationCandidates.value = if (reset) {
+                        page.items
+                    } else {
+                        (_classificationCandidates.value + page.items).distinctBy { it.internalProductId }
+                    }
+                    _classificationTotal.value = page.total
+                    _classificationHasMore.value = page.hasMore
+                },
+                onFailure = { err ->
+                    _statusMessage.value = toUserFacingErrorMessage(err, "No se pudieron cargar los productos por revisar.")
+                },
+            )
+            _isLoadingClassification.value = false
+        }
+    }
+
+    fun confirmProductClassification(
+        product: MasterProduct,
+        providerCode: String?,
+        barcode: String?,
+        barcodeFormat: String?,
+        note: String,
+        onConfirmed: () -> Unit = {},
+    ) {
+        val actor = currentUser() ?: return
+        if (isPreviewMode) {
+            _statusMessage.value = "Clasificación confirmada."
+            onConfirmed()
+            return
+        }
+        if (!isOnline.value) {
+            _statusMessage.value = "Se requiere conexión para confirmar la clasificación."
+            return
+        }
+        viewModelScope.launch {
+            catalogRepository.confirmProductClassification(
+                actor = actor,
+                product = product,
+                providerCode = providerCode,
+                barcode = barcode,
+                barcodeFormat = barcodeFormat,
+                note = note,
+            ).fold(
+                onSuccess = { updated ->
+                    _classificationCandidates.value = if (_classificationOnlyPending.value) {
+                        _classificationCandidates.value.filterNot { it.internalProductId == updated.internalProductId }
+                    } else {
+                        _classificationCandidates.value.map {
+                            if (it.internalProductId == updated.internalProductId) updated else it
+                        }
+                    }
+                    _statusMessage.value = "Clasificación de ${updated.productName} confirmada."
+                    searchCatalog(_searchQuery.value)
+                    onConfirmed()
+                },
+                onFailure = { err ->
+                    _statusMessage.value = toUserFacingErrorMessage(err, "No se pudo confirmar la clasificación.")
+                },
+            )
+        }
+    }
+
     // --- MERCHANDISE LOCATION IN M1..M1000 & ON-DEMAND EVIDENCE DOWNLOAD ---
 
-    fun locateMerchandise(query: String) {
+    fun locateMerchandise(
+        query: String = _locateQuery.value,
+        warehouseFilter: String? = _locateWarehouseFilter.value,
+    ) {
         _locateQuery.value = query
-        if (query.isBlank()) {
+        val normalizedWarehouse = warehouseFilter?.trim()?.uppercase(java.util.Locale.ROOT)?.ifBlank { null }
+        _locateWarehouseFilter.value = normalizedWarehouse
+        if (query.isBlank() && normalizedWarehouse == null) {
+            locateNextOffset = 0
+            _hasMoreLocations.value = false
             _locationResults.value = UiState.Success(emptyList())
             return
         }
         if (isPreviewMode) {
+            _hasMoreLocations.value = false
             _locationResults.value = UiState.Success(emptyList())
             return
         }
@@ -684,10 +809,47 @@ class CatalogAndSearchViewModel(
         }
         viewModelScope.launch {
             _locationResults.value = UiState.Loading
-            operationsRepository.locateMerchandiseByQuery(query).fold(
-                onSuccess = { _locationResults.value = UiState.Success(it) },
+            locateNextOffset = 0
+            operationsRepository.locateMerchandisePaged(
+                rawQuery = query,
+                warehouseFilter = normalizedWarehouse,
+                limit = locatePageSize,
+                offset = 0,
+            ).fold(
+                onSuccess = { page ->
+                    locateNextOffset = page.offset + page.items.size
+                    _hasMoreLocations.value = page.hasMore
+                    _locationResults.value = UiState.Success(page.items)
+                },
                 onFailure = { _locationResults.value = UiState.Error(toUserFacingErrorMessage(it, "No se pudo consultar ubicaciones.")) },
             )
+        }
+    }
+
+    fun loadMoreLocations() {
+        val current = (_locationResults.value as? UiState.Success)?.data ?: return
+        if (isPreviewMode || !isOnline.value || _isLoadingMoreLocations.value || !_hasMoreLocations.value) return
+        viewModelScope.launch {
+            _isLoadingMoreLocations.value = true
+            operationsRepository.locateMerchandisePaged(
+                rawQuery = _locateQuery.value,
+                warehouseFilter = _locateWarehouseFilter.value,
+                limit = locatePageSize,
+                offset = locateNextOffset,
+            ).fold(
+                onSuccess = { page ->
+                    val merged = (current + page.items).distinctBy {
+                        "${it.internalProductId ?: ""}|${it.productName}|${it.codes.joinToString(",")}"
+                    }
+                    locateNextOffset = page.offset + page.items.size
+                    _hasMoreLocations.value = page.hasMore
+                    _locationResults.value = UiState.Success(merged)
+                },
+                onFailure = { err ->
+                    _statusMessage.value = toUserFacingErrorMessage(err, "No se pudieron cargar más ubicaciones.")
+                },
+            )
+            _isLoadingMoreLocations.value = false
         }
     }
 

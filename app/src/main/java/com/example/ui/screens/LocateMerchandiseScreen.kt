@@ -34,11 +34,17 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -80,11 +86,15 @@ fun LocateMerchandiseScreen(
     val ext = MatherramTheme.colors
     val keyboardController = LocalSoftwareKeyboardController.current
     val query by catalogViewModel.locateQuery.collectAsStateWithLifecycle()
+    val warehouseFilter by catalogViewModel.locateWarehouseFilter.collectAsStateWithLifecycle()
     val resultsState by catalogViewModel.locationResults.collectAsStateWithLifecycle()
+    val hasMoreLocations by catalogViewModel.hasMoreLocations.collectAsStateWithLifecycle()
+    val isLoadingMoreLocations by catalogViewModel.isLoadingMoreLocations.collectAsStateWithLifecycle()
     val photoCache by catalogViewModel.evidencePreviewCache.collectAsStateWithLifecycle()
     val loadingPhotoPath by catalogViewModel.loadingEvidencePath.collectAsStateWithLifecycle()
 
     var previewStoragePath by remember { mutableStateOf<String?>(null) }
+    var showWarehouseFilterDialog by remember { mutableStateOf(false) }
     val fmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.forLanguageTag("es-MX")) }
 
     Column(
@@ -126,28 +136,72 @@ fun LocateMerchandiseScreen(
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surface)
                 .padding(MatherramSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
         ) {
             MatherramTextField(
                 value = query,
-                onValueChange = { catalogViewModel.locateMerchandise(it) },
+                onValueChange = { catalogViewModel.locateMerchandise(it, warehouseFilter) },
                 label = "Código, producto o bodega (ej. M24)",
                 leadingIcon = Icons.Default.Search,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(
                     onSearch = {
                         keyboardController?.hide()
-                        catalogViewModel.locateMerchandise(query)
+                        catalogViewModel.locateMerchandise(query, warehouseFilter)
                     },
                 ),
                 trailingContent = if (query.isNotBlank()) {
                     {
-                        IconButton(onClick = { catalogViewModel.locateMerchandise("") }) {
+                        IconButton(onClick = { catalogViewModel.locateMerchandise("", warehouseFilter) }) {
                             Icon(Icons.Default.Clear, contentDescription = "Limpiar")
                         }
                     }
                 } else null,
                 testTag = "locate_search_input",
             )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Surface(
+                    onClick = { showWarehouseFilterDialog = true },
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (warehouseFilter != null) ext.brandRedTint else ext.surfaceSubtle,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("locate_warehouse_filter_button"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Place,
+                            contentDescription = null,
+                            tint = if (warehouseFilter != null) ext.brandRedText else ext.textSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = warehouseFilter?.let { "Bodega: $it" } ?: "Filtrar bodega (M1–M1000)",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (warehouseFilter != null) ext.brandRedText else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+                if (warehouseFilter != null) {
+                    TextButton(
+                        onClick = { catalogViewModel.locateMerchandise(query, null) },
+                        modifier = Modifier.testTag("locate_clear_warehouse_button"),
+                    ) {
+                        Icon(Icons.Default.Clear, contentDescription = null, tint = ext.textSecondary, modifier = Modifier.size(16.dp))
+                        Text(" Quitar bodega", color = ext.textSecondary)
+                    }
+                }
+            }
         }
         HorizontalDivider(color = ext.divider)
 
@@ -160,21 +214,25 @@ fun LocateMerchandiseScreen(
             is UiState.Error -> {
                 ErrorStateBlock(
                     message = state.message,
-                    onRetry = { catalogViewModel.locateMerchandise(query) },
+                    onRetry = { catalogViewModel.locateMerchandise(query, warehouseFilter) },
                 )
             }
             is UiState.Success -> {
                 val results = state.data
-                if (query.isBlank()) {
+                if (query.isBlank() && warehouseFilter == null) {
                     EmptyStateBlock(
                         title = "Busca por producto o bodega",
-                        description = "Escribe un código, nombre o bodega (M1–M1000) para ver dónde se guardó.",
+                        description = "Escribe un código o nombre, o selecciona una bodega (M1–M1000) para ver dónde se guardó.",
                         icon = Icons.Default.Place,
                     )
                 } else if (results.isEmpty()) {
+                    val targetDesc = listOfNotNull(
+                        query.trim().takeIf { it.isNotBlank() }?.let { "\"$it\"" },
+                        warehouseFilter?.let { "bodega $it" },
+                    ).joinToString(" en ")
                     EmptyStateBlock(
                         title = "Sin registros",
-                        description = "No hay ingresos guardados en bodega para \"$query\".",
+                        description = "No hay ingresos guardados en bodega para $targetDesc.",
                         icon = Icons.Default.Place,
                     )
                 } else {
@@ -193,6 +251,28 @@ fun LocateMerchandiseScreen(
                                     previewStoragePath = path
                                 },
                             )
+                        }
+                        if (hasMoreLocations || isLoadingMoreLocations) {
+                            item(key = "locate_load_more_footer") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(MatherramSpacing.md),
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    if (isLoadingMoreLocations) {
+                                        CircularProgressIndicator(color = ext.brandRed)
+                                    } else {
+                                        com.example.ui.components.MatherramSecondaryButton(
+                                            text = "Cargar más ubicaciones",
+                                            enabled = isOnline,
+                                            onClick = { catalogViewModel.loadMoreLocations() },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            testTag = "locate_load_more_button",
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -239,8 +319,77 @@ fun LocateMerchandiseScreen(
             },
             confirmButton = {
                 TextButton(onClick = { previewStoragePath = null }) {
-                    Text("Cerrar", color = ext.brandRed)
+                    Text("Cerrar", color = ext.brandRedText)
                 }
+            },
+        )
+    }
+
+    if (showWarehouseFilterDialog) {
+        var whSearch by remember { mutableStateOf(warehouseFilter.orEmpty()) }
+        val whList = remember(whSearch) { WarehouseCatalog.search(query = whSearch, limit = 80) }
+        AlertDialog(
+            onDismissRequest = { showWarehouseFilterDialog = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Filtrar por bodega (M1–M1000)", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp),
+                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                ) {
+                    MatherramTextField(
+                        value = whSearch,
+                        onValueChange = { whSearch = it },
+                        label = "Número o clave",
+                        placeholder = "Ej. 14 o M14",
+                        leadingIcon = Icons.Default.Search,
+                        testTag = "locate_warehouse_dialog_search",
+                    )
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 260.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(whList, key = { it.id }) { loc ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .clip(MaterialTheme.shapes.small)
+                                    .background(ext.surfaceSubtle)
+                                    .clickable {
+                                        showWarehouseFilterDialog = false
+                                        catalogViewModel.locateMerchandise(query, loc.id)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(loc.displayName, style = MaterialTheme.typography.titleSmall)
+                                Text(loc.id, style = MatherramTheme.opTypography.productCode, color = ext.brandRedText)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                if (warehouseFilter != null) {
+                    TextButton(onClick = {
+                        showWarehouseFilterDialog = false
+                        catalogViewModel.locateMerchandise(query, null)
+                    }) { Text("Todas", color = ext.brandRedText) }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWarehouseFilterDialog = false }) { Text("Cerrar") }
             },
         )
     }
@@ -299,7 +448,7 @@ private fun LocationResultSection(
                                 modifier = Modifier.weight(1f),
                             )
                             TextButton(onClick = { onOpenInvoice(mv.invoiceId) }) {
-                                Text("Abrir", color = ext.brandRed)
+                                Text("Abrir", color = ext.brandRedText)
                             }
                         }
                         Text(
@@ -334,10 +483,10 @@ private fun LocationResultSection(
                                         Icon(
                                             imageVector = MatherramIcons.Image,
                                             contentDescription = "Ver foto",
-                                            tint = ext.brandRed,
+                                            tint = ext.brandRedText,
                                             modifier = Modifier.size(16.dp),
                                         )
-                                        Text(" Foto", color = ext.brandRed)
+                                        Text(" Foto", color = ext.brandRedText)
                                     }
                                 }
                             }

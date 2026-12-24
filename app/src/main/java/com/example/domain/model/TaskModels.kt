@@ -191,6 +191,12 @@ data class AnnouncementItem(
     val isReadByCurrentUser: Boolean
         get() = !myReadAtIso.isNullOrBlank()
 
+    val isUnreadByCurrentUser: Boolean
+        get() = !isReadByCurrentUser
+
+    val isConfirmationPending: Boolean
+        get() = isReadByCurrentUser && requiresReadConfirmation && myConfirmedAtIso.isNullOrBlank()
+
     val isConfirmedByCurrentUser: Boolean
         get() = !requiresReadConfirmation || !myConfirmedAtIso.isNullOrBlank()
 
@@ -205,4 +211,5 @@ data class InternalInboxBadges(
     val pendingTasks: Int = 0,
     val reviewTasks: Int = 0,
     val unreadAnnouncements: Int = 0,
+    val pendingConfirmAnnouncements: Int = 0,
 )

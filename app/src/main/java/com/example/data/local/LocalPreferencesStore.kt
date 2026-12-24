@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+import java.util.UUID
 
 private val Context.matherramDataStore by preferencesDataStore(name = "matherram_prefs")
 
@@ -59,6 +60,7 @@ class LocalPreferencesStore(private val context: Context) {
         val LOCKOUT_UNTIL_EPOCH_MS = longPreferencesKey("lockout_until_epoch_ms")
         val RECENT_WAREHOUSES = stringPreferencesKey("recent_warehouse_ids")
         val CUSTOM_SYNONYMS = stringPreferencesKey("custom_ferreteria_synonyms_json")
+        val DEVICE_SESSION_ID = stringPreferencesKey("device_session_id")
         val DRAFT_PREFIX = "count_draft_"
     }
 
@@ -93,6 +95,21 @@ class LocalPreferencesStore(private val context: Context) {
     }
 
     suspend fun getLoginThrottle(): LoginThrottleState = loginThrottle.first()
+
+    suspend fun getOrCreateDeviceSessionId(): String {
+        var resolved = ""
+        context.matherramDataStore.edit { prefs ->
+            val existing = prefs[Keys.DEVICE_SESSION_ID]?.trim().orEmpty()
+            if (existing.isNotBlank()) {
+                resolved = existing
+            } else {
+                val created = "dev_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                prefs[Keys.DEVICE_SESSION_ID] = created
+                resolved = created
+            }
+        }
+        return resolved
+    }
 
     suspend fun recordFailedLoginAttempt(nowEpochMs: Long = System.currentTimeMillis()): Long {
         var appliedLockSeconds = 0L

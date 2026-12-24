@@ -15,6 +15,7 @@ object MatherramPalette {
     val BrandRedDeep = Color(0xFF79090B)
     val BrandRedTint = Color(0xFFFDF0F0)
     val BrandRedDarkSurface = Color(0xFF2D1416)
+    val BrandRedDarkText = Color(0xFFFF6B6B)
 
     // Modo claro (slate suave + blanco nítido con contraste claro)
     val SoftBlack = Color(0xFF14171F)
@@ -33,7 +34,7 @@ object MatherramPalette {
     val DarkSurfaceSubtle = Color(0xFF1E222D)
     val DarkTextPrimary = Color(0xFFF3F5F8)
     val DarkTextSecondary = Color(0xFFA1A8B8)
-    val DarkTextTertiary = Color(0xFF777F91)
+    val DarkTextTertiary = Color(0xFF8E96A8)
     val DarkBorder = Color(0xFF272C38)
     val DarkBorderStrong = Color(0xFF394050)
 
@@ -65,6 +66,7 @@ data class MatherramExtendedColors(
     val brandRedDark: Color,
     val brandRedDeep: Color,
     val brandRedTint: Color,
+    val brandRedText: Color,
     val onBrandRed: Color,
     val softBlack: Color,
     val onSoftBlack: Color,
@@ -91,6 +93,7 @@ val LightExtendedColors = MatherramExtendedColors(
     brandRedDark = MatherramPalette.BrandRedDark,
     brandRedDeep = MatherramPalette.BrandRedDeep,
     brandRedTint = MatherramPalette.BrandRedTint,
+    brandRedText = MatherramPalette.BrandRed,
     onBrandRed = MatherramPalette.LightSurface,
     softBlack = MatherramPalette.SoftBlack,
     onSoftBlack = MatherramPalette.LightSurface,
@@ -117,6 +120,7 @@ val DarkExtendedColors = MatherramExtendedColors(
     brandRedDark = MatherramPalette.BrandRedDark,
     brandRedDeep = MatherramPalette.BrandRedDeep,
     brandRedTint = MatherramPalette.BrandRedDarkSurface,
+    brandRedText = MatherramPalette.BrandRedDarkText,
     onBrandRed = MatherramPalette.LightSurface,
     softBlack = MatherramPalette.DarkTextPrimary,
     onSoftBlack = MatherramPalette.DarkBackground,

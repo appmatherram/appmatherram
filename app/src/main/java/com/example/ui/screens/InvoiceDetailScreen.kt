@@ -250,8 +250,8 @@ fun InvoiceDetailScreen(
                             enabled = isOnline,
                             onClick = { attachPdfLauncher.launch(arrayOf("application/pdf")) },
                         ) {
-                            Icon(MatherramIcons.PictureAsPdf, contentDescription = null, tint = ext.brandRed)
-                            Text(" Adjuntar PDF visual", color = ext.brandRed)
+                            Icon(MatherramIcons.PictureAsPdf, contentDescription = null, tint = ext.brandRedText)
+                            Text(" Adjuntar PDF visual", color = ext.brandRedText)
                         }
                     }
 
@@ -275,14 +275,14 @@ fun InvoiceDetailScreen(
                                     onClick = onFinishMyParticipation,
                                     modifier = Modifier.testTag("finish_my_participation_button"),
                                 ) {
-                                    Text("Terminar mi parte", color = ext.brandRed)
+                                    Text("Terminar mi parte", color = ext.brandRedText)
                                 }
                             } else {
                                 TextButton(
                                     enabled = isOnline,
                                     onClick = onReactivateMyParticipation,
                                 ) {
-                                    Text("Reincorporarme", color = ext.brandRed)
+                                    Text("Reincorporarme", color = ext.brandRedText)
                                 }
                             }
                         }
@@ -482,7 +482,7 @@ fun InvoiceDetailScreen(
                         lockedNoticeItem = null
                     }) { Text("Liberar", color = ext.statusIncident) }
                 } else {
-                    TextButton(onClick = { lockedNoticeItem = null }) { Text("Entendido", color = ext.brandRed) }
+                    TextButton(onClick = { lockedNoticeItem = null }) { Text("Entendido", color = ext.brandRedText) }
                 }
             },
             dismissButton = {
@@ -548,8 +548,8 @@ fun InvoiceDetailScreen(
                                 inspectedCountedItem = null
                                 associateCatalogTarget = target
                             }) {
-                                Icon(MatherramIcons.Link, contentDescription = null, tint = ext.brandRed)
-                                Text(" Vincular catálogo", color = ext.brandRed)
+                                Icon(MatherramIcons.Link, contentDescription = null, tint = ext.brandRedText)
+                                Text(" Vincular catálogo", color = ext.brandRedText)
                             }
                             TextButton(onClick = {
                                 onToggleItemNonInventory(item.id, !item.excludedNonInventory, "Ajuste administrativo")
@@ -607,7 +607,7 @@ fun InvoiceDetailScreen(
                             onRequestCorrection(item, rec!!, sh!!, reason.trim())
                             inspectedCountedItem = null
                         },
-                    ) { Text("Enviar", color = ext.brandRed) }
+                    ) { Text("Enviar", color = ext.brandRedText) }
                 } else {
                     TextButton(onClick = { inspectedCountedItem = null }) { Text("Cerrar") }
                 }
@@ -674,7 +674,7 @@ fun InvoiceDetailScreen(
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { showMovementsDialog = false }) { Text("Cerrar", color = ext.brandRed) } },
+            confirmButton = { TextButton(onClick = { showMovementsDialog = false }) { Text("Cerrar", color = ext.brandRedText) } },
         )
     }
 
@@ -714,7 +714,7 @@ fun InvoiceDetailScreen(
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { showParticipantsDialog = false }) { Text("Cerrar", color = ext.brandRed) } },
+            confirmButton = { TextButton(onClick = { showParticipantsDialog = false }) { Text("Cerrar", color = ext.brandRedText) } },
         )
 
         closingParticipant?.let { targetP ->
@@ -736,7 +736,7 @@ fun InvoiceDetailScreen(
                     TextButton(enabled = note.trim().length >= 4 && isOnline, onClick = {
                         onCloseParticipantBySupervisor(targetP.userId, note.trim())
                         closingParticipant = null
-                    }) { Text("Confirmar", color = ext.brandRed) }
+                    }) { Text("Confirmar", color = ext.brandRedText) }
                 },
                 dismissButton = {
                     TextButton(onClick = { closingParticipant = null }) { Text("Cancelar") }

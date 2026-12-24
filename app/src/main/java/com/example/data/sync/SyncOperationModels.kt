@@ -30,6 +30,7 @@ enum class SyncOpType {
     TASK_START,
     TASK_SUBMIT,
     ANNOUNCEMENT_READ,
+    UNKNOWN,
     ;
 
     val isDeletionOp: Boolean
@@ -61,6 +62,11 @@ data class PendingSyncOp(
     val lastError: String? = null,
     val nextRetryAtMs: Long = 0L,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val ownerUid: String = "",
+    val organizationId: String = com.example.domain.model.MATHERRAM_ORG_ID,
+    val dependsOnOpId: String? = null,
+    val errorCategory: String? = null,
+    val failureReasonCode: String? = null,
 )
 
 data class CachedDriveFile(

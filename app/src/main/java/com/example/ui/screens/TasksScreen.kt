@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -73,6 +74,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.rememberAsyncImagePainter
@@ -95,6 +97,7 @@ import com.example.ui.components.MatherramDialogEntrance
 import com.example.ui.components.MatherramIndeterminateProgressBar
 import com.example.ui.components.MatherramOperationConfirmBanner
 import com.example.ui.components.MatherramPrimaryButton
+import com.example.ui.components.MatherramSecondaryButton
 import com.example.ui.components.MatherramSkeletonList
 import com.example.ui.components.MatherramTopBar
 import com.example.ui.components.StatusTag
@@ -128,6 +131,8 @@ fun TasksScreen(
     val isAdmin = account.roleEnum.canManageEmployees()
     val tasks by tasksViewModel.tasks.collectAsStateWithLifecycle()
     val isLoading by tasksViewModel.isLoadingTasks.collectAsStateWithLifecycle()
+    val hasMoreTasks by tasksViewModel.hasMoreTasks.collectAsStateWithLifecycle()
+    val isLoadingMoreTasks by tasksViewModel.isLoadingMoreTasks.collectAsStateWithLifecycle()
     val isSaving by tasksViewModel.isSaving.collectAsStateWithLifecycle()
     val statusFilter by tasksViewModel.statusFilter.collectAsStateWithLifecycle()
     val dueFilter by tasksViewModel.dueFilter.collectAsStateWithLifecycle()
@@ -142,6 +147,7 @@ fun TasksScreen(
     var showCreateDialog by remember { mutableStateOf(false) }
     var editingTask by remember { mutableStateOf<TaskItem?>(null) }
     var cancellingTask by remember { mutableStateOf<TaskItem?>(null) }
+    var deletingTask by remember { mutableStateOf<TaskItem?>(null) }
     var photoTarget by remember { mutableStateOf<Pair<TaskItem, TaskAssignment>?>(null) }
     var tempCameraUri by remember { mutableStateOf<Uri?>(null) }
     var allowLegibilityException by remember { mutableStateOf(false) }
@@ -402,7 +408,32 @@ fun TasksScreen(
                             currentUser = account,
                             isAdmin = isAdmin,
                             onClick = { selectedTask = task },
+                            onDeleteClick = if (isAdmin) {
+                                { deletingTask = task }
+                            } else null,
                         )
+                    }
+                    if (hasMoreTasks || isLoadingMoreTasks) {
+                        item(key = "tasks_load_more_footer") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = MatherramSpacing.xs),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (isLoadingMoreTasks) {
+                                    MatherramIndeterminateProgressBar()
+                                } else {
+                                    MatherramSecondaryButton(
+                                        text = "Cargar más tareas",
+                                        enabled = isOnline,
+                                        onClick = { tasksViewModel.loadMoreTasks(account) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        testTag = "tasks_load_more_button",
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -428,6 +459,10 @@ fun TasksScreen(
             onCancelTask = {
                 selectedTask = null
                 cancellingTask = task
+            },
+            onDeleteTask = {
+                selectedTask = null
+                deletingTask = task
             },
             onStartAssignment = { asg ->
                 tasksViewModel.startAssignment(task, asg.id, asg.version)
@@ -509,6 +544,8 @@ fun TasksScreen(
         var reason by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { cancellingTask = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).widthIn(max = 480.dp),
             title = { Text("Cancelar tarea") },
             text = {
                 MatherramDialogEntrance {
@@ -547,6 +584,66 @@ fun TasksScreen(
             },
         )
     }
+
+    deletingTask?.let { taskToDelete ->
+        var reason by remember(taskToDelete.id) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { if (!isSaving) deletingTask = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).widthIn(max = 480.dp),
+            title = { Text("Eliminar tarea") },
+            text = {
+                MatherramDialogEntrance {
+                    Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm)) {
+                        Text(
+                            text = "Se eliminará permanentemente la tarea \"${taskToDelete.title}\", sus entregas y evidencias fotográficas no compartidas en Drive, conservando el historial de auditoría.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary,
+                        )
+                        if (!isOnline) {
+                            Text(
+                                text = "Se requiere conexión con el servidor para eliminar tareas.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.statusIncident,
+                            )
+                        }
+                        OutlinedTextField(
+                            value = reason,
+                            onValueChange = { reason = it },
+                            label = { Text("Motivo de eliminación (mín. 4 caracteres)") },
+                            placeholder = { Text("Ej. Tarea creada por error") },
+                            singleLine = false,
+                            minLines = 2,
+                            enabled = !isSaving,
+                            modifier = Modifier.fillMaxWidth().testTag("task_delete_reason_input"),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = isOnline && reason.trim().length >= 4 && !isSaving,
+                    onClick = {
+                        tasksViewModel.deleteTask(taskToDelete, reason) { deletingTask = null }
+                    },
+                    modifier = Modifier.testTag("task_delete_confirm_button"),
+                ) {
+                    Text(
+                        text = if (isSaving) "Eliminando…" else "Eliminar tarea",
+                        color = if (isOnline && reason.trim().length >= 4 && !isSaving) ext.statusIncident else ext.textTertiary,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isSaving,
+                    onClick = { deletingTask = null },
+                ) {
+                    Text("Cancelar")
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -555,6 +652,7 @@ private fun TaskSummaryCard(
     currentUser: UserAccount,
     isAdmin: Boolean,
     onClick: () -> Unit,
+    onDeleteClick: (() -> Unit)? = null,
 ) {
     val ext = MatherramTheme.colors
     val myAssignment = task.assignmentForUser(currentUser.uid)
@@ -606,15 +704,33 @@ private fun TaskSummaryCard(
                     StatusTag(label = "Vencida", tone = StatusTone.INCIDENT, icon = MatherramIcons.Schedule)
                 }
             }
-            val rightStatus = if (!isAdmin && myAssignment != null) myAssignment.status else null
-            if (rightStatus != null) {
-                val (tone, icon) = assignmentStatusStyle(rightStatus)
-                StatusTag(label = rightStatus.labelEs, tone = tone, icon = icon)
-            } else {
-                StatusTag(
-                    label = "${task.completedCount}/${task.assignments.size} listo(s)",
-                    tone = if (task.pendingCount == 0 && task.assignments.isNotEmpty()) StatusTone.CORRECT else StatusTone.PENDING,
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val rightStatus = if (!isAdmin && myAssignment != null) myAssignment.status else null
+                if (rightStatus != null) {
+                    val (tone, icon) = assignmentStatusStyle(rightStatus)
+                    StatusTag(label = rightStatus.labelEs, tone = tone, icon = icon)
+                } else {
+                    StatusTag(
+                        label = "${task.completedCount}/${task.assignments.size} listo(s)",
+                        tone = if (task.pendingCount == 0 && task.assignments.isNotEmpty()) StatusTone.CORRECT else StatusTone.PENDING,
+                    )
+                }
+                if (isAdmin && onDeleteClick != null) {
+                    IconButton(
+                        onClick = onDeleteClick,
+                        modifier = Modifier.testTag("task_delete_button_${task.id}"),
+                    ) {
+                        Icon(
+                            imageVector = MatherramIcons.DeleteOutline,
+                            contentDescription = "Eliminar tarea ${task.title}",
+                            tint = ext.statusIncident,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
             }
         }
 
@@ -691,6 +807,7 @@ private fun TaskDetailDialog(
     onDismiss: () -> Unit,
     onEditTask: () -> Unit,
     onCancelTask: () -> Unit,
+    onDeleteTask: () -> Unit,
     onStartAssignment: (TaskAssignment) -> Unit,
     onPickGalleryPhoto: (TaskAssignment) -> Unit,
     onCaptureCameraPhoto: (TaskAssignment) -> Unit,
@@ -705,6 +822,8 @@ private fun TaskDetailDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).widthIn(max = 520.dp),
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(task.title, style = MaterialTheme.typography.titleLarge)
@@ -743,23 +862,36 @@ private fun TaskDetailDialog(
                     )
                 }
 
-                if (isAdmin && task.status == TaskStatus.ACTIVE) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
-                        OutlinedButton(
-                            onClick = onEditTask,
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("task_edit_button"),
-                        ) {
-                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Editar")
+                if (isAdmin) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                    ) {
+                        if (task.status == TaskStatus.ACTIVE) {
+                            OutlinedButton(
+                                onClick = onEditTask,
+                                modifier = Modifier.heightIn(min = 48.dp).testTag("task_edit_button"),
+                            ) {
+                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Editar")
+                            }
+                            OutlinedButton(
+                                onClick = onCancelTask,
+                                modifier = Modifier.heightIn(min = 48.dp).testTag("task_cancel_button"),
+                            ) {
+                                Icon(MatherramIcons.Cancel, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.statusReview)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Cancelar", color = ext.statusReview)
+                            }
                         }
                         OutlinedButton(
-                            onClick = onCancelTask,
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("task_cancel_button"),
+                            onClick = onDeleteTask,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("task_detail_delete_button"),
                         ) {
-                            Icon(MatherramIcons.Cancel, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.statusIncident)
+                            Icon(MatherramIcons.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp), tint = ext.statusIncident)
                             Spacer(Modifier.width(4.dp))
-                            Text("Cancelar", color = ext.statusIncident)
+                            Text("Eliminar", color = ext.statusIncident)
                         }
                     }
                 }
@@ -991,6 +1123,8 @@ private fun TaskDetailDialog(
         var reviewComment by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { reviewTarget = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).widthIn(max = 480.dp),
             title = { Text(if (approve) "Aprobar entrega" else "Solicitar corrección") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
@@ -1102,6 +1236,8 @@ private fun TaskEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).widthIn(max = 520.dp),
         title = { Text(title) },
         text = {
             MatherramDialogEntrance {

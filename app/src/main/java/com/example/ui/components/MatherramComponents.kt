@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
@@ -14,7 +15,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
@@ -66,6 +66,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -588,7 +589,7 @@ fun MatherramTextField(
             unfocusedBorderColor = ext.borderStrong,
             focusedContainerColor = MaterialTheme.colorScheme.surface,
             unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-            focusedLabelColor = ext.brandRed,
+            focusedLabelColor = ext.brandRedText,
             unfocusedLabelColor = ext.textSecondary,
             errorBorderColor = ext.statusIncident,
             errorLabelColor = ext.statusIncident,
@@ -717,7 +718,7 @@ fun SectionHeader(
                     Text(
                         text = actionLabel,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = ext.brandRed,
+                        color = ext.brandRedText,
                     )
                 }
             }
@@ -1039,7 +1040,7 @@ fun MatherramBottomNavBar(
                     key(dest.route) {
                         val isSelected = currentRoute == dest.route
                         val tint by animateColorAsState(
-                            targetValue = if (isSelected) ext.brandRed else ext.textSecondary,
+                            targetValue = if (isSelected) ext.brandRedText else ext.textSecondary,
                             animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion),
                             label = "nav_tint",
                         )
@@ -1246,7 +1247,7 @@ fun MatherramConfirmDialog(
                 Text(
                     text = confirmLabel,
                     style = MaterialTheme.typography.labelLarge,
-                    color = if (destructive) ext.statusIncident else ext.brandRed,
+                    color = if (destructive) ext.statusIncident else ext.brandRedText,
                 )
             }
         },
@@ -1274,21 +1275,22 @@ fun MatherramDialogEntrance(
     content: @Composable () -> Unit,
 ) {
     val reducedMotion = LocalReducedMotion.current
-    val visibleState = remember {
-        androidx.compose.animation.core.MutableTransitionState(reducedMotion).apply {
-            targetState = true
+    val animAlpha = remember(reducedMotion) {
+        Animatable(if (reducedMotion) 1f else 0f)
+    }
+    LaunchedEffect(reducedMotion) {
+        if (!reducedMotion && animAlpha.value < 1f) {
+            animAlpha.animateTo(
+                targetValue = 1f,
+                animationSpec = MatherramMotion.tweenSpec(
+                    ms = MatherramMotion.StandardMs,
+                    reducedMotion = false,
+                    easing = MatherramMotion.EaseEnter,
+                ),
+            )
         }
     }
-    AnimatedVisibility(
-        visibleState = visibleState,
-        enter = fadeIn(
-            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter),
-        ) + scaleIn(
-            initialScale = if (reducedMotion) 1f else 0.96f,
-            animationSpec = MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter),
-        ),
-        modifier = modifier,
-    ) {
+    Box(modifier = modifier.graphicsLayer { alpha = animAlpha.value }) {
         content()
     }
 }

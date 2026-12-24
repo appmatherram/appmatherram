@@ -4,9 +4,11 @@ import android.content.Context
 import android.net.Uri
 import com.example.data.local.CatalogLocalCache
 import com.example.data.media.EvidencePhotoManager
+import com.example.data.remote.GoogleDriveEdgeClient
 import com.example.data.remote.SupabaseConfig
 import com.example.data.remote.SupabaseException
 import com.example.data.remote.SupabaseHttpClient
+import com.example.data.remote.TaskDeleteResult
 import com.example.data.remote.TasksAnnouncementsMappers
 import com.example.data.sync.OfflineSyncWorker
 import com.example.data.sync.PendingSyncOp
@@ -59,6 +61,12 @@ class TasksAnnouncementsRepository(
     private val _backendMigrationPending = MutableStateFlow(false)
     val backendMigrationPending: StateFlow<Boolean> = _backendMigrationPending.asStateFlow()
 
+    private val _hasMoreTasks = MutableStateFlow(false)
+    val hasMoreTasks: StateFlow<Boolean> = _hasMoreTasks.asStateFlow()
+
+    private val _hasMoreAnnouncements = MutableStateFlow(false)
+    val hasMoreAnnouncements: StateFlow<Boolean> = _hasMoreAnnouncements.asStateFlow()
+
     private fun isMissingSchemaError(err: Throwable): Boolean =
         err is SupabaseException && (
             err.isSchemaMissing ||
@@ -68,6 +76,15 @@ class TasksAnnouncementsRepository(
                         err.message.contains("Could not find the function", ignoreCase = true)
                     ))
             )
+
+    fun clearSessionState() {
+        _tasks.value = emptyList()
+        _announcements.value = emptyList()
+        _badges.value = InternalInboxBadges()
+        _hasMoreTasks.value = false
+        _hasMoreAnnouncements.value = false
+        _backendMigrationPending.value = false
+    }
 
     suspend fun loadLocalSnapshot(account: UserAccount) = withContext(Dispatchers.IO) {
         val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
@@ -125,8 +142,9 @@ class TasksAnnouncementsRepository(
     ): Result<List<TaskItem>> = withContext(Dispatchers.IO) {
         val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
         if (!isRemoteConfigured() || (_backendMigrationPending.value && !forceProbe)) {
-            val cached = localCache.getCachedTasks(orgId, limit, offset)
+            val cached = localCache.getCachedTasks(orgId, limit + offset, 0)
             _tasks.value = cached
+            _hasMoreTasks.value = false
             return@withContext Result.success(cached)
         }
         try {
@@ -145,6 +163,8 @@ class TasksAnnouncementsRepository(
             _backendMigrationPending.value = false
             val root = JSONObject(raw)
             val arr = root.optJSONArray("items") ?: JSONArray()
+            val hasMore = root.optBoolean("has_more", arr.length() >= limit)
+            _hasMoreTasks.value = hasMore
             val shouldReplace = offset == 0 &&
                 statusFilter == TaskFilterStatus.ALL &&
                 assigneeUid.isNullOrBlank() &&
@@ -152,17 +172,18 @@ class TasksAnnouncementsRepository(
             localCache.saveTasksPageCache(arr, orgId, replaceExistingForOrg = shouldReplace)
 
             val parsed = TasksAnnouncementsMappers.parseTasksArray(arr)
-            if (shouldReplace) {
-                _tasks.value = localCache.getCachedTasks(orgId, limit, offset)
+            _tasks.value = if (offset <= 0) {
+                if (shouldReplace) localCache.getCachedTasks(orgId, limit, 0) else parsed
             } else {
-                _tasks.value = parsed
+                (_tasks.value + parsed).distinctBy { it.id }
             }
             Result.success(_tasks.value)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val cached = localCache.getCachedTasks(orgId, limit, offset)
+            val cached = localCache.getCachedTasks(orgId, limit + offset, 0)
             _tasks.value = cached
+            _hasMoreTasks.value = false
             if (isMissingSchemaError(e)) {
                 _backendMigrationPending.value = true
                 Result.success(cached)
@@ -269,6 +290,28 @@ class TasksAnnouncementsRepository(
             refreshTasks(actor)
             refreshInboxBadges(actor)
             Unit
+        }
+    }
+
+    suspend fun deleteTask(
+        actor: UserAccount,
+        taskId: String,
+        reason: String,
+    ): Result<TaskDeleteResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un Administrador activo puede eliminar tareas."
+            }
+            val cleanReason = reason.trim()
+            require(cleanReason.length >= 4) {
+                "Indica el motivo de eliminación (mínimo 4 caracteres)."
+            }
+            val res = GoogleDriveEdgeClient(http()).deleteTask(taskId, cleanReason).getOrThrow()
+            localCache.removeTaskFromCache(taskId)
+            _tasks.value = _tasks.value.filterNot { it.id == taskId }
+            refreshTasks(actor)
+            refreshInboxBadges(actor)
+            res
         }
     }
 
@@ -443,7 +486,8 @@ class TasksAnnouncementsRepository(
         ).getOrElse { return@withContext Result.failure(it) }
 
         val opId = "tevop_${UUID.randomUUID().toString().replace("-", "").take(20)}"
-        val taskLabel = "${task.id.take(10)}_${task.title.take(28)}"
+        val safeTitle = task.title.trim().take(32).ifBlank { "Tarea" }
+        val taskLabel = "${safeTitle}_${task.id}"
         val queuePayload = JSONObject().apply {
             put("taskId", task.id)
             put("assignmentId", assignmentId)
@@ -573,8 +617,9 @@ class TasksAnnouncementsRepository(
     ): Result<List<AnnouncementItem>> = withContext(Dispatchers.IO) {
         val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
         if (!isRemoteConfigured() || (_backendMigrationPending.value && !forceProbe)) {
-            val cached = localCache.getCachedAnnouncements(orgId, limit, offset)
+            val cached = localCache.getCachedAnnouncements(orgId, limit + offset, 0)
             _announcements.value = cached
+            _hasMoreAnnouncements.value = false
             return@withContext Result.success(cached)
         }
         try {
@@ -590,15 +635,18 @@ class TasksAnnouncementsRepository(
             _backendMigrationPending.value = false
             val root = JSONObject(raw)
             val arr = root.optJSONArray("items") ?: JSONArray()
+            val hasMore = root.optBoolean("has_more", arr.length() >= limit)
+            _hasMoreAnnouncements.value = hasMore
             localCache.saveAnnouncementsPageCache(arr, orgId, replaceExistingForOrg = (offset == 0))
-            val list = localCache.getCachedAnnouncements(orgId, limit, offset)
+            val list = localCache.getCachedAnnouncements(orgId, limit + offset, 0)
             _announcements.value = list
             Result.success(list)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val cached = localCache.getCachedAnnouncements(orgId, limit, offset)
+            val cached = localCache.getCachedAnnouncements(orgId, limit + offset, 0)
             _announcements.value = cached
+            _hasMoreAnnouncements.value = false
             if (isMissingSchemaError(e)) {
                 _backendMigrationPending.value = true
                 Result.success(cached)
@@ -677,21 +725,102 @@ class TasksAnnouncementsRepository(
         }
     }
 
+    suspend fun createAnnouncementRevision(
+        actor: UserAccount,
+        parentAnnouncementId: String,
+        title: String,
+        message: String,
+        priority: AnnouncementPriority,
+        audienceType: AnnouncementAudience,
+        requiresReadConfirmation: Boolean,
+        targetUids: List<String>,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un Administrador activo puede publicar correcciones de comunicados."
+            }
+            require(title.trim().length >= 3 && message.trim().length >= 3) {
+                "Título y mensaje son obligatorios."
+            }
+            if (audienceType == AnnouncementAudience.SELECTED) {
+                require(targetUids.isNotEmpty()) {
+                    "Selecciona al menos un empleado destinatario."
+                }
+            }
+            val opId = "annrev_${UUID.randomUUID().toString().replace("-", "").take(22)}"
+            val params = JSONObject().apply {
+                put("p_parent_announcement_id", parentAnnouncementId)
+                put("p_title", title.trim())
+                put("p_message", message.trim())
+                put("p_priority", priority.name)
+                put("p_audience_type", audienceType.name)
+                put("p_requires_confirmation", requiresReadConfirmation)
+                put("p_target_uids", JSONArray(targetUids.distinct()))
+                put("p_operation_id", opId)
+            }
+            val raw = http().rpc("fn_create_announcement_revision", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
+            val annId = JSONObject(raw).optString("announcement_id", opId)
+            refreshAnnouncements(actor)
+            refreshInboxBadges(actor)
+            annId
+        }
+    }
+
+    suspend fun deleteAnnouncement(
+        actor: UserAccount,
+        announcementId: String,
+        reason: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            require(actor.isOperational && actor.roleEnum.canManageEmployees()) {
+                "Solo un Administrador activo puede eliminar comunicados."
+            }
+            val cleanReason = reason.trim().ifBlank { "Eliminado por administración" }
+            require(cleanReason.length >= 4) {
+                "Indica el motivo de eliminación (mínimo 4 caracteres)."
+            }
+            val params = JSONObject().apply {
+                put("p_announcement_id", announcementId)
+                put("p_reason", cleanReason)
+            }
+            http().rpc("fn_delete_announcement", params, suppressMissingSchemaErrorLog = true)
+            _backendMigrationPending.value = false
+            localCache.removeAnnouncementFromCache(announcementId)
+            _announcements.value = _announcements.value.filterNot { it.id == announcementId }
+            refreshAnnouncements(actor)
+            refreshInboxBadges(actor)
+            Unit
+        }
+    }
+
     suspend fun markAnnouncementRead(
         actor: UserAccount,
         announcement: AnnouncementItem,
         confirm: Boolean,
     ): Result<TaskActionOutcome> = withContext(Dispatchers.IO) {
         val opId = "annrd_${announcement.id}_${actor.uid}".take(48)
+        val effectiveConfirm = confirm || !announcement.myConfirmedAtIso.isNullOrBlank()
         val params = JSONObject().apply {
             put("p_announcement_id", announcement.id)
-            put("p_confirm", confirm)
+            put("p_confirm", effectiveConfirm)
         }
         val offlinePayload = JSONObject().apply {
             put("announcementId", announcement.id)
-            put("confirm", confirm)
+            put("confirm", effectiveConfirm)
             put("rpcParams", params)
         }
+        val orgId = actor.organizationId.ifBlank { MATHERRAM_ORG_ID }
+        val nowIso = java.time.Instant.now().toString()
+        localCache.markAnnouncementReadOptimistically(
+            announcementId = announcement.id,
+            userId = actor.uid,
+            userName = actor.displayName.ifBlank { actor.username },
+            confirm = effectiveConfirm,
+            nowIso = nowIso,
+        )
+        _announcements.value = localCache.getCachedAnnouncements(orgId)
+        _badges.value = localCache.getCachedInboxBadges(actor.uid)
 
         if (!isRemoteConfigured() || _backendMigrationPending.value) {
             localCache.enqueuePendingSyncOp(
@@ -704,7 +833,7 @@ class TasksAnnouncementsRepository(
                     status = SyncOpStatus.PENDING,
                 ),
             )
-            _announcements.value = localCache.getCachedAnnouncements(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            _announcements.value = localCache.getCachedAnnouncements(orgId)
             return@withContext Result.success(TaskActionOutcome.QueuedOffline("Lectura guardada localmente."))
         }
 
@@ -713,11 +842,21 @@ class TasksAnnouncementsRepository(
             _backendMigrationPending.value = false
             refreshAnnouncements(actor)
             refreshInboxBadges(actor)
-            val msg = if (confirm) "Lectura confirmada." else "Comunicado marcado como leído."
+            val msg = if (effectiveConfirm) "Lectura confirmada." else "Comunicado marcado como leído."
             Result.success(TaskActionOutcome.Synced(msg))
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
+        } catch (e: SupabaseException) {
+            val isDeleted = e.message.contains("TOMBSTONE_DELETED", ignoreCase = true) ||
+                e.httpStatus == 404 ||
+                e.httpStatus == 410 ||
+                (e.httpStatus == 400 && (e.message.contains("eliminado", ignoreCase = true) || e.message.contains("no encontrado", ignoreCase = true)))
+            if (isDeleted && !e.isSchemaMissing) {
+                localCache.removeAnnouncementFromCache(announcement.id)
+                _announcements.value = localCache.getCachedAnnouncements(orgId)
+                refreshInboxBadges(actor)
+                return@withContext Result.failure(IllegalStateException("Este comunicado ya fue eliminado por administración."))
+            }
             if (isMissingSchemaError(e)) _backendMigrationPending.value = true
             localCache.enqueuePendingSyncOp(
                 PendingSyncOp(
@@ -730,12 +869,31 @@ class TasksAnnouncementsRepository(
                     lastError = e.message,
                 ),
             )
-            _announcements.value = localCache.getCachedAnnouncements(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            _announcements.value = localCache.getCachedAnnouncements(orgId)
             if (!_backendMigrationPending.value) {
                 OfflineSyncWorker.schedule(appContext)
             }
             Result.success(
-                TaskActionOutcome.QueuedOffline("Confirmación guardada sin conexión; se sincronizará al reconectar."),
+                TaskActionOutcome.QueuedOffline("Guardado sin conexión; se sincronizará al reconectar."),
+            )
+        } catch (e: Exception) {
+            localCache.enqueuePendingSyncOp(
+                PendingSyncOp(
+                    operationId = opId,
+                    invoiceId = announcement.id,
+                    itemId = actor.uid,
+                    opType = SyncOpType.ANNOUNCEMENT_READ,
+                    payloadJson = offlinePayload.toString(),
+                    status = SyncOpStatus.PENDING,
+                    lastError = e.message,
+                ),
+            )
+            _announcements.value = localCache.getCachedAnnouncements(orgId)
+            if (!_backendMigrationPending.value) {
+                OfflineSyncWorker.schedule(appContext)
+            }
+            Result.success(
+                TaskActionOutcome.QueuedOffline("Guardado sin conexión; se sincronizará al reconectar."),
             )
         }
     }

@@ -61,6 +61,9 @@ import com.example.ui.components.MatherramUnderlineTabs
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusTag
 import com.example.ui.components.StatusTone
+import com.example.data.repository.ReportAnalyticsSummary
+import com.example.domain.catalog.WarehouseCatalog
+import com.example.domain.model.WarehouseStorageAllocation
 import com.example.ui.theme.MatherramSpacing
 import com.example.ui.theme.MatherramTheme
 import com.example.ui.viewmodel.MainViewModel
@@ -84,6 +87,15 @@ fun ReportsHistoryScreen(
     val employeeMovements by viewModel.employeeMovementsHistory.collectAsStateWithLifecycle()
     val barcodeMappings by viewModel.barcodeMappings.collectAsStateWithLifecycle()
     val auditLogs by viewModel.auditLogs.collectAsStateWithLifecycle()
+    val reportAnalytics by viewModel.reportAnalytics.collectAsStateWithLifecycle()
+    val isLoadingReportAnalytics by viewModel.isLoadingReportAnalytics.collectAsStateWithLifecycle()
+    val reportDateFrom by viewModel.reportDateFrom.collectAsStateWithLifecycle()
+    val reportDateTo by viewModel.reportDateTo.collectAsStateWithLifecycle()
+    val reportSupplierFilter by viewModel.reportSupplierFilter.collectAsStateWithLifecycle()
+    val reportStatusFilter by viewModel.reportStatusFilter.collectAsStateWithLifecycle()
+    val allMovementsReport by viewModel.allMovementsReport.collectAsStateWithLifecycle()
+    val allMovementsHasMore by viewModel.allMovementsHasMore.collectAsStateWithLifecycle()
+    val isLoadingAllMovements by viewModel.isLoadingAllMovements.collectAsStateWithLifecycle()
 
     val incidentsHasMore by viewModel.incidentsHasMore.collectAsStateWithLifecycle()
     val isLoadingIncidents by viewModel.isLoadingIncidents.collectAsStateWithLifecycle()
@@ -175,6 +187,25 @@ fun ReportsHistoryScreen(
                 invoices = invoices,
                 incidents = incidents,
                 countRecords = countRecords,
+                analytics = reportAnalytics,
+                isLoadingAnalytics = isLoadingReportAnalytics,
+                dateFrom = reportDateFrom,
+                dateTo = reportDateTo,
+                supplierFilter = reportSupplierFilter,
+                statusFilter = reportStatusFilter,
+                allMovements = allMovementsReport,
+                allMovementsHasMore = allMovementsHasMore,
+                isLoadingMovements = isLoadingAllMovements,
+                isOnline = isOnline,
+                onApplyFilters = { from, to, supplier, status ->
+                    viewModel.updateReportFilters(
+                        dateFrom = from,
+                        dateTo = to,
+                        supplier = supplier,
+                        status = status,
+                    )
+                },
+                onLoadMoreMovements = { viewModel.loadMoreReportsTab("REPORTS") },
                 onOpenInvoice = onOpenInvoice,
             )
             "MY_MOVEMENTS" -> EmployeeMovementsTab(
@@ -225,7 +256,22 @@ fun ReportsHistoryScreen(
     val actionTarget = resolvingIncident
     if (actionTarget != null) {
         val (incident, actionType) = actionTarget
-        var note by remember { mutableStateOf("") }
+        var note by remember(incident.id) { mutableStateOf("") }
+        var warehouseIdInput by remember(incident.id) { mutableStateOf("") }
+        var warehouseQtyInput by remember(incident.id) {
+            mutableStateOf(
+                ((incident.proposedReceivedQuantity ?: 0L) - (incident.proposedShelfQuantity ?: 0L))
+                    .coerceAtLeast(0L)
+                    .takeIf { it > 0L }
+                    ?.toString()
+                    .orEmpty(),
+            )
+        }
+        val proposedWarehousePieces = ((incident.proposedReceivedQuantity ?: 0L) - (incident.proposedShelfQuantity ?: 0L))
+            .coerceAtLeast(0L)
+            .toInt()
+        val parsedWarehouse = WarehouseCatalog.findById(warehouseIdInput.trim().uppercase(Locale.ROOT))
+        val parsedWarehouseQty = warehouseQtyInput.toIntOrNull() ?: 0
         val title = when (actionType) {
             "APPROVE_CORRECTION" -> "Autorizar corrección"
             "REJECT" -> "Rechazar solicitud"
@@ -245,10 +291,34 @@ fun ReportsHistoryScreen(
                     if (actionType == "APPROVE_CORRECTION") {
                         Text(
                             text = "Nuevo conteo: ${incident.proposedReceivedQuantity ?: 0} recibidas · " +
-                                "${incident.proposedShelfQuantity ?: 0} anaquel · ${incident.proposedWarehouseQuantity ?: 0} bodega.",
+                                "${incident.proposedShelfQuantity ?: 0} anaquel · $proposedWarehousePieces bodega.",
                             style = MaterialTheme.typography.bodySmall,
                             color = ext.textSecondary,
                         )
+                        if (proposedWarehousePieces > 0) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                                MatherramTextField(
+                                    value = warehouseIdInput,
+                                    onValueChange = { warehouseIdInput = it.uppercase(Locale.ROOT) },
+                                    label = "Bodega (opc. M1–M1000)",
+                                    placeholder = "Ej. M14",
+                                    modifier = Modifier.weight(1f),
+                                )
+                                MatherramTextField(
+                                    value = warehouseQtyInput,
+                                    onValueChange = { warehouseQtyInput = it.filter(Char::isDigit) },
+                                    label = "Piezas",
+                                    modifier = Modifier.weight(0.75f),
+                                )
+                            }
+                            if (warehouseIdInput.isNotBlank() && parsedWarehouse == null) {
+                                Text(
+                                    text = "Clave de bodega inválida (usa M1 a M1000).",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ext.statusIncident,
+                                )
+                            }
+                        }
                     }
                     MatherramTextField(
                         value = note,
@@ -260,16 +330,34 @@ fun ReportsHistoryScreen(
                 }
             },
             confirmButton = {
+                val invalidWarehouseEntry = actionType == "APPROVE_CORRECTION" &&
+                    proposedWarehousePieces > 0 &&
+                    warehouseIdInput.isNotBlank() &&
+                    (parsedWarehouse == null || parsedWarehouseQty <= 0 || parsedWarehouseQty > proposedWarehousePieces)
                 TextButton(
+                    enabled = !invalidWarehouseEntry,
                     onClick = {
                         when (actionType) {
-                            "APPROVE_CORRECTION" -> viewModel.approveCorrection(incident, note.trim())
+                            "APPROVE_CORRECTION" -> {
+                                val allocs = if (parsedWarehouse != null && parsedWarehouseQty > 0) {
+                                    listOf(
+                                        WarehouseStorageAllocation(
+                                            warehouseId = parsedWarehouse.id,
+                                            warehouseName = parsedWarehouse.displayName,
+                                            quantity = parsedWarehouseQty.toLong(),
+                                        ),
+                                    )
+                                } else {
+                                    emptyList()
+                                }
+                                viewModel.approveCorrection(incident, note.trim(), allocs)
+                            }
                             "REJECT" -> viewModel.resolveIncident(incident.id, IncidentStatus.REJECTED, note.trim())
                             else -> viewModel.resolveIncident(incident.id, IncidentStatus.RESOLVED, note.trim())
                         }
                         resolvingIncident = null
                     },
-                ) { Text("Confirmar", color = ext.brandRed) }
+                ) { Text("Confirmar", color = ext.brandRedText) }
             },
             dismissButton = {
                 TextButton(onClick = { resolvingIncident = null }) { Text("Cancelar") }
@@ -351,13 +439,34 @@ private fun ConsolidatedReportsTab(
     invoices: List<Invoice>,
     incidents: List<Incident>,
     countRecords: List<CountRecord>,
+    analytics: ReportAnalyticsSummary,
+    isLoadingAnalytics: Boolean,
+    dateFrom: String,
+    dateTo: String,
+    supplierFilter: String,
+    statusFilter: String?,
+    allMovements: List<ReceptionMovement>,
+    allMovementsHasMore: Boolean,
+    isLoadingMovements: Boolean,
+    isOnline: Boolean,
+    onApplyFilters: (dateFrom: String, dateTo: String, supplier: String, status: String?) -> Unit,
+    onLoadMoreMovements: () -> Unit,
     onOpenInvoice: (String) -> Unit,
 ) {
     val ext = MatherramTheme.colors
-    val totalShortage = remember(invoices) { invoices.sumOf { it.totalShortagePieces } }
-    val totalOverage = remember(invoices) { invoices.sumOf { it.totalOveragePieces } }
-    val totalShelf = remember(invoices) { invoices.sumOf { it.totalShelfPieces } }
-    val totalWarehouse = remember(invoices) { invoices.sumOf { it.totalWarehousePieces } }
+    var draftFrom by remember(dateFrom) { mutableStateOf(dateFrom) }
+    var draftTo by remember(dateTo) { mutableStateOf(dateTo) }
+    var draftSupplier by remember(supplierFilter) { mutableStateOf(supplierFilter) }
+    var showDateFilters by remember { mutableStateOf(dateFrom.isNotBlank() || dateTo.isNotBlank() || supplierFilter.isNotBlank()) }
+
+    val hasAnyFilter = dateFrom.isNotBlank() || dateTo.isNotBlank() || supplierFilter.isNotBlank() || !statusFilter.isNullOrBlank()
+    val useServerMetrics = analytics.invoicesCount > 0L || analytics.movementsCount > 0L || hasAnyFilter
+
+    val invoicesCountDisplay = if (useServerMetrics) analytics.invoicesCount else invoices.size.toLong()
+    val totalShortage = if (useServerMetrics) analytics.totalShortagePieces else remember(invoices) { invoices.sumOf { it.totalShortagePieces } }
+    val totalOverage = if (useServerMetrics) analytics.totalOveragePieces else remember(invoices) { invoices.sumOf { it.totalOveragePieces } }
+    val totalShelf = if (useServerMetrics) analytics.totalShelfPieces else remember(invoices) { invoices.sumOf { it.totalShelfPieces } }
+    val totalWarehouse = if (useServerMetrics) analytics.totalWarehousePieces else remember(invoices) { invoices.sumOf { it.totalWarehousePieces } }
     val unbilledCount = remember(incidents) { incidents.count { it.typeEnum == IncidentType.UNBILLED_MERCHANDISE } }
 
     val employeeStats = remember(countRecords) {
@@ -369,6 +478,7 @@ private fun ConsolidatedReportsTab(
             }
             .sortedByDescending { it.second }
     }
+    val fmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.forLanguageTag("es-MX")) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -376,14 +486,107 @@ private fun ConsolidatedReportsTab(
         verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
     ) {
         item {
-            SectionHeader(title = "Resumen general")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                ) {
+                    FilterChipBar(
+                        options = listOf(
+                            "ALL" to "Todas",
+                            "IN_PROGRESS" to "En curso",
+                            "CLOSED_CLEAN" to "Cerradas",
+                            "CLOSED_WITH_INCIDENTS" to "Con incidencias",
+                        ),
+                        selectedKey = statusFilter ?: "ALL",
+                        onSelect = { key ->
+                            onApplyFilters(draftFrom, draftTo, draftSupplier, key.takeIf { it != "ALL" })
+                        },
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = { showDateFilters = !showDateFilters },
+                        modifier = Modifier.testTag("reports_toggle_filters_button"),
+                    ) {
+                        Text(
+                            text = if (showDateFilters) "Ocultar filtros por fecha/proveedor" else "Filtrar por fecha o proveedor",
+                            color = ext.brandRedText,
+                        )
+                    }
+                    if (hasAnyFilter) {
+                        TextButton(
+                            onClick = {
+                                draftFrom = ""
+                                draftTo = ""
+                                draftSupplier = ""
+                                onApplyFilters("", "", "", null)
+                            },
+                            modifier = Modifier.testTag("reports_clear_filters_button"),
+                        ) {
+                            Text("Limpiar", color = ext.textSecondary)
+                        }
+                    }
+                }
+                if (showDateFilters) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                        MatherramTextField(
+                            value = draftFrom,
+                            onValueChange = { draftFrom = it },
+                            label = "Desde (YYYY-MM-DD)",
+                            placeholder = "2026-12-01",
+                            modifier = Modifier.weight(1f),
+                        )
+                        MatherramTextField(
+                            value = draftTo,
+                            onValueChange = { draftTo = it },
+                            label = "Hasta (YYYY-MM-DD)",
+                            placeholder = "2026-12-31",
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    MatherramTextField(
+                        value = draftSupplier,
+                        onValueChange = { draftSupplier = it },
+                        label = "Proveedor (opcional)",
+                        placeholder = "Nombre o razón social",
+                    )
+                    MatherramPrimaryButton(
+                        text = "Aplicar filtros",
+                        enabled = isOnline && !isLoadingAnalytics,
+                        onClick = { onApplyFilters(draftFrom, draftTo, draftSupplier, statusFilter) },
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "reports_apply_filters_button",
+                    )
+                }
+            }
+            HorizontalDivider(color = ext.divider)
+        }
+
+        item {
+            SectionHeader(
+                title = "Resumen general",
+                trailingText = if (isLoadingAnalytics) "Actualizando…" else if (useServerMetrics) "${analytics.movementsCount} mov." else null,
+            )
             HairlineSection {
                 Column(
                     modifier = Modifier.padding(MatherramSpacing.md),
                     verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
                 ) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.md)) {
-                        CompactStat("Facturas", invoices.size.toString(), Modifier.weight(1f))
+                        CompactStat("Facturas", invoicesCountDisplay.toString(), Modifier.weight(1f))
                         CompactStat("Faltantes", "$totalShortage pzas", Modifier.weight(1f), highlightError = totalShortage > 0L)
                         CompactStat("Sobrantes", "$totalOverage pzas", Modifier.weight(1f), highlightError = totalOverage > 0L)
                     }
@@ -391,7 +594,12 @@ private fun ConsolidatedReportsTab(
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.md)) {
                         CompactStat("Anaquel", "$totalShelf pzas", Modifier.weight(1f))
                         CompactStat("Bodega", "$totalWarehouse pzas", Modifier.weight(1f))
-                        CompactStat("No facturada", unbilledCount.toString(), Modifier.weight(1f), highlightError = unbilledCount > 0)
+                        CompactStat(
+                            label = if (useServerMetrics) "Incid. abiertas" else "No facturada",
+                            value = (if (useServerMetrics) analytics.openIncidentsCount else unbilledCount.toLong()).toString(),
+                            modifier = Modifier.weight(1f),
+                            highlightError = (if (useServerMetrics) analytics.openIncidentsCount else unbilledCount.toLong()) > 0L,
+                        )
                     }
                 }
             }
@@ -418,6 +626,59 @@ private fun ConsolidatedReportsTab(
                         }
                         if (idx < employeeStats.lastIndex) HorizontalDivider(color = ext.divider)
                     }
+                }
+            }
+        }
+
+        if (allMovements.isNotEmpty() || isLoadingMovements) {
+            item {
+                SectionHeader(title = "Movimientos recientes", trailingText = "${allMovements.size}")
+            }
+            items(allMovements, key = { "rep_mv_${it.id.ifBlank { it.operationId }}" }) { mv ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = MatherramSpacing.md)
+                        .clip(MaterialTheme.shapes.medium)
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, ext.divider, MaterialTheme.shapes.medium)
+                        .padding(MatherramSpacing.md),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("${mv.invoiceFolio} · ${mv.providerCode}", style = MatherramTheme.opTypography.productCode)
+                        StatusTag(label = "${mv.receivedQuantity} pzas", tone = StatusTone.CORRECT)
+                    }
+                    Text(mv.invoiceDescription, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${mv.employeeName} · ${mv.createdAt?.toDate()?.let { fmt.format(it) } ?: "Reciente"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ext.textTertiary,
+                        )
+                        TextButton(onClick = { onOpenInvoice(mv.invoiceId) }) {
+                            Text("Abrir", color = ext.brandRedText)
+                        }
+                    }
+                }
+            }
+            if (allMovementsHasMore || isLoadingMovements) {
+                item(key = "reports_movements_load_more") {
+                    PaginationFooterRow(
+                        hasMore = allMovementsHasMore,
+                        isLoading = isLoadingMovements,
+                        isOnline = isOnline,
+                        onLoadMore = onLoadMoreMovements,
+                        testTag = "reports_movements_load_more_button",
+                    )
                 }
             }
         }

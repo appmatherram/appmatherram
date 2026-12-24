@@ -14,8 +14,10 @@ import com.example.data.local.CatalogLocalCache
 import com.example.data.media.EvidencePhotoManager
 import com.example.data.remote.GoogleDriveEdgeClient
 import com.example.data.remote.SupabaseConfig
+import com.example.data.remote.SupabaseErrorCategory
 import com.example.data.remote.SupabaseException
 import com.example.data.remote.SupabaseHttpClient
+import com.example.domain.model.MATHERRAM_ORG_ID
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -24,6 +26,7 @@ import kotlin.math.min
 
 private const val TAG = "OfflineSyncWorker"
 private const val UNIQUE_WORK_NAME = "matherram_offline_sync"
+private const val MAX_AUTO_SYNC_RETRIES = 12
 
 class OfflineSyncWorker(
     appContext: Context,
@@ -37,13 +40,15 @@ class OfflineSyncWorker(
 
         val cache = CatalogLocalCache.getInstance(applicationContext)
         val httpClient = SupabaseHttpClient.getInstance(applicationContext)
-        if (httpClient.session.value == null) {
-            return Result.retry()
-        }
+        val session = httpClient.session.value ?: return Result.retry()
 
         val driveClient = GoogleDriveEdgeClient(httpClient)
         val nowMs = System.currentTimeMillis()
-        val pendingOps = cache.getPendingSyncOps(limit = 40)
+        val pendingOps = cache.getPendingSyncOps(
+            limit = 40,
+            ownerUid = session.userId,
+            organizationId = MATHERRAM_ORG_ID,
+        )
         if (pendingOps.isEmpty()) {
             return Result.success()
         }
@@ -51,6 +56,41 @@ class OfflineSyncWorker(
         var shouldRetry = false
 
         for (op in pendingOps) {
+            if (op.opType == SyncOpType.UNKNOWN) {
+                cache.markPendingSyncPermanentFailure(
+                    operationId = op.operationId,
+                    category = "INVALID_OPERATION",
+                    reasonCode = "UNSUPPORTED_OP_TYPE",
+                    error = "Operación local no reconocida; requiere revisión.",
+                )
+                continue
+            }
+
+            if (!op.failureReasonCode.isNullOrBlank()) {
+                // Operación ya en cuarentena permanente; nunca reintentar ciegamente ni bloquear otras colas.
+                continue
+            }
+
+            if (op.ownerUid.isNotBlank() && op.ownerUid != session.userId) {
+                continue
+            }
+
+            if (!op.dependsOnOpId.isNullOrBlank() && cache.isSyncOpStillPending(op.dependsOnOpId)) {
+                // Aísla bloqueo de cabeza de línea: pospone solo esta operación dependiente y procesa las demás.
+                shouldRetry = true
+                continue
+            }
+
+            if (op.retryCount >= MAX_AUTO_SYNC_RETRIES) {
+                cache.markPendingSyncPermanentFailure(
+                    operationId = op.operationId,
+                    category = "RETRY_LIMIT",
+                    reasonCode = "PERMANENT_RETRY_LIMIT",
+                    error = op.lastError ?: "Se alcanzó el máximo de reintentos automáticos.",
+                )
+                continue
+            }
+
             if (op.nextRetryAtMs > nowMs) {
                 shouldRetry = true
                 continue
@@ -66,7 +106,12 @@ class OfflineSyncWorker(
                         val localPath = payload.optString("localFilePath", "")
                         val file = File(localPath)
                         if (!file.exists()) {
-                            cache.markPendingSyncSuccess(op.operationId)
+                            cache.markPendingSyncPermanentFailure(
+                                operationId = op.operationId,
+                                category = "MISSING_LOCAL_FILE",
+                                reasonCode = "FILE_NOT_FOUND",
+                                error = "Falta la fotografía local pendiente de subir; vuelve a capturar la evidencia.",
+                            )
                             continue
                         }
                         val bytes = file.readBytes()
@@ -79,60 +124,55 @@ class OfflineSyncWorker(
                             receptionLabel = payload.optString("receptionLabel", op.invoiceId),
                         ).getOrThrow()
 
-                        httpClient.restUpsert(
-                            table = "evidence_photos",
-                            bodyJson = JSONArray().put(
-                                JSONObject().apply {
-                                    put("id", payload.optString("photoId", op.operationId))
-                                    put("photo_id", payload.optString("photoId", op.operationId))
-                                    put("invoice_id", op.invoiceId)
-                                    put("item_id", op.itemId)
-                                    put("movement_id", payload.optString("movementId", ""))
-                                    put("product_code", payload.optString("productCode", ""))
-                                    put("warehouse_id", payload.optString("warehouseId", ""))
-                                    put("stored_quantity", payload.optLong("storedQuantity", 0L))
-                                    put("employee_uid", httpClient.currentUserId ?: "")
-                                    put("employee_name", payload.optString("employeeName", ""))
-                                    put("storage_path", uploadRes.storagePath)
-                                    put("drive_file_id", uploadRes.fileId)
-                                    put("sha256_hash", uploadRes.sha256)
-                                    put("compressed_bytes", uploadRes.byteSize)
-                                    put("status", "CONFIRMED")
-                                    put("organization_id", com.example.domain.model.MATHERRAM_ORG_ID)
-                                },
-                            ).toString(),
-                            onConflict = "id",
-                        )
-                        EvidencePhotoManager.cleanupLocalPath(localPath)
+                        val photoId = payload.optString("photoId", op.operationId)
+                        val warehouseId = payload.optString("warehouseId", "M1")
+                        val storedQuantity = payload.optLong("storedQuantity", 0L)
+                        val movementOpId = payload.optString("movementOperationId", payload.optString("movementId", ""))
+
+                        val updatedPendingMove = if (movementOpId.isNotBlank()) {
+                            cache.attachUploadedEvidenceToPendingMovement(
+                                movementOperationId = movementOpId,
+                                photoId = photoId,
+                                storagePath = uploadRes.storagePath,
+                                driveFileRowId = uploadRes.fileId,
+                                sha256 = uploadRes.sha256,
+                                byteSize = uploadRes.byteSize,
+                                warehouseId = warehouseId,
+                                storedQuantity = storedQuantity,
+                            )
+                        } else false
+
+                        if (!updatedPendingMove) {
+                            val attachParams = JSONObject().apply {
+                                put("p_photo_id", photoId)
+                                put("p_invoice_id", op.invoiceId)
+                                put("p_item_id", op.itemId)
+                                put("p_movement_id", movementOpId)
+                                put("p_warehouse_id", warehouseId)
+                                put("p_stored_quantity", storedQuantity)
+                                put("p_storage_path", uploadRes.storagePath)
+                                put("p_drive_row_id", uploadRes.fileId)
+                                put("p_sha256_hash", uploadRes.sha256)
+                                put("p_compressed_bytes", uploadRes.byteSize)
+                            }
+                            httpClient.rpc("fn_attach_reception_evidence_photo", attachParams)
+                        }
                         cache.markPendingSyncSuccess(op.operationId)
+                        EvidencePhotoManager.cleanupLocalPath(localPath)
                     }
 
                     SyncOpType.RECORD_MOVEMENT -> {
                         val payload = JSONObject(op.payloadJson)
-                        val evidencePhotos = payload.optJSONArray("_evidencePhotos")
+                        val legacyPhotos = payload.optJSONArray("_evidencePhotos")
                         payload.remove("_evidencePhotos")
-                        if (evidencePhotos != null && evidencePhotos.length() > 0) {
-                            httpClient.restUpsert(
-                                table = "evidence_photos",
-                                bodyJson = evidencePhotos.toString(),
-                                onConflict = "id",
-                            )
-                        }
-                        val lotRes = payload.optJSONObject("_lotReservation")
                         payload.remove("_lotReservation")
-                        if (lotRes != null) {
-                            val invKey = lotRes.optString("invoice_id", op.invoiceId)
-                            val lotKey = lotRes.optString("lot_key", "")
-                            if (invKey.isNotBlank() && lotKey.isNotBlank()) {
-                                lotRes.put("id", "${invKey}_$lotKey".take(120))
-                            }
-                            httpClient.restUpsert(
-                                table = "physical_lot_reservations",
-                                bodyJson = JSONArray().put(lotRes).toString(),
-                                onConflict = "id",
-                            )
+                        if (!payload.has("p_evidence_photos_payload")) {
+                            payload.put("p_evidence_photos_payload", legacyPhotos ?: JSONArray())
                         }
-                        httpClient.rpc("fn_record_reception_movement", payload)
+                        if (!payload.has("p_session_id")) {
+                            payload.put("p_session_id", JSONObject.NULL)
+                        }
+                        httpClient.rpc("fn_record_reception_movement_v2", payload)
                         cache.markPendingSyncSuccess(op.operationId)
                     }
 
@@ -161,6 +201,8 @@ class OfflineSyncWorker(
                                     status = SyncOpStatus.FAILED,
                                     lastError = firstErr ?: "$totalPending elemento(s) pendientes por limpiar en Google Drive",
                                     nextRetryAtMs = System.currentTimeMillis() + computeBackoffMs(0),
+                                    ownerUid = session.userId,
+                                    organizationId = MATHERRAM_ORG_ID,
                                 ),
                             )
                             shouldRetry = true
@@ -192,6 +234,8 @@ class OfflineSyncWorker(
                                     status = SyncOpStatus.FAILED,
                                     lastError = firstErr ?: "$totalPending elemento(s) pendientes por limpiar en Google Drive",
                                     nextRetryAtMs = System.currentTimeMillis() + computeBackoffMs(0),
+                                    ownerUid = session.userId,
+                                    organizationId = MATHERRAM_ORG_ID,
                                 ),
                             )
                             shouldRetry = true
@@ -222,7 +266,12 @@ class OfflineSyncWorker(
                         val localPath = payload.optString("localFilePath", "")
                         val file = File(localPath)
                         if (!file.exists()) {
-                            cache.markPendingSyncSuccess(op.operationId)
+                            cache.markPendingSyncPermanentFailure(
+                                operationId = op.operationId,
+                                category = "MISSING_LOCAL_FILE",
+                                reasonCode = "FILE_NOT_FOUND",
+                                error = "Falta la foto local de evidencia para esta tarea; vuelve a capturarla.",
+                            )
                             continue
                         }
                         val bytes = file.readBytes()
@@ -252,8 +301,8 @@ class OfflineSyncWorker(
                             put("p_operation_id", payload.optString("operationId", op.operationId))
                         }
                         httpClient.rpc("fn_attach_task_evidence", rpcParams, suppressMissingSchemaErrorLog = true)
-                        EvidencePhotoManager.cleanupLocalPath(localPath)
                         cache.markPendingSyncSuccess(op.operationId)
+                        EvidencePhotoManager.cleanupLocalPath(localPath)
                     }
 
                     SyncOpType.TASK_START, SyncOpType.TASK_SUBMIT -> {
@@ -271,25 +320,59 @@ class OfflineSyncWorker(
                         httpClient.rpc("fn_mark_announcement_read", rpcParams, suppressMissingSchemaErrorLog = true)
                         cache.markPendingSyncSuccess(op.operationId)
                     }
+
+                    SyncOpType.UNKNOWN -> Unit
                 }
             } catch (e: SupabaseException) {
-                Log.w(TAG, "Deferred op ${op.operationId}: HTTP ${e.httpStatus} - ${e.message}")
-                val alreadyRemoved = op.opType in setOf(
+                Log.w(TAG, "Deferred op ${op.operationId}: HTTP ${e.httpStatus} (${e.category}) - ${e.message}")
+                val alreadyRemovedInvoice = op.opType in setOf(
                     SyncOpType.DELETE_UNSTARTED_INVOICE,
                     SyncOpType.DELETE_RECEPTION,
                 ) && e.httpStatus == 400 && e.message.contains("no encontrada", ignoreCase = true)
-                val isPermanentConflictOrPermission = op.opType.isTaskOrAnnouncementOp &&
-                    !e.isSchemaMissing &&
-                    e.httpStatus in setOf(400, 403, 404, 409)
-                if (alreadyRemoved) {
+
+                val isTombstonedOrDeletedTaskOrAnn = op.opType.isTaskOrAnnouncementOp && !e.isSchemaMissing && (
+                    e.message.contains("TOMBSTONE_DELETED", ignoreCase = true) ||
+                        e.httpStatus == 404 ||
+                        e.httpStatus == 410 ||
+                        (e.httpStatus in setOf(400, 409) && (
+                            e.message.contains("eliminada", ignoreCase = true) ||
+                                e.message.contains("eliminado", ignoreCase = true) ||
+                                e.message.contains("no encontrada", ignoreCase = true) ||
+                                e.message.contains("no encontrado", ignoreCase = true)
+                            ))
+                    )
+
+                val isPermanentClientError = !e.isSchemaMissing &&
+                    e.httpStatus in setOf(400, 403, 404, 409, 422) &&
+                    e.category != SupabaseErrorCategory.EXPIRED_SESSION
+
+                if (alreadyRemovedInvoice) {
                     cache.clearInvoiceLocalArtifacts(op.invoiceId, emptyList())
                     cache.markPendingSyncSuccess(op.operationId)
+                } else if (isTombstonedOrDeletedTaskOrAnn) {
+                    if (op.opType == SyncOpType.TASK_UPLOAD_EVIDENCE) {
+                        val localPath = runCatching { JSONObject(op.payloadJson).optString("localFilePath", "") }.getOrNull()
+                        EvidencePhotoManager.cleanupLocalPath(localPath)
+                    }
+                    if (op.opType == SyncOpType.ANNOUNCEMENT_READ) {
+                        cache.removeAnnouncementFromCache(op.invoiceId)
+                    } else {
+                        cache.removeTaskFromCache(op.invoiceId)
+                    }
+                    cache.markPendingSyncSuccess(op.operationId)
+                } else if (isPermanentClientError) {
+                    cache.markPendingSyncPermanentFailure(
+                        operationId = op.operationId,
+                        category = e.category.name,
+                        reasonCode = "HTTP_${e.httpStatus}",
+                        error = e.message,
+                    )
                 } else {
-                    val backoffMs = if (isPermanentConflictOrPermission) Long.MAX_VALUE / 4 else computeBackoffMs(op.retryCount)
+                    val backoffMs = computeBackoffMs(op.retryCount)
                     cache.markPendingSyncRetry(op.operationId, e.message, System.currentTimeMillis() + backoffMs)
-                    if (!isPermanentConflictOrPermission && !e.isSchemaMissing && (e.isServerPaused || e.isRateLimited || e.httpStatus == 0 || e.httpStatus >= 500)) {
+                    if (e.isServerPaused || e.isRateLimited || e.httpStatus == 0 || e.httpStatus >= 500 || e.isAuthExpired) {
                         shouldRetry = true
-                        if (e.isServerPaused) break
+                        if (e.isServerPaused || e.isAuthExpired) break
                     }
                 }
             } catch (e: Exception) {

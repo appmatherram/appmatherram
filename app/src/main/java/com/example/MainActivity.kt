@@ -349,7 +349,10 @@ private fun AuthenticatedMatherramShell(
     fun performSafeSignOut() {
         signOutUser(
             scope = scope,
-            onBeforeSignOut = { viewModel.releaseActiveLockBeforeSignOut() },
+            onBeforeSignOut = {
+                viewModel.prepareSafeSignOutCleanup()
+                tasksViewModel.clearSessionState()
+            },
             context = context,
         )
     }
@@ -646,8 +649,8 @@ internal fun OperationalWorkspaceScaffold(
                                 icon = { Icon(dest.icon, contentDescription = dest.label) },
                                 label = { Text(dest.label, maxLines = 1) },
                                 colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = ext.brandRed,
-                                    selectedTextColor = ext.brandRed,
+                                    selectedIconColor = ext.brandRedText,
+                                    selectedTextColor = ext.brandRedText,
                                     indicatorColor = ext.brandRedTint,
                                     unselectedIconColor = ext.textSecondary,
                                     unselectedTextColor = ext.textSecondary,

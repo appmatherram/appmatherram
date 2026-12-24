@@ -1,6 +1,9 @@
 package com.example.data.remote
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.CancellationException
@@ -19,9 +22,16 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.security.KeyStore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 private const val TAG = "SupabaseHttpClient"
 private const val PREFS_NAME = "matherram_supabase_auth_prefs"
@@ -54,6 +64,7 @@ class SupabaseHttpClient private constructor(
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val refreshMutex = Mutex()
+    private val sessionGeneration = AtomicLong(0L)
 
     val okHttpClient: OkHttpClient = customOkHttpClient ?: OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -99,13 +110,77 @@ class SupabaseHttpClient private constructor(
         )
     }
 
+    private fun getOrCreateTokenKey(): SecretKey? = runCatching {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existing = ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey
+        if (existing != null) return@runCatching existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        gen.generateKey()
+    }.getOrNull()
+
+    private fun encryptTokenValue(plain: String): String {
+        val key = getOrCreateTokenKey() ?: return plain
+        return runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val cipherBytes = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+            val ctB64 = Base64.encodeToString(cipherBytes, Base64.NO_WRAP)
+            "$ENC_PREFIX$ivB64:$ctB64"
+        }.getOrDefault(plain)
+    }
+
+    private fun decryptTokenValue(stored: String?): Pair<String?, Boolean> {
+        if (stored.isNullOrBlank()) return null to false
+        if (!stored.startsWith(ENC_PREFIX)) {
+            return stored to true // legacy plaintext token needing migration
+        }
+        return runCatching {
+            val payload = stored.removePrefix(ENC_PREFIX)
+            val parts = payload.split(":", limit = 2)
+            if (parts.size != 2) return@runCatching null to false
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+            val key = getOrCreateTokenKey() ?: return@runCatching null to false
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8) to false
+        }.getOrDefault(null to false)
+    }
+
     private fun loadPersistedSession(): SupabaseAuthSession? {
         val uid = prefs.getString("user_id", null)?.takeIf { it.isNotBlank() } ?: return null
-        val access = prefs.getString("access_token", null)?.takeIf { it.isNotBlank() } ?: return null
-        val refresh = prefs.getString("refresh_token", null)?.takeIf { it.isNotBlank() } ?: return null
+        val rawAccess = prefs.getString("access_token", null)
+        val rawRefresh = prefs.getString("refresh_token", null)
+        val (access, accessWasLegacy) = decryptTokenValue(rawAccess)
+        val (refresh, refreshWasLegacy) = decryptTokenValue(rawRefresh)
+        if (access.isNullOrBlank() || refresh.isNullOrBlank()) {
+            prefs.edit().clear().apply()
+            return null
+        }
         val email = prefs.getString("email", "") ?: ""
         val exp = prefs.getLong("expires_at_sec", 0L)
-        return SupabaseAuthSession(uid, email, access, refresh, exp)
+        val session = SupabaseAuthSession(uid, email, access, refresh, exp)
+        if (accessWasLegacy || refreshWasLegacy) {
+            runCatching {
+                prefs.edit()
+                    .putString("access_token", encryptTokenValue(access))
+                    .putString("refresh_token", encryptTokenValue(refresh))
+                    .apply()
+            }
+        }
+        return session
     }
 
     private fun saveSession(session: SupabaseAuthSession?) {
@@ -116,8 +191,8 @@ class SupabaseHttpClient private constructor(
             } else {
                 putString("user_id", session.userId)
                 putString("email", session.email)
-                putString("access_token", session.accessToken)
-                putString("refresh_token", session.refreshToken)
+                putString("access_token", encryptTokenValue(session.accessToken))
+                putString("refresh_token", encryptTokenValue(session.refreshToken))
                 putLong("expires_at_sec", session.expiresAtEpochSec)
             }
         }.apply()
@@ -167,9 +242,9 @@ class SupabaseHttpClient private constructor(
                 val token = requireValidAccessToken()
                 val body = JSONObject().apply { put("password", newPassword) }.toString()
                 val req = Request.Builder()
-                    .url("${SupabaseConfig.baseUrl}/auth/v1/user")
+                    .url("${effectiveBaseUrl()}/auth/v1/user")
                     .put(body.toRequestBody(JSON_MEDIA))
-                    .header("apikey", SupabaseConfig.anonKey)
+                    .header("apikey", effectiveAnonKey())
                     .header("Authorization", "Bearer $token")
                     .build()
                 executeJsonRequest(req)
@@ -183,37 +258,78 @@ class SupabaseHttpClient private constructor(
 
     suspend fun signOut() {
         withContext(Dispatchers.IO) {
-            val token = _session.value?.accessToken
-            if (!token.isNullOrBlank() && SupabaseConfig.isConfigured) {
+            val tokenToRevoke = refreshMutex.withLock {
+                sessionGeneration.incrementAndGet()
+                val t = _session.value?.accessToken
+                saveSession(null)
+                t
+            }
+            if (!tokenToRevoke.isNullOrBlank() && (baseUrlOverride != null || SupabaseConfig.isConfigured)) {
                 runCatching {
                     val req = Request.Builder()
-                        .url("${SupabaseConfig.baseUrl}/auth/v1/logout")
+                        .url("${effectiveBaseUrl()}/auth/v1/logout")
                         .post("{}".toRequestBody(JSON_MEDIA))
-                        .header("apikey", SupabaseConfig.anonKey)
-                        .header("Authorization", "Bearer $token")
+                        .header("apikey", effectiveAnonKey())
+                        .header("Authorization", "Bearer $tokenToRevoke")
                         .build()
                     okHttpClient.newCall(req).execute().close()
                 }
             }
-            saveSession(null)
         }
     }
 
     suspend fun requireValidAccessToken(): String {
         ensureConfigured()
+        val observedGen = sessionGeneration.get()
         val current = _session.value
-            ?: throw SupabaseException(401, "No hay sesión activa en MATHERRAM.", isAuthExpired = true)
+            ?: throw SupabaseException(
+                httpStatus = 401,
+                message = "No hay sesión activa en MATHERRAM.",
+                isAuthExpired = true,
+                category = SupabaseErrorCategory.EXPIRED_SESSION,
+            )
         if (!current.isNearExpiry()) {
             return current.accessToken
         }
         return refreshMutex.withLock {
-            val latest = _session.value ?: current
+            val latest = _session.value
+                ?: throw SupabaseException(
+                    httpStatus = 401,
+                    message = "Tu sesión se cerró. Inicia sesión nuevamente.",
+                    isAuthExpired = true,
+                    category = SupabaseErrorCategory.EXPIRED_SESSION,
+                )
+            if (sessionGeneration.get() != observedGen) {
+                throw SupabaseException(
+                    httpStatus = 401,
+                    message = "Tu sesión cambió o se cerró. Inicia sesión nuevamente.",
+                    isAuthExpired = true,
+                    category = SupabaseErrorCategory.EXPIRED_SESSION,
+                )
+            }
             if (!latest.isNearExpiry()) return@withLock latest.accessToken
+            if (latest.refreshToken.isBlank()) {
+                saveSession(null)
+                throw SupabaseException(
+                    httpStatus = 401,
+                    message = "Tu sesión expiró. Inicia sesión nuevamente.",
+                    isAuthExpired = true,
+                    category = SupabaseErrorCategory.EXPIRED_SESSION,
+                )
+            }
             val refreshedJson = executeAuthRequest(
                 "/auth/v1/token?grant_type=refresh_token",
                 JSONObject().apply { put("refresh_token", latest.refreshToken) }.toString(),
             )
             val updated = parseAuthSession(refreshedJson)
+            if (sessionGeneration.get() != observedGen || _session.value == null) {
+                throw SupabaseException(
+                    httpStatus = 401,
+                    message = "Tu sesión se cerró durante la renovación.",
+                    isAuthExpired = true,
+                    category = SupabaseErrorCategory.EXPIRED_SESSION,
+                )
+            }
             saveSession(updated)
             updated.accessToken
         }
@@ -379,7 +495,17 @@ class SupabaseHttpClient private constructor(
             }
         } catch (e: IOException) {
             Log.w(TAG, "Network error calling Supabase: ${e.message}")
-            throw SupabaseException(0, "Sin conexión con el servidor MATHERRAM. Puedes continuar con tu caché local.")
+            val category = when (e) {
+                is SocketTimeoutException -> SupabaseErrorCategory.SERVER_UNREACHABLE
+                is UnknownHostException -> SupabaseErrorCategory.NO_NETWORK
+                else -> SupabaseErrorCategory.NO_NETWORK
+            }
+            val msg = if (category == SupabaseErrorCategory.SERVER_UNREACHABLE) {
+                "El servidor tardó demasiado en responder. Tus datos locales siguen seguros."
+            } else {
+                "Sin conexión con el servidor MATHERRAM. Puedes continuar con tu caché local."
+            }
+            throw SupabaseException(0, msg, category = category)
         }
     }
 
@@ -394,10 +520,15 @@ class SupabaseHttpClient private constructor(
             throw SupabaseException(
                 httpStatus = 403,
                 message = "La cuenta requiere confirmación previa del administrador para iniciar sesión.",
+                category = SupabaseErrorCategory.SUSPENDED_ACCOUNT,
             )
         }
         if (access.isBlank() || userId.isBlank()) {
-            throw SupabaseException(500, "Respuesta de inicio de sesión incompleta. Intenta nuevamente.")
+            throw SupabaseException(
+                httpStatus = 500,
+                message = "Respuesta de inicio de sesión incompleta. Intenta nuevamente.",
+                category = SupabaseErrorCategory.UNKNOWN,
+            )
         }
         return SupabaseAuthSession(
             userId = userId,
@@ -410,12 +541,19 @@ class SupabaseHttpClient private constructor(
 
     private fun ensureConfigured() {
         if (baseUrlOverride == null && !SupabaseConfig.isConfigured) {
-            throw SupabaseException(0, "La conexión con la nube aún no está lista en este equipo.")
+            throw SupabaseException(
+                httpStatus = 0,
+                message = "La conexión con la nube aún no está lista en este equipo.",
+                category = SupabaseErrorCategory.NO_NETWORK,
+            )
         }
     }
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val KEYSTORE_ALIAS = "matherram_auth_token_key_v1"
+        private const val ENC_PREFIX = "enc_v1:"
 
         @Volatile
         private var instance: SupabaseHttpClient? = null
@@ -492,6 +630,7 @@ class SupabaseHttpClient private constructor(
                     httpStatus = statusCode,
                     message = "El servicio estuvo en reposo temporal. Intenta de nuevo en unos segundos.",
                     isServerPaused = true,
+                    category = SupabaseErrorCategory.SERVER_BUSY,
                 )
                 429 -> SupabaseException(
                     httpStatus = statusCode,
@@ -501,15 +640,34 @@ class SupabaseHttpClient private constructor(
                         "Se alcanzó temporalmente el límite de solicitudes. Tus capturas se guardan localmente para reintentar."
                     },
                     isRateLimited = true,
+                    category = SupabaseErrorCategory.SERVER_BUSY,
                 )
                 401 -> SupabaseException(
                     httpStatus = statusCode,
                     message = extractedMsg.ifBlank { "Tu sesión expiró o las credenciales son incorrectas." },
                     isAuthExpired = true,
+                    category = SupabaseErrorCategory.EXPIRED_SESSION,
                 )
-                403 -> SupabaseException(
+                403 -> {
+                    val suspended = extractedMsg.contains("suspend", ignoreCase = true) ||
+                        extractedMsg.contains("no operativa", ignoreCase = true) ||
+                        extractedMsg.contains("inactiva", ignoreCase = true)
+                    SupabaseException(
+                        httpStatus = statusCode,
+                        message = extractedMsg.ifBlank { "Acceso denegado: verifica que tu cuenta siga activa y autorizada." },
+                        category = if (suspended) SupabaseErrorCategory.SUSPENDED_ACCOUNT else SupabaseErrorCategory.PERMISSION_DENIED,
+                    )
+                }
+                409 -> SupabaseException(
                     httpStatus = statusCode,
-                    message = extractedMsg.ifBlank { "Acceso denegado: verifica que tu cuenta siga activa y autorizada." },
+                    message = extractedMsg.ifBlank { "Otro usuario actualizó este registro al mismo tiempo. Refresca e intenta de nuevo." },
+                    category = SupabaseErrorCategory.VERSION_CONFLICT,
+                )
+                400, 422 -> SupabaseException(
+                    httpStatus = statusCode,
+                    message = extractedMsg.ifBlank { "Los datos enviados no son válidos para completar la operación." },
+                    isSchemaMissing = isSchemaMissing,
+                    category = if (isSchemaMissing) SupabaseErrorCategory.SCHEMA_MISSING else SupabaseErrorCategory.VALIDATION_ERROR,
                 )
                 404 -> SupabaseException(
                     httpStatus = statusCode,
@@ -519,11 +677,13 @@ class SupabaseHttpClient private constructor(
                         extractedMsg.ifBlank { "El servicio no está disponible temporalmente. Intenta de nuevo en unos momentos." }
                     },
                     isSchemaMissing = isSchemaMissing,
+                    category = if (isSchemaMissing) SupabaseErrorCategory.SCHEMA_MISSING else SupabaseErrorCategory.SERVER_UNREACHABLE,
                 )
                 else -> SupabaseException(
                     httpStatus = statusCode,
                     message = extractedMsg.ifBlank { "No se pudo completar la operación en el servidor." },
                     isSchemaMissing = isSchemaMissing,
+                    category = if (statusCode >= 500) SupabaseErrorCategory.SERVER_UNREACHABLE else SupabaseErrorCategory.UNKNOWN,
                 )
             }
         }
