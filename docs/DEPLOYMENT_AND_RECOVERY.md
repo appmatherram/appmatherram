@@ -32,15 +32,23 @@ No editar ni re-ejecutar migraciones previas (`202612190001` a `202612220004`). 
    - Firma única de 13 parámetros en `fn_upsert_products_batch_v2` (eliminada sobrecarga ambigua de 12 parámetros), `pg_advisory_xact_lock` previo al chequeo de idempotencia, detección de manipulación por SHA-256 (`IDEMPOTENCY_CONFLICT`) y preservación estricta de ceros a la izquierda (`TEXT`).
    - Trigger `trg_users_last_active_admin_guard` y endurecimiento de `fn_admin_update_employee` para impedir eliminación, degradación o desactivación del último Administrador activo.
    - Corrección de lógica trivaluada `NULL` en `fn_classify_empty_drive_folders` y `fn_classify_and_recover_orphans` (`COALESCE(..., FALSE)`, reinicio por iteración de `v_cache_org_id := NULL`, y evaluación `IS DISTINCT FROM TRUE`) para garantizar que carpetas y archivos sin origen verificable pasen siempre a `MANUAL_REVIEW`.
+7. `supabase/migrations/202612250001_second_audit_hardening.sql`
+   - Flujo transaccional explícito de **faltante definitivo** (`fn_finalize_item_shortage`) sin inventar cantidades ni duplicar movimientos, soporte de `p_mark_complete` en `fn_record_reception_movement_v2` y resolución automática de incidencias `SUPPLIER_VARIANCE` al alcanzar conteo exacto.
+   - Validación estricta de `drive_files` reales en evidencias y documentos (`EVIDENCE_DRIVE_FILE_REQUIRED`), eliminando conversiones silenciosas a `NULL` y bloqueando colisiones históricas (`EVIDENCE_ROW_CONFLICT`) al registrar o reutilizar fotografías.
+   - Restricción `chk_invoice_items_association_status` a los **6 estados canónicos** (`PENDING`, `AUTO_MATCHED`, `MANUAL_MATCHED`, `DOUBTFUL_MATCH`, `INCOMPATIBLE`, `NON_INVENTORY`) y bloqueo estricto de promoción o salto manual sobre partidas `INCOMPATIBLE` o productos inactivos.
+   - Idempotencia completa con `payload_sha256` + `operation_ids` en `fn_record_reception_movement_v2`, `fn_finalize_item_shortage`, `fn_create_invoice_with_items`, `fn_attach_invoice_document` y `fn_approve_correction_v2`, más preservación segura en `fn_admin_prune_ephemeral_tables`.
+   - Negociación de capacidades de backend (`fn_get_backend_capabilities()`), tabla `device_sync_heartbeats` y RPC `fn_report_device_sync_status` con compuerta `MULTI_DEVICE_SYNC_PENDING` en `fn_close_reception`.
+   - Validación dual independiente de `p_file_sha256` y `p_xml_sha256` en `fn_check_invoice_duplicate`, bloqueo `pg_advisory_xact_lock` en `fn_attach_invoice_document`, SHA-256 canónico del servidor y retorno `persisted_products` en `fn_upsert_products_batch_v2`.
+   - Limpieza segura de carpetas vacías de abajo hacia arriba (`fn_has_active_or_recent_folder_write`, `fn_reverify_drive_folder_before_delete`, `fn_confirm_drive_folder_lock_for_delete`) protegiendo carpetas principales, compartidas o con escrituras activas.
 
-> Nota sobre duplicados históricos: Si `invoice_duplicate_audit_notes` registra conflictos preexistentes durante `202612230003`, revisa manualmente esas facturas antes de habilitar el índice único correspondiente; la protección concurrente sigue operando mediante `pg_advisory_xact_lock` en `fn_create_invoice_with_items`.
+> Nota sobre duplicados históricos: Si `invoice_duplicate_audit_notes` registra conflictos preexistentes durante `202612230003`, revisa manualmente esas facturas antes de habilitar el índice único correspondiente; la protección concurrente sigue operando mediante `pg_advisory_xact_lock` en `fn_create_invoice_with_items` y `fn_attach_invoice_document`.
 
 ## 2. Edge Functions modificadas
 
 Desplegar después de aplicar las migraciones SQL:
-- `supabase/functions/drive-proxy` (incluye módulo compartido `supabase/functions/_shared/driveClient.ts`)
+- `supabase/functions/drive-proxy` (incluye módulo compartido `supabase/functions/_shared/driveClient.ts`: limpieza en cascada de carpetas padre vacías de abajo hacia arriba tras borrar archivos/hojas, conservación estricta de carpetas principales y compartidas, y soporte para respaldos comprimidos `.json.gz`).
 - `supabase/functions/admin-users`
-- `supabase/functions/backup-export` (incluye tablas `product_code_index`, `catalog_batch_idempotency`, `drive_folder_write_leases`, `invoice_duplicate_audit_notes` y `operation_ids`, paginación determinista por llave primaria y omisión de `fcm_token`)
+- `supabase/functions/backup-export` (exporta todas las tablas operativas incluyendo `device_sync_heartbeats`, `product_code_index`, `catalog_batch_idempotency`, `drive_folder_write_leases`, `invoice_duplicate_audit_notes` y `operation_ids`, con compresión `gzip` determinista `.json.gz` y paginación por llave primaria omitiendo `fcm_token`).
 
 ## 3. Variables de entorno requeridas en Supabase Secrets
 
@@ -59,9 +67,10 @@ Nunca incluir `SUPABASE_SERVICE_ROLE_KEY` ni credenciales OAuth de Google Drive 
 ## 4. Orden recomendado de despliegue (requiere autorización del Administrador)
 
 1. Generar un respaldo preventivo en producción con `backup-export` antes de aplicar cambios.
-2. Probar las migraciones `202612220003`..`202612240001` (o las pendientes a partir de la última aplicada en remoto, verificando `supabase_migrations.schema_migrations`) en un proyecto/rama de pruebas aislado (`supabase db reset` o instancia staging).
-3. Ejecutar verificación de políticas y RPCs reales contra la instancia aislada usando `scripts/verify_backend.mjs` y pruebas de roles (`anon`, pendiente, suspendido, `EMPLOYEE`, `SUPERVISOR`, `ADMIN`, otra organización).
-4. Con autorización del administrador, aplicar las migraciones pendientes en orden secuencial exacto (`202612220003` -> `202612220004` -> `202612230001` -> `202612230002` -> `202612230003` -> `202612230004` -> `202612230005` -> `202612240001`) al proyecto Supabase productivo.
+2. Verificar en `supabase_migrations.schema_migrations` qué migraciones faltan y probar la secuencia completa (`202612220003`..`202612250001`) en un proyecto/rama de pruebas aislado (`supabase db reset` o instancia staging).
+3. Ejecutar verificación SQL transaccional (`supabase/tests/audit_verification.sql`, envuelta en `BEGIN; ... ROLLBACK;`) y verificación HTTP/RLS (`scripts/verify_backend.mjs`) contra la instancia aislada usando distintos roles (`anon`, pendiente, suspendido, `EMPLOYEE`, `SUPERVISOR`, `ADMIN`, otra organización).
+4. Con autorización del administrador, aplicar las **9 migraciones pendientes en orden secuencial exacto** al proyecto Supabase productivo:
+   `202612220003` -> `202612220004` -> `202612230001` -> `202612230002` -> `202612230003` -> `202612230004` -> `202612230005` -> `202612240001` -> `202612250001`
 5. Desplegar las Edge Functions en este orden:
    - `supabase functions deploy drive-proxy`
    - `supabase functions deploy admin-users`
@@ -70,28 +79,31 @@ Nunca incluir `SUPABASE_SERVICE_ROLE_KEY` ni credenciales OAuth de Google Drive 
 
 ## 5. Pruebas previas y verificación posterior
 
-- **Pruebas locales / estáticas**: `node --test scripts/backend_verification.test.mjs` y `./gradlew :app:testDebugUnitTest`.
+- **Pruebas locales / estáticas**: `node --test scripts/backend_verification.test.mjs`, `node scripts/verify_backend.mjs` y `./gradlew :app:testDebugUnitTest`.
+- **Verificación SQL transaccional en staging**: Ejecutar `psql "$STAGING_DB_URL" -v ON_ERROR_STOP=1 -f supabase/tests/audit_verification.sql` (usa `BEGIN; ... ROLLBACK;` sobre registros sintéticos sin alterar el catálogo productivo).
 - **Verificación HTTP / RLS contra entorno aislado**: Configurar `SUPABASE_URL`, `SUPABASE_ANON_KEY` y tokens JWT de prueba en entorno staging (nunca ejecutar pruebas destructivas sobre producción) y correr `node scripts/verify_backend.mjs`.
 - **Consultas SQL de verificación post-despliegue** (solo lectura sobre remoto):
+  - Verificar historial de migraciones aplicadas y capacidades activas del backend (`schema_version = 202612250001`):
+    `SELECT version FROM supabase_migrations.schema_migrations ORDER BY version;`
+    `SELECT public.fn_get_backend_capabilities();`
   - Verificar integridad intacta del catálogo (`~16,074` productos):
     `SELECT COUNT(*) AS total_products, COUNT(*) FILTER (WHERE active) AS active_products FROM public.products;`
   - Confirmar que ninguna función propia en `public` mantiene `EXECUTE` para `PUBLIC` o `anon`:
     `SELECT p.proname, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace LEFT JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e' WHERE n.nspname = 'public' AND p.prokind = 'f' AND d.objid IS NULL AND (has_function_privilege('anon', p.oid, 'EXECUTE') OR has_function_privilege('PUBLIC', p.oid, 'EXECUTE'));`
-  - Confirmar firma única de 13 parámetros en `fn_upsert_products_batch_v2` y columnas de idempotencia en `operation_ids` e `inventory_import_batches`:
-    `SELECT oid::regprocedure FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = 'fn_upsert_products_batch_v2';`
-    `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'operation_ids' AND column_name IN ('organization_id', 'item_id', 'payload_sha256')) OR (table_name = 'inventory_import_batches' AND column_name = 'import_session_id'));`
+  - Confirmar firma única de 13 parámetros en `fn_upsert_products_batch_v2`, existencia de `fn_finalize_item_shortage` y tabla `device_sync_heartbeats`:
+    `SELECT oid::regprocedure FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname IN ('fn_upsert_products_batch_v2', 'fn_finalize_item_shortage', 'fn_get_backend_capabilities', 'fn_report_device_sync_status');`
+    `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'operation_ids' AND column_name IN ('organization_id', 'item_id', 'payload_sha256')) OR (table_name = 'inventory_import_batches' AND column_name = 'import_session_id') OR (table_name = 'catalog_batch_idempotency' AND column_name = 'server_content_sha256'));`
 - **Revisión operativa post-despliegue**:
-  - Confirmar en logs de Supabase que no hay errores `42501`/`42P13`/`42702` al abrir recepciones, escanear, subir evidencias o ejecutar respaldos.
-  - Verificar que `backup-export` genera un manifiesto nuevo con `sha256_hash`, fecha y tamaño visible en *Cuenta → Sistema*.
+  - Confirmar en logs de Supabase que no hay errores `42501`/`42P13`/`42702` al abrir recepciones, confirmar faltantes definitivos, escanear, subir evidencias o ejecutar respaldos.
+  - Verificar que `backup-export` genera un manifiesto nuevo con `sha256_hash`, archivo `.json.gz`, fecha y tamaño visible en *Cuenta → Sistema*.
 
 ## 6. Plan de recuperación y prueba de restauración (solo entorno aislado)
 
 1. **Nunca restaurar un respaldo sobre la base de datos de producción durante pruebas.**
-2. Descargar el archivo JSON de respaldo desde Google Drive (`MATHERRAM/Respaldos/`) usando credenciales de administrador y calcular su `sha256`:
-   - Comparar el hash obtenido contra `backup_manifests.sha256_hash`. Si difiere, descartar el archivo por corrupción.
-3. En una instancia Postgres/Supabase de pruebas limpia (esquema con migraciones al día):
+2. Descargar el archivo de respaldo (`.json.gz` o `.json`) desde Google Drive (`MATHERRAM/Respaldos/`) usando credenciales de administrador, descomprimir si aplica (`gunzip`) y validar el hash SHA-256 contra `backup_manifests.sha256_hash`. Si difiere, descartar el archivo por corrupción.
+3. En una instancia Postgres/Supabase de pruebas limpia (esquema con migraciones `202612190001`..`202612250001` aplicadas):
    - Deshabilitar temporalmente triggers de auditoría solo si se importan IDs históricos en el entorno aislado.
-   - Insertar en orden referencial: `organizations` -> `warehouses` -> `users` -> `operational_settings` -> `catalog_versions` -> `products` -> `product_code_index` -> `supplier_mappings` -> `supplier_parsing_rules` -> `barcode_mappings` -> `drive_folders_cache` -> `drive_files` -> `drive_folder_write_leases` -> `invoices` -> `invoice_documents` -> `invoice_items` -> `invoice_duplicate_audit_notes` -> `reception_participants` -> `reception_movements` -> `reception_allocations` -> `physical_lot_reservations` -> `evidence_photos` -> `incidents` -> `tasks` -> `task_assignments` -> `task_evidences` -> `task_events` -> `announcements` -> `announcement_targets` -> `announcement_reads` -> `operation_ids` -> `catalog_batch_idempotency` -> `deleted_entity_tombstones` -> `audit_logs` -> `backup_manifests`.
+   - Insertar en orden referencial: `organizations` -> `warehouses` -> `users` -> `operational_settings` -> `catalog_versions` -> `products` -> `product_code_index` -> `supplier_mappings` -> `supplier_parsing_rules` -> `barcode_mappings` -> `drive_folders_cache` -> `drive_files` -> `drive_folder_write_leases` -> `invoices` -> `invoice_documents` -> `invoice_items` -> `invoice_duplicate_audit_notes` -> `reception_participants` -> `reception_movements` -> `reception_allocations` -> `physical_lot_reservations` -> `evidence_photos` -> `incidents` -> `tasks` -> `task_assignments` -> `task_evidences` -> `task_events` -> `announcements` -> `announcement_targets` -> `announcement_reads` -> `operation_ids` -> `catalog_batch_idempotency` -> `device_sync_heartbeats` -> `deleted_entity_tombstones` -> `audit_logs` -> `backup_manifests`.
    - Validar conteos por tabla comparando contra `row_counts` del respaldo y verificar integridad de `invoices`, `products` (~16,074 registros) y referencias `drive_files`.
 4. Si una migración nueva presentara fallos funcionales tras desplegar en producción: revertir temporalmente la versión de app cliente afectada o publicar una **migración correctiva hacia adelante (`forward-only`)**. **Nunca** ejecutar `DROP TABLE`, `TRUNCATE public.products` ni editar migraciones históricas ya aplicadas.
 

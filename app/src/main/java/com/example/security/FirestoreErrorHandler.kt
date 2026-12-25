@@ -1,6 +1,7 @@
 package com.example.security
 
 import android.util.Log
+import com.example.data.remote.SupabaseErrorCategory
 import com.example.data.remote.SupabaseException
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -133,6 +134,29 @@ fun toUserFacingErrorMessage(error: Throwable, fallback: String): String {
         .filterIsInstance<SupabaseException>()
         .firstOrNull()
     if (supabaseError != null) {
+        val raw = supabaseError.message
+        val code = supabaseError.errorCode.orEmpty()
+        if (supabaseError.category == SupabaseErrorCategory.BACKEND_CAPABILITY_MISSING ||
+            code == "BACKEND_CAPABILITY_MISSING" ||
+            raw.contains("BACKEND_CAPABILITY_MISSING", ignoreCase = true)
+        ) {
+            return "El servidor aún requiere aplicar las migraciones pendientes para ejecutar esta operación de forma segura."
+        }
+        if (code == "SESSION_LOCK_CONFLICT" || raw.contains("SESSION_LOCK_CONFLICT", ignoreCase = true)) {
+            return "La partida está reservada en otra sesión o por otro empleado. Libera la reserva o resuelve el conflicto antes de reintentar."
+        }
+        if (code == "IDEMPOTENCY_CONFLICT" || raw.contains("IDEMPOTENCY_CONFLICT", ignoreCase = true)) {
+            return "Esta operación ya fue registrada con parámetros distintos. Revisa el historial del producto antes de volver a enviarla."
+        }
+        if (code == "INCOMPATIBLE_ASSOCIATION_BLOCKED" || raw.contains("INCOMPATIBLE_ASSOCIATION_BLOCKED", ignoreCase = true)) {
+            return "No es posible continuar con productos incompatibles o sin asociar en la factura."
+        }
+        if (code == "EVIDENCE_DRIVE_FILE_REQUIRED" || raw.contains("EVIDENCE_DRIVE_FILE_REQUIRED", ignoreCase = true)) {
+            return "Falta el comprobante real en Google Drive para vincular la evidencia o documento."
+        }
+        if (code == "MULTI_DEVICE_SYNC_PENDING" || raw.contains("MULTI_DEVICE_SYNC_PENDING", ignoreCase = true)) {
+            return "Otro dispositivo activo aún tiene movimientos pendientes por sincronizar en esta factura."
+        }
         if (supabaseError.isServerPaused) {
             return "El servicio estuvo en reposo unos segundos. Intenta nuevamente en un momento."
         }
@@ -143,7 +167,7 @@ fun toUserFacingErrorMessage(error: Throwable, fallback: String): String {
             return "Tu sesión venció. Inicia sesión de nuevo para continuar."
         }
         if (supabaseError.isSchemaMissing) {
-            return "El servicio está actualizando su información. Por ahora puedes seguir trabajando con lo guardado en este equipo."
+            return "El servidor requiere actualizar su esquema de base de datos para completar esta operación de forma segura."
         }
         return sanitizeTechnicalErrorText(supabaseError.message, fallback)
     }

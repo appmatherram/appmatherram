@@ -2943,3 +2943,119 @@ test("Migration 202612240001, backup-export keyset pagination, and Android clien
   assert.ok(!catalogScreenKt.includes("ID: ${product.internalProductId}"));
   assert.ok(!accountScreenKt.includes("Abrir Firebase"));
 });
+
+test("Migration 202612250001, Edge Functions, Android repos, UI screens, and deployment docs satisfy all 12 workstreams of the second corrective audit", () => {
+  const mig0020 = fs.readFileSync("supabase/migrations/202612250001_second_audit_hardening.sql", "utf8");
+  const auditSql = fs.readFileSync("supabase/tests/audit_verification.sql", "utf8");
+  const deployDoc = fs.readFileSync("docs/DEPLOYMENT_AND_RECOVERY.md", "utf8");
+  const driveClientTs = fs.readFileSync("supabase/functions/_shared/driveClient.ts", "utf8");
+  const backupTs = fs.readFileSync("supabase/functions/backup-export/index.ts", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+
+  const modelsKt = fs.readFileSync("app/src/main/java/com/example/domain/model/Models.kt", "utf8");
+  const syncModelsKt = fs.readFileSync("app/src/main/java/com/example/data/sync/SyncOperationModels.kt", "utf8");
+  const httpKt = fs.readFileSync("app/src/main/java/com/example/data/remote/SupabaseHttpClient.kt", "utf8");
+  const cacheKt = fs.readFileSync("app/src/main/java/com/example/data/local/CatalogLocalCache.kt", "utf8");
+  const receptionRepoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/ReceptionRepository.kt", "utf8");
+  const catalogRepoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/ProductCatalogRepository.kt", "utf8");
+  const opsRepoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/ReceptionOperationsRepository.kt", "utf8");
+  const userRepoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/UserRepository.kt", "utf8");
+  const workerKt = fs.readFileSync("app/src/main/java/com/example/data/sync/OfflineSyncWorker.kt", "utf8");
+  const vmKt = fs.readFileSync("app/src/main/java/com/example/ui/viewmodel/MainViewModel.kt", "utf8");
+  const countScreenKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/CountCaptureScreen.kt", "utf8");
+  const detailScreenKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/InvoiceDetailScreen.kt", "utf8");
+  const closureScreenKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/ReceptionClosureScreen.kt", "utf8");
+  const pdfScreenKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/PdfImportScreen.kt", "utf8");
+  const teamScreenKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/AccountTeamScreen.kt", "utf8");
+
+  // 1. Catalog untouched
+  assert.ok(!/\b(TRUNCATE|DROP TABLE|DELETE FROM)\s+public\.products\b/i.test(mig0020));
+  assert.ok(mig0020.includes("NOTIFY pgrst, 'reload schema';"));
+
+  // 2. Definitive shortage transactional flow
+  assert.ok(mig0020.includes("CREATE OR REPLACE FUNCTION public.fn_finalize_item_shortage("));
+  assert.ok(mig0020.includes("'DEFINITIVE_SHORTAGE_CONFIRMATION'"));
+  assert.ok(mig0020.includes("p_mark_complete BOOLEAN DEFAULT FALSE"));
+
+  // 3. Strict Drive evidence validation (no NULL coercion / no historical hijacking)
+  const movBody = extractFunctionBody(mig0020, "fn_record_reception_movement_v2");
+  assert.ok(movBody.includes("EVIDENCE_DRIVE_FILE_REQUIRED"));
+  assert.ok(movBody.includes("EVIDENCE_ROW_CONFLICT"));
+  assert.ok(!movBody.includes("v_ev_drive_row_id := NULL;"));
+
+  // 4. Canonical 6 association states + INCOMPATIBLE blocking
+  assert.ok(mig0020.includes("CHECK (association_status IN ('PENDING', 'AUTO_MATCHED', 'MANUAL_MATCHED', 'DOUBTFUL_MATCH', 'INCOMPATIBLE', 'NON_INVENTORY'))"));
+  const assocBody = extractFunctionBody(mig0020, "fn_update_invoice_item_association");
+  assert.ok(assocBody.includes("INCOMPATIBLE_ASSOCIATION_BLOCKED"));
+  assert.ok(modelsKt.includes("enum class ProductAssociationStatus"));
+  assert.ok(modelsKt.includes('"INCOMPATIBLE_BLOCKED", "INCOMPATIBLE_OVERRIDDEN" -> INCOMPATIBLE'));
+  assert.ok(!modelsKt.includes("INCOMPATIBLE_OVERRIDDEN("));
+  assert.ok(pdfScreenKt.includes("canOpenReceptionNow"));
+  assert.ok(pdfScreenKt.includes("pdf_association_gate_banner"));
+  assert.ok(vmKt.includes("Producto incompatible con la factura"));
+  assert.ok(vmKt.includes("resuélvelas o exclúyelas antes de abrir recepción"));
+
+  // 5. Full idempotency across movements, shortage, invoice create, document attach, corrections
+  assert.ok(mig0020.includes("CREATE OR REPLACE FUNCTION public.fn_create_invoice_with_items("));
+  assert.ok(mig0020.includes("p_operation_id TEXT DEFAULT NULL"));
+  assert.ok(mig0020.includes("CREATE OR REPLACE FUNCTION public.fn_attach_invoice_document("));
+  assert.ok(mig0020.includes("CREATE OR REPLACE FUNCTION public.fn_approve_correction_v2("));
+
+  // 6. Capabilities, heartbeats, zero REST write fallbacks, offline CONFLICT queue
+  assert.ok(mig0020.includes("CREATE TABLE IF NOT EXISTS public.device_sync_heartbeats"));
+  assert.ok(mig0020.includes("CREATE OR REPLACE FUNCTION public.fn_get_backend_capabilities()"));
+  assert.ok(mig0020.includes("CREATE OR REPLACE FUNCTION public.fn_report_device_sync_status("));
+  const closeBody = extractFunctionBody(mig0020, "fn_close_reception");
+  assert.ok(closeBody.includes("MULTI_DEVICE_SYNC_PENDING"));
+
+  assert.ok(httpKt.includes("fetchBackendCapabilities"));
+  assert.ok(httpKt.includes("reportDeviceSyncStatus"));
+  assert.ok(syncModelsKt.includes("CONFLICT"));
+  assert.ok(syncModelsKt.includes("FINALIZE_SHORTAGE"));
+  assert.ok(cacheKt.includes("markPendingSyncConflict"));
+  assert.ok(cacheKt.includes("requeueConflictSyncOp"));
+  assert.ok(cacheKt.includes("discardConflictSyncOp"));
+
+  // Zero REST table write bypass fallbacks or v1 catalog/reception fallbacks in repositories
+  for (const [name, code] of [
+    ["ReceptionRepository", receptionRepoKt],
+    ["ProductCatalogRepository", catalogRepoKt],
+    ["ReceptionOperationsRepository", opsRepoKt],
+    ["UserRepository", userRepoKt],
+  ]) {
+    assert.ok(!code.includes("restUpsert("), `${name} must not fall back to direct REST upsert`);
+    assert.ok(!code.includes("restPatch("), `${name} must not fall back to direct REST patch`);
+  }
+  assert.ok(!catalogRepoKt.includes("fn_upsert_products_batch("), "ProductCatalogRepository must only invoke fn_upsert_products_batch_v2");
+  assert.ok(catalogRepoKt.includes("persisted_products"));
+
+  // 7. Dual PDF+XML duplicate check & advisory lock
+  assert.ok(mig0020.includes("p_xml_sha256 TEXT DEFAULT NULL"));
+  const dupBody = extractFunctionBody(mig0020, "fn_check_invoice_duplicate");
+  assert.ok(dupBody.includes("v_xml_sha") && dupBody.includes("'XML_SHA256'"));
+  const attachBody = extractFunctionBody(mig0020, "fn_attach_invoice_document");
+  assert.ok(attachBody.includes("pg_advisory_xact_lock(hashtext(v_actor.organization_id || '|sha|' || v_clean_sha))"));
+
+  // 8. Drive bottom-up parent cleanup + gzipped backup export
+  assert.ok(driveClientTs.includes("parentIdsChain"));
+  assert.ok(proxyTs.includes("justEmptiedParentIds"));
+  assert.ok(proxyTs.includes("application/gzip"));
+  assert.ok(backupTs.includes("CompressionStream"));
+  assert.ok(backupTs.includes('"device_sync_heartbeats"'));
+
+  // 9. UI visual differentiation & controls
+  assert.ok(countScreenKt.includes("Recepción parcial"));
+  assert.ok(countScreenKt.includes("Faltante definitivo"));
+  assert.ok(countScreenKt.includes("Confirmar faltante definitivo al guardar"));
+  assert.ok(detailScreenKt.includes("Confirmar faltante definitivo"));
+  assert.ok(closureScreenKt.includes("conflictSyncOpsForActiveInvoice"));
+  assert.ok(teamScreenKt.includes("admin_backend_capability_warning"));
+  assert.ok(teamScreenKt.includes("requeue_conflict_"));
+
+  // 10. Deployment docs & transactional SQL test suite
+  assert.ok(deployDoc.includes("202612250001_second_audit_hardening.sql"));
+  assert.ok(deployDoc.includes("202612220003` -> `202612220004` -> `202612230001` -> `202612230002` -> `202612230003` -> `202612230004` -> `202612230005` -> `202612240001` -> `202612250001"));
+  assert.ok(auditSql.includes("BEGIN;") && auditSql.includes("ROLLBACK;"));
+  assert.ok(auditSql.includes("fn_finalize_item_shortage"));
+});
+

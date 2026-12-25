@@ -45,11 +45,23 @@ class OfflineSyncWorker(
 
         val driveClient = GoogleDriveEdgeClient(httpClient)
         val nowMs = System.currentTimeMillis()
+        val deviceSessionId = runCatching { LocalPreferencesStore(applicationContext).getOrCreateDeviceSessionId() }
+            .getOrDefault("dev_${session.userId}")
         val pendingOps = cache.getPendingSyncOps(
             limit = 40,
             ownerUid = session.userId,
             organizationId = MATHERRAM_ORG_ID,
         )
+        runCatching {
+            val allActive = pendingOps.filter { it.status != SyncOpStatus.CONFLICT }
+            val allConflicts = cache.getConflictSyncOps(session.userId)
+            httpClient.reportDeviceSyncStatus(
+                sessionId = deviceSessionId,
+                pendingOpsCount = allActive.size,
+                conflictOpsCount = allConflicts.size,
+                pendingInvoiceIds = (allActive + allConflicts).map { it.invoiceId }.filter { it.isNotBlank() }.distinct(),
+            )
+        }
         if (pendingOps.isEmpty()) {
             return Result.success()
         }
@@ -67,8 +79,8 @@ class OfflineSyncWorker(
                 continue
             }
 
-            if (!op.failureReasonCode.isNullOrBlank()) {
-                // Operación ya en cuarentena permanente; nunca reintentar ciegamente ni bloquear otras colas.
+            if (op.status == SyncOpStatus.CONFLICT || !op.failureReasonCode.isNullOrBlank()) {
+                // Operación en conflicto o cuarentena permanente; preserva borradores/fotos hasta resolución explícita.
                 continue
             }
 
@@ -156,34 +168,7 @@ class OfflineSyncWorker(
                                 put("p_sha256_hash", uploadRes.sha256)
                                 put("p_compressed_bytes", uploadRes.byteSize)
                             }
-                            try {
-                                httpClient.rpc(
-                                    "fn_attach_reception_evidence_photo",
-                                    attachParams,
-                                    suppressMissingSchemaErrorLog = true,
-                                )
-                            } catch (attachErr: SupabaseException) {
-                                if (!attachErr.isSchemaMissing) throw attachErr
-                                val legacyPhotoRow = JSONObject().apply {
-                                    put("id", photoId)
-                                    put("photo_id", photoId)
-                                    put("invoice_id", op.invoiceId)
-                                    put("item_id", op.itemId)
-                                    put("movement_id", movementOpId)
-                                    put("product_code", payload.optString("productCode", ""))
-                                    put("warehouse_id", warehouseId)
-                                    put("stored_quantity", storedQuantity)
-                                    put("employee_uid", session.userId)
-                                    put("employee_name", payload.optString("employeeName", "").ifBlank { session.email.substringBefore("@") })
-                                    put("storage_path", uploadRes.storagePath)
-                                    if (uploadRes.fileId.isNotBlank()) put("drive_file_id", uploadRes.fileId)
-                                    if (uploadRes.sha256.isNotBlank()) put("sha256_hash", uploadRes.sha256)
-                                    put("compressed_bytes", uploadRes.byteSize)
-                                    put("status", "CONFIRMED")
-                                    put("organization_id", MATHERRAM_ORG_ID)
-                                }
-                                httpClient.restUpsert("evidence_photos", legacyPhotoRow.toString(), onConflict = "id")
-                            }
+                            httpClient.rpc("fn_attach_reception_evidence_photo", attachParams)
                         }
                         cache.markPendingSyncSuccess(op.operationId)
                         EvidencePhotoManager.cleanupLocalPath(localPath)
@@ -199,31 +184,19 @@ class OfflineSyncWorker(
                         }
                         val existingSessionId = payload.optString("p_session_id", "").trim()
                         if (existingSessionId.isBlank() || existingSessionId.equals("null", ignoreCase = true)) {
-                            val deviceSessionId = LocalPreferencesStore(applicationContext).getOrCreateDeviceSessionId()
                             payload.put("p_session_id", deviceSessionId)
                         }
-                        try {
-                            httpClient.rpc(
-                                "fn_record_reception_movement_v2",
-                                payload,
-                                suppressMissingSchemaErrorLog = true,
-                            )
-                        } catch (rpcErr: SupabaseException) {
-                            if (!rpcErr.isSchemaMissing) throw rpcErr
-                            val embeddedPhotos = payload.optJSONArray("p_evidence_photos_payload")
-                            val legacyPayload = JSONObject(payload.toString()).apply {
-                                remove("p_session_id")
-                                remove("p_evidence_photos_payload")
-                            }
-                            httpClient.rpc("fn_record_reception_movement", legacyPayload)
-                            if (embeddedPhotos != null && embeddedPhotos.length() > 0) {
-                                try {
-                                    httpClient.restUpsert("evidence_photos", embeddedPhotos.toString(), onConflict = "id")
-                                } catch (photoErr: SupabaseException) {
-                                    if (!photoErr.isSchemaMissing) throw photoErr
-                                }
-                            }
+                        httpClient.rpc("fn_record_reception_movement_v2", payload)
+                        cache.markPendingSyncSuccess(op.operationId)
+                    }
+
+                    SyncOpType.FINALIZE_SHORTAGE -> {
+                        val payload = JSONObject(op.payloadJson)
+                        val existingSessionId = payload.optString("p_session_id", "").trim()
+                        if (existingSessionId.isBlank() || existingSessionId.equals("null", ignoreCase = true)) {
+                            payload.put("p_session_id", deviceSessionId)
                         }
+                        httpClient.rpc("fn_finalize_item_shortage", payload)
                         cache.markPendingSyncSuccess(op.operationId)
                     }
 
@@ -412,20 +385,30 @@ class OfflineSyncWorker(
                     }
                     cache.markPendingSyncSuccess(op.operationId)
                 } else if (isPermanentClientError) {
-                    val structuredReasonCode = when {
+                    val structuredReasonCode = e.errorCode ?: when {
                         e.message.contains("SESSION_LOCK_CONFLICT", ignoreCase = true) -> "SESSION_LOCK_CONFLICT"
                         e.message.contains("IDEMPOTENCY_CONFLICT", ignoreCase = true) -> "IDEMPOTENCY_CONFLICT"
+                        e.message.contains("INCOMPATIBLE_ASSOCIATION_BLOCKED", ignoreCase = true) -> "INCOMPATIBLE_ASSOCIATION_BLOCKED"
+                        e.message.contains("EVIDENCE_DRIVE_FILE_REQUIRED", ignoreCase = true) -> "EVIDENCE_DRIVE_FILE_REQUIRED"
                         e.message.contains("DUPLICATE_INVOICE", ignoreCase = true) -> "DUPLICATE_INVOICE"
                         e.message.contains("TOMBSTONE_DELETED", ignoreCase = true) -> "TOMBSTONE_DELETED"
                         e.message.contains("EVIDENCE_PHOTO_REQUIRED", ignoreCase = true) -> "EVIDENCE_PHOTO_REQUIRED"
                         else -> "HTTP_${e.httpStatus}"
                     }
-                    cache.markPendingSyncPermanentFailure(
-                        operationId = op.operationId,
-                        category = e.category.name,
-                        reasonCode = structuredReasonCode,
-                        error = e.message,
-                    )
+                    if (structuredReasonCode == "SESSION_LOCK_CONFLICT" || structuredReasonCode == "IDEMPOTENCY_CONFLICT") {
+                        cache.markPendingSyncConflict(
+                            operationId = op.operationId,
+                            reasonCode = structuredReasonCode,
+                            error = e.message,
+                        )
+                    } else {
+                        cache.markPendingSyncPermanentFailure(
+                            operationId = op.operationId,
+                            category = e.category.name,
+                            reasonCode = structuredReasonCode,
+                            error = e.message,
+                        )
+                    }
                 } else {
                     val backoffMs = computeBackoffMs(op.retryCount)
                     cache.markPendingSyncRetry(op.operationId, e.message, System.currentTimeMillis() + backoffMs)
@@ -440,6 +423,19 @@ class OfflineSyncWorker(
                 cache.markPendingSyncRetry(op.operationId, e.message ?: "Error de red", System.currentTimeMillis() + backoffMs)
                 shouldRetry = true
             }
+        }
+
+        runCatching {
+            val remaining = cache.getPendingSyncOps(limit = 40, ownerUid = session.userId, organizationId = MATHERRAM_ORG_ID)
+            val activeRemaining = remaining.filter { it.status != SyncOpStatus.CONFLICT }
+            val conflictsRemaining = cache.getConflictSyncOps(session.userId)
+            httpClient.reportDeviceSyncStatus(
+                sessionId = deviceSessionId,
+                pendingOpsCount = activeRemaining.size,
+                conflictOpsCount = conflictsRemaining.size,
+                pendingInvoiceIds = (activeRemaining + conflictsRemaining).map { it.invoiceId }.filter { it.isNotBlank() }.distinct(),
+                lastError = conflictsRemaining.firstOrNull()?.lastError,
+            )
         }
 
         return if (shouldRetry) Result.retry() else Result.success()

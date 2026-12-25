@@ -117,6 +117,8 @@ fun AccountTeamScreen(
     val isBackingUpToDrive by viewModel.isBackingUpToDrive.collectAsStateWithLifecycle()
     val isPruningStorage by viewModel.isPruningStorage.collectAsStateWithLifecycle()
     val pendingSyncOpsCount by viewModel.pendingSyncOpsCount.collectAsStateWithLifecycle()
+    val conflictSyncOps by viewModel.conflictSyncOps.collectAsStateWithLifecycle()
+    val backendCapabilities by viewModel.backendCapabilities.collectAsStateWithLifecycle()
     val pendingDeletionOps by viewModel.pendingDeletionOps.collectAsStateWithLifecycle()
     val serverPendingDriveDeletions by viewModel.serverPendingDriveDeletions.collectAsStateWithLifecycle()
     val isRetryingDeletions by viewModel.isRetryingDeletions.collectAsStateWithLifecycle()
@@ -819,6 +821,73 @@ fun AccountTeamScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (pendingSyncOpsCount > 0) ext.statusReview else ext.textSecondary,
                             )
+                            if (backendCapabilities != null && backendCapabilities?.isAudit20261225Ready == false) {
+                                Text(
+                                    text = "Compatibilidad servidor: falta aplicar la migración 202612250001 en Supabase.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.statusIncident,
+                                    modifier = Modifier.testTag("admin_backend_capability_warning"),
+                                )
+                            }
+                            if (conflictSyncOps.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(ext.statusIncidentSurface)
+                                        .border(1.dp, ext.statusIncident, MaterialTheme.shapes.small)
+                                        .padding(MatherramSpacing.sm),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = "Operaciones offline en conflicto (${conflictSyncOps.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = ext.statusIncident,
+                                        modifier = Modifier.testTag("admin_conflict_ops_header"),
+                                    )
+                                    conflictSyncOps.forEach { op ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(MaterialTheme.shapes.extraSmall)
+                                                .background(MaterialTheme.colorScheme.surface)
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = "${op.opType.name} · Folio/ID ${op.invoiceId.ifBlank { op.operationId }}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            if (!op.lastError.isNullOrBlank()) {
+                                                Text(
+                                                    text = sanitizeTechnicalErrorText(op.lastError, "Conflicto detectado en el servidor."),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = ext.textSecondary,
+                                                )
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                TextButton(
+                                                    onClick = { viewModel.requeueConflictOp(op.operationId) },
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("requeue_conflict_${op.operationId}"),
+                                                ) {
+                                                    Text("Reencolar", color = ext.brandRedText)
+                                                }
+                                                TextButton(
+                                                    onClick = { viewModel.discardConflictOp(op.operationId) },
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("discard_conflict_${op.operationId}"),
+                                                ) {
+                                                    Text("Descartar", color = ext.statusIncident)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             val totalPendingDeletions = pendingDeletionOps.size + serverPendingDriveDeletions.size
                             if (totalPendingDeletions > 0 || !lastDeletionError.isNullOrBlank()) {
                                 Text(

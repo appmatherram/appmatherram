@@ -22,6 +22,7 @@ fun evaluateStorageThreshold(usedBytes: Long, limitBytes: Long): StorageAlertThr
 
 enum class SyncOpType {
     RECORD_MOVEMENT,
+    FINALIZE_SHORTAGE,
     UPLOAD_EVIDENCE_PHOTO,
     DELETE_UNSTARTED_INVOICE,
     DELETE_RECEPTION,
@@ -48,6 +49,7 @@ enum class SyncOpType {
 enum class SyncOpStatus {
     PENDING,
     IN_FLIGHT,
+    CONFLICT,
     FAILED,
 }
 

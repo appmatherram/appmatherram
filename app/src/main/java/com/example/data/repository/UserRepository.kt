@@ -662,42 +662,11 @@ class UserRepository(
     suspend fun markNotificationRead(notificationId: String): Result<Unit> {
         if (useSupabase) {
             return runCatching {
-                val uid = requireUserId()
-                try {
-                    supabaseHttp.rpc(
-                        "fn_mark_notification_read",
-                        JSONObject().put("p_notification_id", notificationId),
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    val arr = supabaseHttp.restGet(
-                        "notifications",
-                        mapOf("id" to "eq.$notificationId", "select" to "id,read_by_uids", "limit" to "1"),
-                    )
-                    if (arr.length() > 0) {
-                        val existing = arr.getJSONObject(0).optJSONArray("read_by_uids")
-                        val nextUids = JSONArray()
-                        var already = false
-                        if (existing != null) {
-                            for (i in 0 until existing.length()) {
-                                val entry = existing.optString(i, "")
-                                if (entry.isNotBlank()) {
-                                    nextUids.put(entry)
-                                    if (entry == uid) already = true
-                                }
-                            }
-                        }
-                        if (!already) {
-                            nextUids.put(uid)
-                            supabaseHttp.restPatch(
-                                "notifications",
-                                mapOf("id" to "eq.$notificationId"),
-                                JSONObject().put("read_by_uids", nextUids).toString(),
-                            )
-                        }
-                    }
-                }
+                requireUserId()
+                supabaseHttp.rpc(
+                    "fn_mark_notification_read",
+                    JSONObject().put("p_notification_id", notificationId),
+                )
                 notificationsRefreshTrigger.value += 1L
             }
         }
@@ -1264,23 +1233,13 @@ class UserRepository(
     suspend fun updateOwnDisplayName(displayName: String): Result<Unit> {
         if (useSupabase) {
             return runCatching {
-                val uid = requireUserId()
+                requireUserId()
                 val trimmed = displayName.trim()
                 require(trimmed.length in 2..120) { "El nombre debe tener entre 2 y 120 caracteres." }
-                try {
-                    supabaseHttp.rpc(
-                        "fn_update_own_profile",
-                        JSONObject().put("p_display_name", trimmed),
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    supabaseHttp.restPatch(
-                        "users",
-                        mapOf("id" to "eq.$uid"),
-                        JSONObject().put("display_name", trimmed).toString(),
-                    )
-                }
+                supabaseHttp.rpc(
+                    "fn_update_own_profile",
+                    JSONObject().put("p_display_name", trimmed),
+                )
                 profileRefreshTrigger.value += 1L
                 Unit
             }
@@ -1308,21 +1267,8 @@ class UserRepository(
     suspend fun clearOwnMustChangePassword(): Result<Unit> {
         if (useSupabase) {
             return runCatching {
-                val uid = requireUserId()
-                try {
-                    supabaseHttp.rpc(
-                        "fn_complete_password_change",
-                        JSONObject(),
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    supabaseHttp.restPatch(
-                        "users",
-                        mapOf("id" to "eq.$uid"),
-                        JSONObject().put("must_change_password", false).toString(),
-                    )
-                }
+                requireUserId()
+                supabaseHttp.rpc("fn_complete_password_change", JSONObject())
                 profileRefreshTrigger.value += 1L
                 Unit
             }
@@ -1352,36 +1298,19 @@ class UserRepository(
     ): Result<Unit> {
         if (useSupabase) {
             return runCatching {
-                val uid = requireUserId()
+                requireUserId()
                 require(actor.isOperational && actor.roleEnum.canManageSettings()) {
                     "Solo un administrador activo puede modificar la configuración."
                 }
                 require(lockDurationSeconds in 60L..1800L) { "La vigencia de reserva debe estar entre 60 y 1800 segundos." }
-                try {
-                    supabaseHttp.rpc(
-                        "fn_update_operational_settings",
-                        JSONObject().apply {
-                            put("p_lock_duration_seconds", lockDurationSeconds)
-                            put("p_require_photo_on_incident", requirePhotoOnIncident)
-                            put("p_allow_admin_duplicate_override", allowAdminDuplicateOverride)
-                        },
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    supabaseHttp.restUpsert(
-                        "operational_settings",
-                        JSONObject().apply {
-                            put("id", "warehouse_default")
-                            put("lock_duration_seconds", lockDurationSeconds)
-                            put("require_photo_on_incident", requirePhotoOnIncident)
-                            put("allow_admin_duplicate_override", allowAdminDuplicateOverride)
-                            put("organization_id", MATHERRAM_ORG_ID)
-                            put("updated_by_uid", uid)
-                        }.toString(),
-                        onConflict = "id",
-                    )
-                }
+                supabaseHttp.rpc(
+                    "fn_update_operational_settings",
+                    JSONObject().apply {
+                        put("p_lock_duration_seconds", lockDurationSeconds)
+                        put("p_require_photo_on_incident", requirePhotoOnIncident)
+                        put("p_allow_admin_duplicate_override", allowAdminDuplicateOverride)
+                    },
+                )
                 Unit
             }
         }

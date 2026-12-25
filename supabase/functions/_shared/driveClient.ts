@@ -483,7 +483,7 @@ export async function deletePrivateFileFromDrive(driveFileId: string): Promise<{
     method: "DELETE",
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  if (res.status === 404) {
+  if (res.status === 404 || res.status === 410) {
     return { deleted: false, notFound: true };
   }
   if (!res.ok) {
@@ -740,6 +740,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
   hasTrustedDbCacheMatch?: boolean;
   minQuietAgeMs?: number;
   bypassRecentModifiedCheckForVerifiedLeaf?: boolean;
+  bypassRecentModifiedCheckForEmptiedParent?: boolean;
   sourceInvoiceId?: string | null;
 }): Promise<{
   alreadyGone: boolean;
@@ -848,13 +849,24 @@ export async function inspectDriveFolderForSafeDeletion(params: {
     };
   }
 
-  // Quiescence guard: only bypass modifiedTime cooldown for verified exclusive leaf self-cleanup
-  // immediately after deleting its files (live 2-pass version/modifiedTime check below still catches any concurrent write).
-  const canBypassCooldown = Boolean(
+  // Quiescence guard: bypass modifiedTime cooldown ONLY for:
+  // (a) verified exclusive leaf self-cleanup immediately after deleting its files, or
+  // (b) a verified MATHERRAM hierarchy parent folder just emptied in the same bottom-up run
+  //     (because Google Drive updates parent.modifiedTime when its child folder is deleted).
+  // Live 2-pass active+trashed child count + version/modifiedTime diff below still catches concurrent writes.
+  const canBypassLeafCooldown = Boolean(
     params.bypassRecentModifiedCheckForVerifiedLeaf &&
     params.hasTrustedDbCacheMatch &&
     isDedicatedLeafFolderPath(pathToCheck, params.sourceInvoiceId),
   );
+  const canBypassEmptiedParentCooldown = Boolean(
+    params.bypassRecentModifiedCheckForEmptiedParent &&
+    params.hasTrustedDbCacheMatch &&
+    ancestry.verifiedInMatherram &&
+    ancestry.depth >= 2 &&
+    !isProtectedMatherramFolderPath(pathToCheck),
+  );
+  const canBypassCooldown = canBypassLeafCooldown || canBypassEmptiedParentCooldown;
   const modMs = meta.modifiedTime ? Date.parse(meta.modifiedTime) : NaN;
   if (!canBypassCooldown && !Number.isNaN(modMs) && Date.now() - modMs < quietMs) {
     return {

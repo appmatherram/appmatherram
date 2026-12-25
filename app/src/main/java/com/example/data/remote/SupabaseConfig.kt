@@ -12,6 +12,7 @@ enum class SupabaseErrorCategory {
     SERVER_BUSY,
     VALIDATION_ERROR,
     SCHEMA_MISSING,
+    BACKEND_CAPABILITY_MISSING,
     UNKNOWN,
 }
 
@@ -23,6 +24,7 @@ class SupabaseException(
     val isAuthExpired: Boolean = false,
     val isSchemaMissing: Boolean = false,
     val category: SupabaseErrorCategory = SupabaseErrorCategory.UNKNOWN,
+    val errorCode: String? = null,
 ) : IllegalStateException(message)
 
 object SupabaseConfig {

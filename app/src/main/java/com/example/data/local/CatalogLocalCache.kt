@@ -73,6 +73,9 @@ class CatalogLocalCache(
     private val _pendingDeletionOps = MutableStateFlow<List<PendingSyncOp>>(emptyList())
     val pendingDeletionOps: StateFlow<List<PendingSyncOp>> = _pendingDeletionOps.asStateFlow()
 
+    private val _conflictSyncOps = MutableStateFlow<List<PendingSyncOp>>(emptyList())
+    val conflictSyncOps: StateFlow<List<PendingSyncOp>> = _conflictSyncOps.asStateFlow()
+
     override fun onCreate(db: SQLiteDatabase) {
         createCoreTables(db)
         createV2IndexesAndTables(db)
@@ -1527,6 +1530,22 @@ class CatalogLocalCache(
         return list
     }
 
+    fun getConflictSyncOps(ownerUid: String? = null): List<PendingSyncOp> {
+        val list = mutableListOf<PendingSyncOp>()
+        val sql = if (ownerUid.isNullOrBlank()) {
+            "SELECT * FROM pending_sync_ops WHERE status = 'CONFLICT' ORDER BY created_at_ms DESC"
+        } else {
+            "SELECT * FROM pending_sync_ops WHERE (owner_uid = '' OR owner_uid = ?) AND status = 'CONFLICT' ORDER BY created_at_ms DESC"
+        }
+        val args = if (ownerUid.isNullOrBlank()) null else arrayOf(ownerUid)
+        readableDatabase.rawQuery(sql, args).use { c ->
+            while (c.moveToNext()) {
+                list.add(c.toPendingSyncOp())
+            }
+        }
+        return list
+    }
+
     fun isSyncOpStillPending(operationId: String): Boolean {
         if (operationId.isBlank()) return false
         readableDatabase.rawQuery(
@@ -1647,6 +1666,7 @@ class CatalogLocalCache(
             val count = if (c.moveToFirst()) c.getInt(0) else 0
             _totalPendingSyncOps.value = count
             _pendingDeletionOps.value = getPendingDeletionOps()
+            _conflictSyncOps.value = getConflictSyncOps()
             return count
         }
     }
@@ -1657,7 +1677,7 @@ class CatalogLocalCache(
 
     fun markPendingSyncInFlight(operationId: String) {
         writableDatabase.execSQL(
-            "UPDATE pending_sync_ops SET status = 'IN_FLIGHT' WHERE operation_id = ?",
+            "UPDATE pending_sync_ops SET status = 'IN_FLIGHT' WHERE operation_id = ? AND status <> 'CONFLICT'",
             arrayOf<Any>(operationId),
         )
         refreshPendingSyncFlows()
@@ -1665,7 +1685,7 @@ class CatalogLocalCache(
 
     fun resetRetryTimestampsForImmediateRetry() {
         writableDatabase.execSQL(
-            "UPDATE pending_sync_ops SET next_retry_at_ms = 0 WHERE op_type IN (?, ?, ?)",
+            "UPDATE pending_sync_ops SET next_retry_at_ms = 0 WHERE status <> 'CONFLICT' AND op_type IN (?, ?, ?)",
             arrayOf<Any>(
                 SyncOpType.DELETE_UNSTARTED_INVOICE.name,
                 SyncOpType.DELETE_RECEPTION.name,
@@ -1682,9 +1702,34 @@ class CatalogLocalCache(
 
     fun markPendingSyncRetry(operationId: String, error: String, nextRetryAtMs: Long) {
         writableDatabase.execSQL(
-            "UPDATE pending_sync_ops SET status = 'FAILED', retry_count = retry_count + 1, last_error = ?, next_retry_at_ms = ? WHERE operation_id = ?",
+            "UPDATE pending_sync_ops SET status = 'FAILED', retry_count = retry_count + 1, last_error = ?, next_retry_at_ms = ? WHERE operation_id = ? AND status <> 'CONFLICT'",
             arrayOf<Any>(error.take(240), nextRetryAtMs, operationId),
         )
+        refreshPendingSyncFlows()
+    }
+
+    fun markPendingSyncConflict(
+        operationId: String,
+        reasonCode: String,
+        error: String,
+    ) {
+        writableDatabase.execSQL(
+            "UPDATE pending_sync_ops SET status = 'CONFLICT', error_category = 'CONFLICT', failure_reason_code = ?, last_error = ?, next_retry_at_ms = ? WHERE operation_id = ?",
+            arrayOf<Any>(reasonCode.take(64), error.take(240), Long.MAX_VALUE / 4, operationId),
+        )
+        refreshPendingSyncFlows()
+    }
+
+    fun requeueConflictSyncOp(operationId: String) {
+        writableDatabase.execSQL(
+            "UPDATE pending_sync_ops SET status = 'PENDING', error_category = NULL, failure_reason_code = NULL, last_error = NULL, retry_count = 0, next_retry_at_ms = 0 WHERE operation_id = ?",
+            arrayOf<Any>(operationId),
+        )
+        refreshPendingSyncFlows()
+    }
+
+    fun discardConflictSyncOp(operationId: String) {
+        writableDatabase.delete("pending_sync_ops", "operation_id = ?", arrayOf(operationId))
         refreshPendingSyncFlows()
     }
 

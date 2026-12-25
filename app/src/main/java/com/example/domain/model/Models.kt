@@ -128,8 +128,14 @@ enum class ProductAssociationStatus(val labelEs: String) {
         this == AUTO_MATCHED || this == MANUAL_MATCHED || this == NON_INVENTORY
 
     companion object {
-        fun fromRaw(raw: String?): ProductAssociationStatus =
-            entries.firstOrNull { it.name == raw } ?: PENDING
+        fun fromRaw(raw: String?): ProductAssociationStatus {
+            val normalized = raw?.trim()?.uppercase().orEmpty()
+            return when (normalized) {
+                "MANUALLY_ASSOCIATED", "MANUAL_OVERRIDE" -> MANUAL_MATCHED
+                "INCOMPATIBLE_BLOCKED", "INCOMPATIBLE_OVERRIDDEN" -> INCOMPATIBLE
+                else -> entries.firstOrNull { it.name == normalized } ?: PENDING
+            }
+        }
     }
 }
 
@@ -894,6 +900,7 @@ data class LocalCountDraft(
     val evidencePhotoUri: String? = null,
     val allocations: List<LocalStorageAllocationDraft> = emptyList(),
     val pendingUpload: Boolean = false,
+    val markComplete: Boolean = false,
     val savedAtEpochMs: Long,
 )
 
@@ -993,4 +1000,36 @@ data class CatalogSyncStatus(
             CatalogSyncPhase.IDLE -> if (localProductCount > 0) "Catálogo actualizado" else ""
         }
 }
+
+data class BackendCapabilities(
+    val schemaVersion: String = "unknown",
+    val organizationId: String = MATHERRAM_ORG_ID,
+    val supportsDefinitiveShortage: Boolean = false,
+    val supportsBackendCapabilities: Boolean = false,
+    val supportsDualShaDuplicateCheck: Boolean = false,
+    val supportsDeviceSyncHeartbeats: Boolean = false,
+    val supportsFullIdempotency: Boolean = false,
+    val supportsCanonicalAssociations: Boolean = false,
+    val supportsCatalogDeltaKeyset: Boolean = false,
+    val checkedAtEpochMs: Long = System.currentTimeMillis(),
+) {
+    val isAudit20261225Ready: Boolean
+        get() = supportsDefinitiveShortage &&
+            supportsBackendCapabilities &&
+            supportsDualShaDuplicateCheck &&
+            supportsDeviceSyncHeartbeats &&
+            supportsFullIdempotency &&
+            supportsCanonicalAssociations
+}
+
+data class ShortageFinalizationResult(
+    val movementId: String,
+    val operationId: String,
+    val invoiceId: String,
+    val itemId: String,
+    val receivedQuantity: Long,
+    val expectedQuantity: Long,
+    val difference: Long,
+    val idempotentReplay: Boolean = false,
+)
 

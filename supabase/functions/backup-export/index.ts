@@ -14,6 +14,30 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
     .join("");
 }
 
+async function gzipBytesIfSupported(rawBytes: Uint8Array): Promise<{
+  bytes: Uint8Array;
+  compressed: boolean;
+  mimeType: string;
+  extension: string;
+}> {
+  if (typeof CompressionStream === "undefined") {
+    return {
+      bytes: rawBytes,
+      compressed: false,
+      mimeType: "application/json",
+      extension: "json",
+    };
+  }
+  const stream = new Blob([rawBytes]).stream().pipeThrough(new CompressionStream("gzip"));
+  const compressedBuffer = await new Response(stream).arrayBuffer();
+  return {
+    bytes: new Uint8Array(compressedBuffer),
+    compressed: true,
+    mimeType: "application/gzip",
+    extension: "json.gz",
+  };
+}
+
 Deno.serve(async (req: Request) => {
   try {
     if (req.method !== "POST") {
@@ -67,6 +91,7 @@ Deno.serve(async (req: Request) => {
       "reception_closure_snapshots",
       "physical_lot_reservations",
       "count_locks",
+      "device_sync_heartbeats",
       "evidence_photos",
       "incidents",
       "tasks",
@@ -195,10 +220,12 @@ Deno.serve(async (req: Request) => {
     }
 
     const jsonString = JSON.stringify(snapshot);
-    const bytes = new TextEncoder().encode(jsonString);
+    const rawBytes = new TextEncoder().encode(jsonString);
+    const compressedPayload = await gzipBytesIfSupported(rawBytes);
+    const bytes = compressedPayload.bytes;
     const digestHex = await sha256Hex(bytes);
     const timestampTag = new Date().toISOString().replace(/[:.]/g, "-");
-    const fileName = `${targetOrgId}_respaldo_${timestampTag}.json`;
+    const fileName = `${targetOrgId}_respaldo_${timestampTag}.${compressedPayload.extension}`;
 
     const segments = buildCanonicalFolderSegments({ category: "RESPALDO" });
     const { folderId, folderPath } = await ensureDriveFolderHierarchy(adminClient, segments, targetOrgId);
@@ -207,12 +234,13 @@ Deno.serve(async (req: Request) => {
       accessToken,
       folderId,
       fileName,
-      mimeType: "application/json",
+      mimeType: compressedPayload.mimeType,
       bytes,
       appProperties: {
         app: "MATHERRAM",
         organization_id: targetOrgId,
         category: "RESPALDO",
+        compression: compressedPayload.compressed ? "gzip" : "none",
       },
     });
 
@@ -223,7 +251,7 @@ Deno.serve(async (req: Request) => {
       drive_folder_id: folderId,
       folder_path: folderPath,
       file_name: fileName,
-      mime_type: "application/json",
+      mime_type: compressedPayload.mimeType,
       byte_size: uploaded.byteSize,
       sha256_hash: digestHex,
       category: "RESPALDO",
@@ -273,6 +301,9 @@ Deno.serve(async (req: Request) => {
       driveFileId: uploaded.driveFileId,
       folderPath,
       fileName,
+      mimeType: compressedPayload.mimeType,
+      compression: compressedPayload.compressed ? "gzip" : "none",
+      uncompressedByteSize: rawBytes.byteLength,
       sha256: digestHex,
       byteSize: uploaded.byteSize,
       rowCounts,

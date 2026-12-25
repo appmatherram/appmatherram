@@ -313,7 +313,7 @@ Deno.serve(async (req: Request) => {
         EVIDENCIA_FOTO: ["image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic", "image/heif"],
         TAREA_EVIDENCIA: ["image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic", "image/heif"],
         REPORTE: ["application/pdf", "text/csv", "application/csv", "text/plain"],
-        RESPALDO: ["application/json"],
+        RESPALDO: ["application/json", "application/gzip", "application/x-gzip"],
       };
       const xmlOctetFallback =
         category === "FACTURA_XML" &&
@@ -916,6 +916,7 @@ Deno.serve(async (req: Request) => {
       const manualReviewPaths: string[] = [];
       const manualReviewReasons: string[] = [];
       const manualReviewItems: FolderCleanupItemInfo[] = [];
+      const justEmptiedParentIds = new Set<string>();
       const oauthReady = isDriveOAuthConfigured();
 
       const pushManualReview = (folderId: string, folderName: string, folderPath: string, reasonText: string) => {
@@ -974,6 +975,11 @@ Deno.serve(async (req: Request) => {
           });
 
           if (reverifyRes?.inspect_only) {
+            const parentJustEmptied = justEmptiedParentIds.has(item.drive_folder_id);
+            const canAutoDeleteParent = Boolean(
+              reverifyRes?.can_auto_delete_if_empty &&
+              (parentJustEmptied || mode === "ADMIN_CONFIRMED"),
+            );
             const inspectShared = await inspectDriveFolderForSafeDeletion({
               driveFolderId: item.drive_folder_id,
               expectedFolderPath: item.folder_path,
@@ -981,6 +987,7 @@ Deno.serve(async (req: Request) => {
               hasTrustedDbCacheMatch: Boolean(reverifyRes?.has_cache_lock),
               minQuietAgeMs: 120_000,
               bypassRecentModifiedCheckForVerifiedLeaf: false,
+              bypassRecentModifiedCheckForEmptiedParent: canAutoDeleteParent,
               sourceInvoiceId: item.source_invoice_id,
             });
             if (inspectShared.alreadyGone) {
@@ -992,12 +999,13 @@ Deno.serve(async (req: Request) => {
                 p_actor_uid: staff.userId,
                 p_manual_review: false,
               });
+              if (item.parent_drive_id) justEmptiedParentIds.add(item.parent_drive_id);
               foldersSkipped++;
               if (inspectShared.reason) skippedReasons.push(`${item.folder_path}: ${inspectShared.reason}`);
             } else if (
               inspectShared.activeChildCount > 0 ||
               inspectShared.trashedChildCount > 0 ||
-              !inspectShared.requiresManualReview && !inspectShared.safeToDelete
+              (!inspectShared.requiresManualReview && !inspectShared.safeToDelete)
             ) {
               const skipMsg = inspectShared.reason || "Conservada porque contiene archivos o subcarpetas";
               await adminClient.rpc("fn_complete_drive_folder_cleanup_item", {
@@ -1010,6 +1018,69 @@ Deno.serve(async (req: Request) => {
               });
               foldersSkipped++;
               skippedReasons.push(`${item.folder_path}: ${skipMsg}`);
+            } else if (inspectShared.safeToDelete && canAutoDeleteParent) {
+              const { data: parentLockRes, error: parentLockErr } = await adminClient.rpc("fn_confirm_drive_folder_lock_for_delete", {
+                p_org_id: staff.organizationId,
+                p_queue_id: item.id,
+                p_drive_folder_id: item.drive_folder_id,
+                p_expected_write_epoch: reverifyRes.write_epoch ?? null,
+                p_actor_uid: staff.userId,
+                p_mode: mode,
+                p_quiet_window_seconds: 120,
+                p_self_cleanup_invoice_id: selfCleanupInvoiceId,
+              });
+              if (parentLockErr || !parentLockRes?.can_delete) {
+                const lockMsg = String(
+                  parentLockRes?.reason ??
+                  parentLockErr?.message ??
+                  "Otro usuario modificó la carpeta superior antes de borrarla; se conserva para revisión.",
+                );
+                if (parentLockRes?.manual_review) {
+                  pushManualReview(item.drive_folder_id, item.folder_name, item.folder_path, lockMsg);
+                } else {
+                  foldersSkipped++;
+                  skippedReasons.push(`${item.folder_path}: ${lockMsg}`);
+                }
+              } else {
+                const delParentRes = await deletePrivateEmptyFolderFromDrive(item.drive_folder_id);
+                if (delParentRes.deleted || delParentRes.notFound) {
+                  await adminClient.rpc("fn_complete_drive_folder_cleanup_item", {
+                    p_queue_id: item.id,
+                    p_success: true,
+                    p_error: null,
+                    p_skipped: false,
+                    p_actor_uid: staff.userId,
+                    p_manual_review: false,
+                  });
+                  if (item.parent_drive_id) justEmptiedParentIds.add(item.parent_drive_id);
+                  if (delParentRes.deleted) {
+                    foldersDeleted++;
+                    const cleanPath = inspectShared.resolvedPath || item.folder_path;
+                    deletedFolderPaths.push(cleanPath);
+                    deletedFolderItems.push({
+                      id: item.drive_folder_id,
+                      name: formatFriendlyFolderName(item.folder_name, cleanPath),
+                      path: cleanPath,
+                      reason: "Carpeta superior vacía eliminada automáticamente",
+                    });
+                  } else {
+                    foldersSkipped++;
+                    skippedReasons.push(`${item.folder_path}: Carpeta ya no existía en Drive`);
+                  }
+                } else {
+                  const errMsg = `No se pudo confirmar eliminación de la carpeta vacía ${formatFriendlyFolderName(item.folder_name, item.folder_path)}.`;
+                  await adminClient.rpc("fn_complete_drive_folder_cleanup_item", {
+                    p_queue_id: item.id,
+                    p_success: false,
+                    p_error: errMsg,
+                    p_skipped: false,
+                    p_actor_uid: staff.userId,
+                    p_manual_review: false,
+                  });
+                  pendingFolderDeletions++;
+                  folderErrors.push(errMsg);
+                }
+              }
             } else {
               const reviewMsg = !inspectShared.safeToDelete && inspectShared.reason
                 ? inspectShared.reason
@@ -1147,6 +1218,7 @@ Deno.serve(async (req: Request) => {
           const delRes = await deletePrivateEmptyFolderFromDrive(item.drive_folder_id);
           if (delRes.deleted) {
             await completeFolderQueue(true, null, false, false);
+            if (item.parent_drive_id) justEmptiedParentIds.add(item.parent_drive_id);
             foldersDeleted++;
             const cleanPath = inspection.resolvedPath || item.folder_path;
             deletedFolderPaths.push(cleanPath);
@@ -1158,6 +1230,7 @@ Deno.serve(async (req: Request) => {
             });
           } else if (delRes.notFound) {
             await completeFolderQueue(true, null, false, false);
+            if (item.parent_drive_id) justEmptiedParentIds.add(item.parent_drive_id);
             foldersSkipped++;
             skippedReasons.push(`${item.folder_path}: Carpeta ya no existía en Drive`);
           } else {
@@ -1770,7 +1843,56 @@ Deno.serve(async (req: Request) => {
 
       const queueResult = allowedIds.length > 0
         ? await processDriveDeletionQueue(allowedIds, true)
-        : { processed: 0, driveFilesDeleted: 0, pendingDriveDeletions: 0, pendingQueueCount: 0, driveErrors: [] };
+        : {
+          processed: 0,
+          driveFilesDeleted: 0,
+          pendingDriveDeletions: 0,
+          pendingQueueCount: 0,
+          driveErrors: [] as string[],
+          discoveredParentIds: [] as string[],
+        };
+
+      let folderResult = {
+        foldersDeleted: 0,
+        pendingFolderDeletions: 0,
+        foldersSkipped: 0,
+        foldersPendingReview: 0,
+        deletedFolderPaths: [] as string[],
+      };
+
+      if (queueResult.discoveredParentIds.length > 0 && queueResult.pendingDriveDeletions === 0) {
+        const candidateFolders = await resolveAndExpandCandidateFolders([], queueResult.discoveredParentIds);
+        if (candidateFolders.length > 0) {
+          await recoverAndPatchFolderOwnership(
+            candidateFolders.map((c) => ({ ...c, matherram_folder_verified: true })),
+          );
+          const { data: enqueueRes, error: enqueueErr } = await adminClient.rpc("fn_enqueue_drive_folder_cleanup", {
+            p_org_id: staff.organizationId,
+            p_folders: candidateFolders,
+            p_source_invoice_id: null,
+            p_source_folio: "DELETE_FILES",
+            p_reason: `Limpieza automática de carpetas vacías tras eliminar archivos: ${reason}`,
+            p_actor_uid: staff.userId,
+          });
+          if (!enqueueErr) {
+            const folderIds = Array.isArray(enqueueRes?.folder_ids)
+              ? (enqueueRes.folder_ids as string[])
+              : candidateFolders.map((c) => c.drive_folder_id);
+            const cleanup = await processDriveFolderCleanupQueue(folderIds, true, {
+              action: "DRIVE_EMPTY_FOLDERS_CLEANUP",
+              targetId: "delete_files",
+              reason: `Limpieza automática tras depuración de archivos: ${reason}`,
+            }, "AUTO", "delete_files");
+            folderResult = {
+              foldersDeleted: cleanup.foldersDeleted,
+              pendingFolderDeletions: cleanup.pendingFolderDeletions,
+              foldersSkipped: cleanup.foldersSkipped,
+              foldersPendingReview: cleanup.foldersPendingReview,
+              deletedFolderPaths: cleanup.deletedFolderPaths,
+            };
+          }
+        }
+      }
 
       return jsonResponse({
         driveFilesDeleted: queueResult.driveFilesDeleted,
@@ -1778,6 +1900,11 @@ Deno.serve(async (req: Request) => {
         pendingDriveDeletions: queueResult.pendingDriveDeletions,
         pendingQueueCount: queueResult.pendingQueueCount,
         driveErrors: queueResult.driveErrors,
+        foldersDeleted: folderResult.foldersDeleted,
+        pendingFolderDeletions: folderResult.pendingFolderDeletions,
+        foldersSkipped: folderResult.foldersSkipped,
+        foldersPendingReview: folderResult.foldersPendingReview,
+        deletedFolderPaths: folderResult.deletedFolderPaths,
       }, 200);
     }
 

@@ -51,6 +51,7 @@ import com.example.domain.model.InvoiceItem
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.ItemCountStatus
 import com.example.domain.model.ReceptionCalculator
+import com.example.domain.model.ReceptionMovement
 import com.example.domain.model.UserAccount
 import com.example.domain.model.UserRole
 import com.example.security.sanitizeTechnicalErrorText
@@ -97,6 +98,8 @@ fun ReceptionClosureScreen(
     val incidents by viewModel.incidents.collectAsStateWithLifecycle()
     val pendingDrafts by viewModel.pendingDrafts.collectAsStateWithLifecycle()
     val pendingOfflineSyncCount by viewModel.pendingSyncOpsForActiveInvoice.collectAsStateWithLifecycle()
+    val conflictOfflineSyncCount by viewModel.conflictSyncOpsForActiveInvoice.collectAsStateWithLifecycle()
+    val backendCapabilities by viewModel.backendCapabilities.collectAsStateWithLifecycle()
     val pendingDeletionOps by viewModel.pendingDeletionOps.collectAsStateWithLifecycle()
     val serverPendingDriveDeletions by viewModel.serverPendingDriveDeletions.collectAsStateWithLifecycle()
     val deletingInvoiceIds by viewModel.deletingInvoiceIds.collectAsStateWithLifecycle()
@@ -209,9 +212,12 @@ fun ReceptionClosureScreen(
             return
         }
 
+        val backendAuditReady = backendCapabilities == null || backendCapabilities?.isAudit20261225Ready == true
         val canClose = account.roleEnum.canCloseReceptions() &&
             !currentInvoice.statusEnum.isTerminal() &&
             readiness.canClose &&
+            conflictOfflineSyncCount == 0 &&
+            backendAuditReady &&
             isOnline
 
         LazyColumn(
@@ -332,7 +338,7 @@ fun ReceptionClosureScreen(
                             ReportMetricCell(
                                 "Faltantes",
                                 totals.totalShortagePieces.toString(),
-                                "${totals.shortageCodes} cód.",
+                                "${totals.definitiveShortageCodes} def. · ${totals.partialCodes} parc.",
                                 Modifier.weight(1f),
                                 valueColor = if (totals.totalShortagePieces > 0L) ext.statusIncident else ext.textSecondary,
                             )
@@ -405,7 +411,19 @@ fun ReceptionClosureScreen(
                                 .animateContentSize(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion)),
                             verticalArrangement = Arrangement.spacedBy(MatherramSpacing.sm),
                         ) {
-                            if (readiness.blockingReasons.isEmpty()) {
+                            if (backendCapabilities != null && backendCapabilities?.isAudit20261225Ready == false) {
+                                ChecklistRow(
+                                    label = "El servidor requiere aplicar la migración 202612250001 antes de cerrar recepciones",
+                                    passed = false,
+                                )
+                            }
+                            if (conflictOfflineSyncCount > 0) {
+                                ChecklistRow(
+                                    label = "Hay $conflictOfflineSyncCount operación(es) offline en conflicto; resuélvelas en Cuenta y equipo antes de cerrar",
+                                    passed = false,
+                                )
+                            }
+                            if (readiness.blockingReasons.isEmpty() && conflictOfflineSyncCount == 0 && backendAuditReady) {
                                 ChecklistRow(
                                     label = "Todo listo para cerrar esta recepción",
                                     passed = true,
@@ -616,7 +634,14 @@ fun ReceptionClosureScreen(
                 )
             }
             items(items, key = { it.id }) { item ->
-                ClosureItemSummaryRow(item = item)
+                val itemMoves = remember(movements, item.id) {
+                    movements.filter { it.itemId == item.id && it.status != "SUPERSEDED" }
+                }
+                ClosureItemSummaryRow(
+                    item = item,
+                    itemMovements = itemMoves,
+                    invoiceIsClosed = isClosed,
+                )
             }
         }
     }
@@ -838,15 +863,28 @@ private fun ChecklistRow(
 }
 
 @Composable
-private fun ClosureItemSummaryRow(item: InvoiceItem) {
+private fun ClosureItemSummaryRow(
+    item: InvoiceItem,
+    itemMovements: List<ReceptionMovement> = emptyList(),
+    invoiceIsClosed: Boolean = false,
+) {
     val ext = MatherramTheme.colors
-    val tone = when (item.statusEnum) {
-        ItemCountStatus.EXACT -> StatusTone.CORRECT
-        ItemCountStatus.DISCREPANCY -> StatusTone.INCIDENT
-        ItemCountStatus.PARTIAL,
-        ItemCountStatus.IN_REVIEW,
-        -> StatusTone.REVIEW
-        ItemCountStatus.PENDING -> StatusTone.PENDING
+    val agg = remember(item, itemMovements, invoiceIsClosed) {
+        ReceptionCalculator.aggregateItemMovements(item, itemMovements, invoiceIsClosed = invoiceIsClosed)
+    }
+    val tone = when {
+        item.excludedNonInventory -> StatusTone.NEUTRAL
+        item.statusEnum == ItemCountStatus.EXACT -> StatusTone.CORRECT
+        item.statusEnum == ItemCountStatus.DISCREPANCY -> StatusTone.INCIDENT
+        item.statusEnum == ItemCountStatus.PARTIAL || item.statusEnum == ItemCountStatus.IN_REVIEW -> StatusTone.REVIEW
+        else -> StatusTone.PENDING
+    }
+    val statusBadgeLabel = when {
+        item.excludedNonInventory -> "No inventariable"
+        item.statusEnum == ItemCountStatus.PARTIAL -> "Recepción parcial"
+        item.statusEnum == ItemCountStatus.DISCREPANCY && (item.difference ?: agg.difference) < 0L -> "Faltante definitivo"
+        item.statusEnum == ItemCountStatus.DISCREPANCY && (item.difference ?: agg.difference) > 0L -> "Sobrante"
+        else -> item.statusEnum.labelEs
     }
     Column(
         modifier = Modifier
@@ -865,8 +903,8 @@ private fun ClosureItemSummaryRow(item: InvoiceItem) {
         ) {
             Text(item.productCode, style = MatherramTheme.opTypography.productCode)
             StatusTag(
-                label = if (item.excludedNonInventory) "No inventariable" else item.statusEnum.labelEs,
-                tone = if (item.excludedNonInventory) StatusTone.NEUTRAL else tone,
+                label = statusBadgeLabel,
+                tone = tone,
             )
         }
         Text(

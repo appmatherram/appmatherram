@@ -104,11 +104,13 @@ fun InvoiceDetailScreen(
     onAssociateItemCatalog: (item: InvoiceItem, product: MasterProduct, overrideReason: String?) -> Unit,
     onToggleItemNonInventory: (itemId: String, excluded: Boolean, reason: String) -> Unit,
     onRequestCorrection: (item: InvoiceItem, proposedReceived: Int, proposedShelf: Int, reason: String) -> Unit,
+    onConfirmDefinitiveShortage: (item: InvoiceItem, reason: String) -> Unit = { _, _ -> },
 ) {
     val ext = MatherramTheme.colors
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilter by remember { mutableStateOf("ALL") }
     var inspectedCountedItem by remember { mutableStateOf<InvoiceItem?>(null) }
+    var shortageTargetItem by remember { mutableStateOf<InvoiceItem?>(null) }
     var lockedNoticeItem by remember { mutableStateOf<InvoiceItem?>(null) }
     var showMovementsDialog by remember { mutableStateOf(false) }
     var showParticipantsDialog by remember { mutableStateOf(false) }
@@ -374,6 +376,9 @@ fun InvoiceDetailScreen(
                                     currentUid = account.userId,
                                     lockedByOtherName = activeOtherLock?.lockedByName ?: item.lockedByName,
                                     lockedByOther = lockedByOther,
+                                    canFinalizeShortage = invoice.statusEnum.isOpenForCounting() && !lockedByOther,
+                                    invoiceIsClosed = invoice.statusEnum.isTerminal(),
+                                    onConfirmDefinitiveShortageClick = { shortageTargetItem = item },
                                     onClick = {
                                         when {
                                             item.excludedNonInventory -> inspectedCountedItem = item
@@ -539,6 +544,19 @@ fun InvoiceDetailScreen(
                             },
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        val recQty = item.receivedQuantity ?: 0L
+                        if (item.statusEnum == ItemCountStatus.PARTIAL && recQty in 1L until item.expectedQuantity) {
+                            MatherramSecondaryButton(
+                                text = "Confirmar faltante definitivo (${item.expectedQuantity - recQty} pzas)",
+                                icon = MatherramIcons.WarningAmber,
+                                destructive = true,
+                                onClick = {
+                                    inspectedCountedItem = null
+                                    shortageTargetItem = item
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
 
                     if (account.roleEnum.canManageCatalog() && invoice?.statusEnum?.isOpenForCounting() == true) {
@@ -624,12 +642,59 @@ fun InvoiceDetailScreen(
         CatalogPickerDialog(
             title = "Vincular catálogo · ${target.productCode}",
             invoiceDescription = target.description,
-            canOverrideIncompatible = account.roleEnum.canApproveCorrections(),
+            invoiceProviderCode = target.productCode,
+            canOverrideIncompatible = false,
             catalogViewModel = catalogViewModel,
             onDismiss = { associateCatalogTarget = null },
             onSelectProduct = { prod, reason ->
                 onAssociateItemCatalog(target, prod, reason)
                 associateCatalogTarget = null
+            },
+        )
+    }
+
+    shortageTargetItem?.let { target ->
+        val rec = target.receivedQuantity ?: 0L
+        val missing = (target.expectedQuantity - rec).coerceAtLeast(0L)
+        var shortageReason by remember(target.id) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { shortageTargetItem = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Confirmar faltante definitivo", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "${target.productCode} · Recibido $rec de ${target.expectedQuantity} (faltante definitivo: $missing pzas).",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = "Las piezas ya recibidas se conservan y la partida pasa de recepción parcial a faltante definitivo.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary,
+                    )
+                    MatherramTextField(
+                        value = shortageReason,
+                        onValueChange = { shortageReason = it },
+                        label = "Motivo *",
+                        placeholder = "Ej. Faltante confirmado por proveedor",
+                        singleLine = false,
+                        testTag = "detail_shortage_reason_input",
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = shortageReason.trim().length >= 4,
+                    onClick = {
+                        onConfirmDefinitiveShortage(target, shortageReason.trim())
+                        shortageTargetItem = null
+                    },
+                    modifier = Modifier.testTag("detail_shortage_confirm_button"),
+                ) { Text("Confirmar faltante", color = ext.brandRedText) }
+            },
+            dismissButton = {
+                TextButton(onClick = { shortageTargetItem = null }) { Text("Cancelar") }
             },
         )
     }
@@ -753,10 +818,16 @@ private fun InvoiceItemOperationalRow(
     currentUid: String,
     lockedByOtherName: String?,
     lockedByOther: Boolean,
+    canFinalizeShortage: Boolean = false,
+    invoiceIsClosed: Boolean = false,
+    onConfirmDefinitiveShortageClick: () -> Unit = {},
     onClick: () -> Unit,
 ) {
     val ext = MatherramTheme.colors
     val hasActiveLock = item.hasActiveLock() || lockedByOther
+    val agg = remember(item, itemMovements, invoiceIsClosed) {
+        ReceptionCalculator.aggregateItemMovements(item, itemMovements, invoiceIsClosed = invoiceIsClosed)
+    }
     val effectiveStatus = if (item.statusEnum == ItemCountStatus.IN_REVIEW && !hasActiveLock) {
         if (item.movementCount > 0L || (item.receivedQuantity ?: 0L) > 0L) ItemCountStatus.PARTIAL
         else ItemCountStatus.PENDING
@@ -770,7 +841,7 @@ private fun InvoiceItemOperationalRow(
         effectiveStatus == ItemCountStatus.PARTIAL -> Triple(
             StatusTone.REVIEW,
             MatherramIcons.HourglassTop,
-            "Parcial ${item.receivedQuantity ?: 0}/${item.expectedQuantity}",
+            "Recepción parcial · ${item.receivedQuantity ?: 0}/${item.expectedQuantity}",
         )
         effectiveStatus == ItemCountStatus.IN_REVIEW -> Triple(
             StatusTone.REVIEW,
@@ -779,8 +850,11 @@ private fun InvoiceItemOperationalRow(
         )
         effectiveStatus == ItemCountStatus.EXACT -> Triple(StatusTone.CORRECT, Icons.Default.CheckCircle, "Correcto")
         else -> {
-            val d = item.difference ?: 0L
-            val label = if (d < 0L) "Faltan ${-d}" else "Sobran +$d"
+            val d = item.difference ?: agg.difference
+            val label = when {
+                d < 0L -> "Faltante definitivo (-${-d})"
+                else -> "Sobrante (+$d)"
+            }
             Triple(StatusTone.INCIDENT, MatherramIcons.ErrorOutline, label)
         }
     }
@@ -860,6 +934,30 @@ private fun InvoiceItemOperationalRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+
+        if (canFinalizeShortage && !item.excludedNonInventory &&
+            effectiveStatus == ItemCountStatus.PARTIAL &&
+            (item.receivedQuantity ?: 0L) in 1L until item.expectedQuantity
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(
+                    onClick = onConfirmDefinitiveShortageClick,
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("item_finalize_shortage_${item.id}"),
+                ) {
+                    Icon(
+                        imageVector = MatherramIcons.WarningAmber,
+                        contentDescription = "Confirmar faltante definitivo",
+                        tint = ext.statusIncident,
+                    )
+                    Text(" Confirmar faltante definitivo", color = ext.statusIncident)
+                }
+            }
         }
     }
 }

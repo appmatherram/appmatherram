@@ -815,20 +815,10 @@ class ReceptionOperationsRepository(
             }
 
             if (core.useSupabase) {
-                try {
-                    core.supabaseHttp().rpc(
-                        "fn_finish_my_participation",
-                        JSONObject().put("p_invoice_id", invoiceId),
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    core.supabaseHttp().restPatch(
-                        "reception_participants",
-                        mapOf("invoice_id" to "eq.$invoiceId", "user_id" to "eq.$uid"),
-                        JSONObject().put("status", ParticipantStatus.FINISHED.name).toString(),
-                    )
-                }
+                core.supabaseHttp().rpc(
+                    "fn_finish_my_participation",
+                    JSONObject().put("p_invoice_id", invoiceId),
+                )
                 core.notifyLocalMutation("reception_participants")
                 core.notifyLocalMutation("notifications")
                 return Result.success(Unit)
@@ -919,20 +909,10 @@ class ReceptionOperationsRepository(
         val path = "invoices/$invoiceId/participants/$uid"
         return try {
             if (core.useSupabase) {
-                try {
-                    core.supabaseHttp().rpc(
-                        "fn_reactivate_my_participation",
-                        JSONObject().put("p_invoice_id", invoiceId),
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    core.supabaseHttp().restPatch(
-                        "reception_participants",
-                        mapOf("invoice_id" to "eq.$invoiceId", "user_id" to "eq.$uid"),
-                        JSONObject().put("status", ParticipantStatus.REACTIVATED.name).toString(),
-                    )
-                }
+                core.supabaseHttp().rpc(
+                    "fn_reactivate_my_participation",
+                    JSONObject().put("p_invoice_id", invoiceId),
+                )
                 core.notifyLocalMutation("reception_participants")
                 return Result.success(Unit)
             }
@@ -978,29 +958,14 @@ class ReceptionOperationsRepository(
             }
             require(note.trim().length >= 5) { "Indica el motivo del cierre administrativo del participante." }
             if (core.useSupabase) {
-                try {
-                    core.supabaseHttp().rpc(
-                        "fn_resolve_participant_by_supervisor",
-                        JSONObject().apply {
-                            put("p_invoice_id", invoiceId)
-                            put("p_participant_user_id", targetUid)
-                            put("p_note", note.trim().take(300))
-                        },
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    core.supabaseHttp().restPatch(
-                        "reception_participants",
-                        mapOf("invoice_id" to "eq.$invoiceId", "user_id" to "eq.$targetUid"),
-                        JSONObject().apply {
-                            put("status", ParticipantStatus.RESOLVED_BY_SUPERVISOR.name)
-                            put("resolved_by_uid", uid)
-                            put("resolved_by_name", actor.displayName.take(120))
-                            put("resolution_note", note.trim().take(300))
-                        }.toString(),
-                    )
-                }
+                core.supabaseHttp().rpc(
+                    "fn_resolve_participant_by_supervisor",
+                    JSONObject().apply {
+                        put("p_invoice_id", invoiceId)
+                        put("p_participant_user_id", targetUid)
+                        put("p_note", note.trim().take(300))
+                    },
+                )
                 core.notifyLocalMutation("reception_participants")
                 return Result.success(Unit)
             }
@@ -1055,41 +1020,17 @@ class ReceptionOperationsRepository(
             val descText = description.trim().take(300).ifBlank { "Producto no facturado" }
 
             if (core.useSupabase) {
-                try {
-                    core.supabaseHttp().rpc(
-                        "fn_report_unbilled_merchandise",
-                        JSONObject().apply {
-                            put("p_invoice_id", invoiceId)
-                            put("p_product_code", barcodeOrCode.trim().take(64))
-                            put("p_description", descText)
-                            put("p_quantity", foundQuantity.toLong())
-                            put("p_reason", reasonText)
-                            put("p_evidence_photo_uri", JSONObject.NULL)
-                        },
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    core.supabaseHttp().restUpsert(
-                        "incidents",
-                        JSONObject().apply {
-                            put("id", incidentId)
-                            put("invoice_id", invoiceId)
-                            put("invoice_folio", invoiceFolio.take(80))
-                            put("product_code", barcodeOrCode.trim().take(64))
-                            put("product_description", descText)
-                            put("incident_type", IncidentType.UNBILLED_MERCHANDISE.name)
-                            put("category", "SUPPLIER_VARIANCE")
-                            put("status", IncidentStatus.OPEN.name)
-                            put("expected_quantity", 0L)
-                            put("reported_quantity", foundQuantity.toLong())
-                            put("reason", reasonText)
-                            put("reported_by_uid", uid)
-                            put("reported_by_name", actor.displayName.take(120))
-                            put("organization_id", MATHERRAM_ORG_ID)
-                        }.toString(),
-                    )
-                }
+                core.supabaseHttp().rpc(
+                    "fn_report_unbilled_merchandise",
+                    JSONObject().apply {
+                        put("p_invoice_id", invoiceId)
+                        put("p_product_code", barcodeOrCode.trim().take(64))
+                        put("p_description", descText)
+                        put("p_quantity", foundQuantity.toLong())
+                        put("p_reason", reasonText)
+                        put("p_evidence_photo_uri", JSONObject.NULL)
+                    },
+                )
                 core.notifyLocalMutation("incidents")
                 core.notifyLocalMutation("notifications")
                 return Result.success(Unit)
@@ -1160,47 +1101,18 @@ class ReceptionOperationsRepository(
 
             val proposedWarehouse = proposedReceived - proposedShelf
             if (core.useSupabase) {
-                try {
-                    core.supabaseHttp().rpc(
-                        "fn_request_count_correction",
-                        JSONObject().apply {
-                            put("p_invoice_id", invoice.id)
-                            put("p_item_id", item.id)
-                            put("p_proposed_received", proposedReceived.toLong())
-                            put("p_proposed_shelf", proposedShelf.toLong())
-                            put("p_proposed_warehouse", proposedWarehouse.toLong())
-                            put("p_reason", reason.trim().take(1000))
-                            put("p_movement_id", movementId ?: JSONObject.NULL)
-                        },
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    core.supabaseHttp().restUpsert(
-                        "incidents",
-                        JSONObject().apply {
-                            put("id", incidentId)
-                            put("invoice_id", invoice.id)
-                            put("invoice_folio", invoice.folio)
-                            put("item_id", item.id)
-                            put("movement_id", movementId ?: JSONObject.NULL)
-                            put("product_code", item.productCode)
-                            put("product_description", item.description)
-                            put("incident_type", IncidentType.CORRECTION_REQUEST.name)
-                            put("category", "CAPTURE_ERROR")
-                            put("status", IncidentStatus.OPEN.name)
-                            put("expected_quantity", item.expectedQuantity)
-                            put("reported_quantity", item.receivedQuantity ?: 0L)
-                            put("proposed_received_quantity", proposedReceived.toLong())
-                            put("proposed_shelf_quantity", proposedShelf.toLong())
-                            put("proposed_warehouse_quantity", proposedWarehouse.toLong())
-                            put("reason", reason.trim().take(1000))
-                            put("reported_by_uid", uid)
-                            put("reported_by_name", actor.displayName.take(120))
-                            put("organization_id", MATHERRAM_ORG_ID)
-                        }.toString(),
-                    )
-                }
+                core.supabaseHttp().rpc(
+                    "fn_request_count_correction",
+                    JSONObject().apply {
+                        put("p_invoice_id", invoice.id)
+                        put("p_item_id", item.id)
+                        put("p_proposed_received", proposedReceived.toLong())
+                        put("p_proposed_shelf", proposedShelf.toLong())
+                        put("p_proposed_warehouse", proposedWarehouse.toLong())
+                        put("p_reason", reason.trim().take(1000))
+                        put("p_movement_id", movementId ?: JSONObject.NULL)
+                    },
+                )
                 core.notifyLocalMutation("incidents")
                 core.notifyLocalMutation("notifications")
                 return Result.success(Unit)
@@ -1318,30 +1230,23 @@ class ReceptionOperationsRepository(
                     }
                 }
                 val cleanNote = resolutionNote.trim().ifBlank { "Corrección aplicada." }.take(1000)
-                try {
-                    core.supabaseHttp().rpc(
-                        "fn_approve_correction_v2",
-                        JSONObject().apply {
-                            put("p_incident_id", incident.id)
-                            put("p_approve", true)
-                            put("p_note", cleanNote)
-                            put("p_target_movement_id", incident.movementId ?: JSONObject.NULL)
-                            put("p_proposed_allocations", allocsJson ?: JSONObject.NULL)
-                            put("p_evidence_photos", photosJson)
-                        },
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    core.supabaseHttp().rpc(
-                        "fn_approve_correction",
-                        JSONObject().apply {
-                            put("p_incident_id", incident.id)
-                            put("p_approve", true)
-                            put("p_note", cleanNote)
-                        },
-                    )
-                }
+                val correctionOpId = "cor_app_${incident.id}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+                core.supabaseHttp().requireBackendCapability(
+                    check = { it.supportsFullIdempotency },
+                    featureName = "Aprobación idempotente de correcciones v2",
+                )
+                core.supabaseHttp().rpc(
+                    "fn_approve_correction_v2",
+                    JSONObject().apply {
+                        put("p_incident_id", incident.id)
+                        put("p_approve", true)
+                        put("p_note", cleanNote)
+                        put("p_target_movement_id", incident.movementId ?: JSONObject.NULL)
+                        put("p_proposed_allocations", allocsJson ?: JSONObject.NULL)
+                        put("p_evidence_photos", photosJson)
+                        put("p_operation_id", correctionOpId)
+                    },
+                )
                 core.notifyLocalMutation("incidents")
                 core.notifyLocalMutation("reception_movements")
                 core.notifyLocalMutation("invoice_items")
@@ -1594,51 +1499,29 @@ class ReceptionOperationsRepository(
                 val arr = core.supabaseHttp().restGet("incidents", mapOf("id" to "eq.$incidentId", "limit" to "1"))
                 val inc = arr.optJSONObject(0)?.toIncident()
                 if (inc?.typeEnum == IncidentType.CORRECTION_REQUEST && targetStatus == IncidentStatus.REJECTED) {
-                    try {
-                        core.supabaseHttp().rpc(
-                            "fn_approve_correction_v2",
-                            JSONObject().apply {
-                                put("p_incident_id", incidentId)
-                                put("p_approve", false)
-                                put("p_note", cleanNote)
-                            },
-                            suppressMissingSchemaErrorLog = true,
-                        )
-                    } catch (e: SupabaseException) {
-                        if (!e.isSchemaMissing) throw e
-                        core.supabaseHttp().rpc(
-                            "fn_approve_correction",
-                            JSONObject().apply {
-                                put("p_incident_id", incidentId)
-                                put("p_approve", false)
-                                put("p_note", cleanNote)
-                            },
-                        )
-                    }
+                    val rejectOpId = "cor_rej_${incidentId}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
+                    core.supabaseHttp().requireBackendCapability(
+                        check = { it.supportsFullIdempotency },
+                        featureName = "Rechazo idempotente de correcciones v2",
+                    )
+                    core.supabaseHttp().rpc(
+                        "fn_approve_correction_v2",
+                        JSONObject().apply {
+                            put("p_incident_id", incidentId)
+                            put("p_approve", false)
+                            put("p_note", cleanNote)
+                            put("p_operation_id", rejectOpId)
+                        },
+                    )
                 } else {
-                    try {
-                        core.supabaseHttp().rpc(
-                            "fn_resolve_incident",
-                            JSONObject().apply {
-                                put("p_incident_id", incidentId)
-                                put("p_status", targetStatus.name)
-                                put("p_note", cleanNote)
-                            },
-                            suppressMissingSchemaErrorLog = true,
-                        )
-                    } catch (e: SupabaseException) {
-                        if (!e.isSchemaMissing) throw e
-                        core.supabaseHttp().restPatch(
-                            "incidents",
-                            mapOf("id" to "eq.$incidentId"),
-                            JSONObject().apply {
-                                put("status", targetStatus.name)
-                                put("resolved_by_uid", uid)
-                                put("resolved_by_name", actor.displayName.take(120))
-                                put("resolution_note", cleanNote)
-                            }.toString(),
-                        )
-                    }
+                    core.supabaseHttp().rpc(
+                        "fn_resolve_incident",
+                        JSONObject().apply {
+                            put("p_incident_id", incidentId)
+                            put("p_status", targetStatus.name)
+                            put("p_note", cleanNote)
+                        },
+                    )
                 }
                 core.notifyLocalMutation("incidents")
                 return Result.success(Unit)
@@ -1690,16 +1573,37 @@ class ReceptionOperationsRepository(
             )
 
             if (core.useSupabase) {
+                val cache = effectiveLocalCache()
+                val conflictOps = cache?.getConflictSyncOps(uid).orEmpty()
+                val conflictForInvoice = conflictOps.count { it.invoiceId == invoiceId }
                 require(pendingUploadCountForInvoice == 0) {
                     "Aún hay $pendingUploadCountForInvoice evidencias fotográficas pendientes de subir."
                 }
                 require(localDraftCountForInvoice == 0) {
                     "Aún hay $localDraftCountForInvoice borradores locales sin confirmar."
                 }
+                require(conflictForInvoice == 0) {
+                    "Hay $conflictForInvoice operación(es) offline en conflicto sin resolver en este dispositivo."
+                }
                 require(effectivePendingOffline == 0) {
                     "Hay $effectivePendingOffline movimientos offline pendientes de sincronizar."
                 }
-                val rawClosed = core.supabaseHttp().rpc(
+                val http = core.supabaseHttp()
+                http.requireBackendCapability(
+                    check = { it.supportsDeviceSyncHeartbeats && it.supportsDefinitiveShortage },
+                    featureName = "Cierre validado multi-dispositivo y faltantes definitivos",
+                )
+                val allPendingOps = cache?.getPendingSyncOps(limit = 100, ownerUid = uid, organizationId = MATHERRAM_ORG_ID).orEmpty()
+                val deviceSessionId = core.appContext?.let { ctx ->
+                    runCatching { LocalPreferencesStore(ctx).getOrCreateDeviceSessionId() }.getOrNull()
+                }.orEmpty().ifBlank { "dev_$uid" }
+                http.reportDeviceSyncStatus(
+                    sessionId = deviceSessionId,
+                    pendingOpsCount = allPendingOps.count { it.status != SyncOpStatus.CONFLICT },
+                    conflictOpsCount = conflictOps.size,
+                    pendingInvoiceIds = allPendingOps.map { it.invoiceId }.filter { it.isNotBlank() }.distinct(),
+                ).getOrThrow()
+                val rawClosed = http.rpc(
                     "fn_close_reception",
                     JSONObject().apply {
                         put("p_invoice_id", invoiceId)
@@ -1932,28 +1836,13 @@ class ReceptionOperationsRepository(
             }
             val note = reason.trim().ifBlank { "Cancelada por administración." }.take(1000)
             if (core.useSupabase) {
-                try {
-                    core.supabaseHttp().rpc(
-                        "fn_cancel_reception",
-                        JSONObject().apply {
-                            put("p_invoice_id", invoiceId)
-                            put("p_reason", note)
-                        },
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    core.supabaseHttp().restPatch(
-                        "invoices",
-                        mapOf("id" to "eq.$invoiceId"),
-                        JSONObject().apply {
-                            put("status", InvoiceStatus.CANCELLED.name)
-                            put("closed_by_uid", uid)
-                            put("closed_by_name", actor.displayName.take(120))
-                            put("closure_notes", note)
-                        }.toString(),
-                    )
-                }
+                core.supabaseHttp().rpc(
+                    "fn_cancel_reception",
+                    JSONObject().apply {
+                        put("p_invoice_id", invoiceId)
+                        put("p_reason", note)
+                    },
+                )
                 core.notifyLocalMutation("invoices")
                 return Result.success(Unit)
             }
@@ -2500,19 +2389,10 @@ class ReceptionOperationsRepository(
                     put("unit_of_measure", cleanUnit ?: JSONObject.NULL)
                     put("presentation", cleanPres ?: JSONObject.NULL)
                 }
-                try {
-                    core.supabaseHttp().rpc(
-                        "fn_save_barcode_mapping",
-                        JSONObject().put("p_mapping", mappingObj),
-                        suppressMissingSchemaErrorLog = true,
-                    )
-                } catch (e: SupabaseException) {
-                    if (!e.isSchemaMissing) throw e
-                    mappingObj.put("verified_by_uid", uid)
-                    mappingObj.put("verified_by_name", actor.displayName.take(120))
-                    mappingObj.put("organization_id", MATHERRAM_ORG_ID)
-                    core.supabaseHttp().restUpsert("barcode_mappings", mappingObj.toString(), onConflict = "id")
-                }
+                core.supabaseHttp().rpc(
+                    "fn_save_barcode_mapping",
+                    JSONObject().put("p_mapping", mappingObj),
+                )
             } else {
                 val docRef = db.collection("barcodeMappings").document(mappingId)
                 val existing = docRef.get().await()

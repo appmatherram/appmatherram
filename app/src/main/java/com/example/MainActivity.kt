@@ -1018,6 +1018,13 @@ internal fun OperationalWorkspaceScaffold(
                                     reason = reason,
                                 )
                             },
+                            onConfirmDefinitiveShortage = { item, reason ->
+                                viewModel.confirmDefinitiveShortage(
+                                    invoiceId = invoiceId,
+                                    itemId = item.id,
+                                    reason = reason,
+                                )
+                            },
                         )
                     }
 

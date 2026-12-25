@@ -24,6 +24,7 @@ import com.example.data.remote.FolderCleanupItem
 import com.example.data.remote.OrphanRecoveryResult
 import com.example.data.remote.ServerDriveDeletionItem
 import com.example.data.remote.SupabaseConfig
+import com.example.data.remote.SupabaseHttpClient
 import com.example.data.remote.SupabaseRealtimeClient
 import com.example.data.repository.DuplicateInvoiceMatch
 import com.example.data.repository.DuplicateLotException
@@ -47,6 +48,7 @@ import com.example.domain.catalog.ProductMatcher
 import com.example.domain.catalog.WarehouseCatalog
 import com.example.domain.model.AccessRequest
 import com.example.domain.model.AuditLog
+import com.example.domain.model.BackendCapabilities
 import com.example.domain.model.BarcodeMapping
 import com.example.domain.model.CompatibilityStatus
 import com.example.domain.model.CountLock
@@ -187,6 +189,7 @@ class MainViewModel(
 ) : ViewModel() {
 
     private val localCache: CatalogLocalCache? = appContext?.let { CatalogLocalCache.getInstance(it) }
+    private val supabaseHttp: SupabaseHttpClient? = appContext?.let { SupabaseHttpClient.getInstance(it) }
     @Volatile
     private var sessionId: String = "ses_${UUID.randomUUID().toString().replace("-", "").take(14)}"
     @Volatile
@@ -272,6 +275,12 @@ class MainViewModel(
     val pendingSyncOpsCount: StateFlow<Int> = localCache?.totalPendingSyncOps
         ?: MutableStateFlow(0).asStateFlow()
 
+    val conflictSyncOps: StateFlow<List<PendingSyncOp>> = localCache?.conflictSyncOps
+        ?: MutableStateFlow<List<PendingSyncOp>>(emptyList()).asStateFlow()
+
+    val backendCapabilities: StateFlow<BackendCapabilities?> = supabaseHttp?.backendCapabilities
+        ?: MutableStateFlow<BackendCapabilities?>(null).asStateFlow()
+
     val pendingDeletionOps: StateFlow<List<PendingSyncOp>> = localCache?.pendingDeletionOps
         ?: MutableStateFlow<List<PendingSyncOp>>(emptyList()).asStateFlow()
 
@@ -317,6 +326,13 @@ class MainViewModel(
         } else {
             withContext(Dispatchers.IO) { localCache.getPendingSyncCountForInvoice(invId) }
         }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), 0)
+
+    val conflictSyncOpsForActiveInvoice: StateFlow<Int> = combine(
+        _activeInvoiceId,
+        conflictSyncOps,
+    ) { invId, ops ->
+        if (invId.isNullOrBlank()) 0 else ops.count { it.invoiceId == invId }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), 0)
 
     val currentAccount: StateFlow<UserAccount?> = _staffAccess
@@ -677,6 +693,7 @@ class MainViewModel(
             val access = userRepository.resolveCurrentStaffAccess()
             _staffAccess.value = access
             if (access is StaffAccessResult.Authorized && isOnline.value && !FirestoreQuotaGuard.isQuotaCooldownActive()) {
+                launch { refreshBackendCapabilities(force = true) }
                 launch { catalogRepository.syncCatalogIncremental(forceFull = false) }
                 launch { loadOperationalSettingsOnce() }
                 launch { loadOpenIncidentsSummaryIfNeeded() }
@@ -698,6 +715,13 @@ class MainViewModel(
         FirestoreDiagnostics.reset()
     }
 
+    fun refreshBackendCapabilities(force: Boolean = true) {
+        if (isPreviewMode || !isOnline.value || !SupabaseConfig.isConfigured) return
+        viewModelScope.launch {
+            supabaseHttp?.fetchBackendCapabilities(forceRefresh = force)
+        }
+    }
+
     fun loadSystemHealthMetrics(force: Boolean = false) {
         if (isPreviewMode) return
         val current = _systemHealthState.value
@@ -707,6 +731,7 @@ class MainViewModel(
         }
         viewModelScope.launch {
             _systemHealthState.value = _systemHealthState.value.copy(isLoading = true, errorMessage = null)
+            refreshBackendCapabilities(force = force)
             val activeConns = realtimeClient?.activeConnectionCount?.value ?: 0
             val state = userRepository.fetchSystemHealthMetrics(activeRealtimeConnections = activeConns)
             _systemHealthState.value = state
@@ -1021,6 +1046,28 @@ class MainViewModel(
             } else {
                 showMessage("Sincronización en segundo plano programada ($pending pendientes).")
             }
+        }
+    }
+
+    fun requeueConflictOp(operationId: String) {
+        val ctx = appContext ?: return
+        val cache = localCache ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                cache.requeueConflictSyncOp(operationId)
+            }
+            OfflineSyncWorker.schedule(ctx, immediate = true)
+            showMessage("Operación en conflicto reencolada para reintento.")
+        }
+    }
+
+    fun discardConflictOp(operationId: String) {
+        val cache = localCache ?: return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                cache.discardConflictSyncOp(operationId)
+            }
+            showMessage("Operación en conflicto descartada manualmente.")
         }
     }
 
@@ -1705,6 +1752,7 @@ class MainViewModel(
                 fiscalUuid = enrichedDraft.fiscalUuid,
                 supplierRfc = enrichedDraft.supplierRfc,
                 serie = enrichedDraft.serie,
+                xmlSha256 = if (!enrichedDraft.localXmlPath.isNullOrBlank()) enrichedDraft.fileSha256 else null,
             )
             dupRes.onFailure { err ->
                 warnings += "No se pudo verificar duplicados en el servidor (${toUserFacingErrorMessage(err, "sin respuesta")})."
@@ -1842,6 +1890,7 @@ class MainViewModel(
         val activeSynonyms = customSynonyms.value
         var associatedProviderCode = ""
 
+        var blockedIncompatible = false
         val nextItems = current.draft.items.map { item ->
             if (item.tempId == tempId) {
                 associatedProviderCode = item.productCode
@@ -1851,15 +1900,20 @@ class MainViewModel(
                     masterProduct = product,
                     customSynonyms = activeSynonyms,
                 )
-                val finalStatus = if (!overrideReason.isNullOrBlank()) {
-                    ProductAssociationStatus.MANUAL_MATCHED
-                } else {
-                    when (eval.status) {
-                        CompatibilityStatus.COMPATIBLE -> ProductAssociationStatus.MANUAL_MATCHED
-                        CompatibilityStatus.INCOMPATIBLE -> ProductAssociationStatus.INCOMPATIBLE
-                        CompatibilityStatus.AMBIGUOUS -> ProductAssociationStatus.DOUBTFUL_MATCH
+                val finalStatus = when (eval.status) {
+                    CompatibilityStatus.COMPATIBLE -> ProductAssociationStatus.MANUAL_MATCHED
+                    CompatibilityStatus.INCOMPATIBLE -> {
+                        blockedIncompatible = true
+                        ProductAssociationStatus.INCOMPATIBLE
+                    }
+                    CompatibilityStatus.AMBIGUOUS -> {
+                        if (!overrideReason.isNullOrBlank()) ProductAssociationStatus.MANUAL_MATCHED
+                        else ProductAssociationStatus.DOUBTFUL_MATCH
                     }
                 }
+                val cleanOverride = if (finalStatus == ProductAssociationStatus.MANUAL_MATCHED) {
+                    overrideReason?.trim()?.ifBlank { null }
+                } else null
                 item.copy(
                     internalProductId = product.internalProductId,
                     matchedProductName = product.productName,
@@ -1867,9 +1921,9 @@ class MainViewModel(
                     matchedCode2 = product.originalCode2,
                     associationStatus = finalStatus,
                     compatibility = eval,
-                    overrideReason = overrideReason?.trim()?.ifBlank { null },
-                    overrideByUid = if (!overrideReason.isNullOrBlank()) actor?.userId else null,
-                    overrideByName = if (!overrideReason.isNullOrBlank()) actor?.displayName else null,
+                    overrideReason = cleanOverride,
+                    overrideByUid = if (cleanOverride != null) actor?.userId else null,
+                    overrideByName = if (cleanOverride != null) actor?.displayName else null,
                 )
             } else item
         }
@@ -1877,6 +1931,10 @@ class MainViewModel(
             draft = current.draft.copy(items = nextItems),
             consolidation = ReceptionCalculator.analyzeDuplicateLines(nextItems),
         )
+        if (blockedIncompatible) {
+            showMessage("Producto incompatible con la factura: selecciona un producto compatible o márcalo como no inventariable.")
+            return
+        }
         if (rememberSupplierEquivalence && actor != null && isOnline.value && !isPreviewMode &&
             associatedProviderCode.isNotBlank() && current.draft.supplierName.isNotBlank()
         ) {
@@ -1961,6 +2019,21 @@ class MainViewModel(
     ) {
         val actor = currentAccount.value ?: return
         if (isPreviewMode || !isOnline.value) return
+        val eval = ProductMatcher.evaluateCompatibility(
+            invoiceDescription = item.description,
+            invoiceProviderCode = item.productCode,
+            masterProduct = product,
+            customSynonyms = customSynonyms.value,
+        )
+        if (eval.status == CompatibilityStatus.INCOMPATIBLE) {
+            showMessage("Producto incompatible con la factura: elige un producto compatible o márcalo como no inventariable.")
+            return
+        }
+        val targetStatus = if (eval.status == CompatibilityStatus.COMPATIBLE || !overrideReason.isNullOrBlank()) {
+            ProductAssociationStatus.MANUAL_MATCHED
+        } else {
+            ProductAssociationStatus.DOUBTFUL_MATCH
+        }
         viewModelScope.launch {
             receptionRepository.updateInvoiceItemCatalogAssociation(
                 actor = actor,
@@ -1970,7 +2043,7 @@ class MainViewModel(
                 matchedProductName = product.productName,
                 catalogCode1 = product.originalCode1,
                 catalogCode2 = product.originalCode2,
-                associationStatus = ProductAssociationStatus.MANUAL_MATCHED,
+                associationStatus = targetStatus,
                 justification = "Asociado manualmente en factura por ${actor.displayName}",
                 overrideReason = overrideReason,
             ).fold(
@@ -2239,6 +2312,23 @@ class MainViewModel(
         if (!isOnline.value) {
             showMessage("Se requiere conexión con el servidor para registrar la factura.")
             return
+        }
+        val activeDraftItems = current.draft.items.filter { !it.excludedNonInventory }
+        if (!saveAsPendingValidation) {
+            val incompatibleCount = activeDraftItems.count { it.associationStatus == ProductAssociationStatus.INCOMPATIBLE }
+            if (incompatibleCount > 0) {
+                showMessage("Hay $incompatibleCount partida(s) incompatibles; resuélvelas o exclúyelas antes de abrir recepción.")
+                return
+            }
+            val unresolvedCount = activeDraftItems.count {
+                it.associationStatus == ProductAssociationStatus.PENDING ||
+                    it.associationStatus == ProductAssociationStatus.DOUBTFUL_MATCH ||
+                    it.internalProductId.isNullOrBlank()
+            }
+            if (unresolvedCount > 0) {
+                showMessage("Aún hay $unresolvedCount partida(s) sin asociación confirmada; resuélvelas o guarda en espera de autorización.")
+                return
+            }
         }
         if (current.duplicateMatch != null &&
             !current.duplicateMatch.isCancelledHistory &&
@@ -2561,6 +2651,7 @@ class MainViewModel(
         observations: String,
         boxOrLotId: String,
         operationIdOverride: String? = null,
+        markComplete: Boolean = false,
         onConfirmed: () -> Unit,
     ) {
         val actor = currentAccount.value ?: return
@@ -2613,6 +2704,7 @@ class MainViewModel(
                 employeeUid = actor.userId,
                 employeeName = actor.displayName,
                 observations = observations.ifBlank { null },
+                recordType = if (zeroConfirmed) "NO_ARRIVAL_CONFIRMATION" else if (markComplete) "DEFINITIVE_SHORTAGE_CONFIRMATION" else "MOVEMENT",
             )
             val combinedMoves = existingMoves + moveObj
             previewMovementsByInvoice.value = previewMovementsByInvoice.value + (invoiceId to combinedMoves)
@@ -2635,7 +2727,7 @@ class MainViewModel(
             previewItemsByInvoice.value = previewItemsByInvoice.value + (invoiceId to updatedItems)
             recalculatePreviewInvoice(invoiceId, updatedItems, combinedMoves)
             _activeLockState.value = ActiveCountLockState()
-            showMessage("Movimiento parcial registrado.")
+            showMessage(if (markComplete && agg.difference < 0L) "Faltante definitivo registrado." else "Movimiento registrado.")
             onConfirmed()
             return
         }
@@ -2654,6 +2746,7 @@ class MainViewModel(
                         observations = observations,
                         allocations = allocations,
                         pendingUpload = true,
+                        markComplete = markComplete,
                         savedAtEpochMs = System.currentTimeMillis(),
                     ),
                 )
@@ -2817,6 +2910,7 @@ class MainViewModel(
                         observations = observations,
                         allocations = updatedDraftAllocs,
                         pendingUpload = true,
+                        markComplete = markComplete,
                         savedAtEpochMs = System.currentTimeMillis(),
                     ),
                 )
@@ -2845,6 +2939,7 @@ class MainViewModel(
                 boxOrLotId = boxOrLotId,
                 evidencePhotos = evidenceRecords,
                 sessionId = activeSessionId,
+                markComplete = markComplete,
             ).fold(
                 onSuccess = {
                     lockRenewalJob?.cancel()
@@ -2853,7 +2948,13 @@ class MainViewModel(
                     preferencesStore.clearCountDraft(invoiceId, itemId)
                     uploadedTempFilesToCleanup.forEach { EvidencePhotoManager.cleanupLocalPath(it) }
                     _activeLockState.value = ActiveCountLockState()
-                    showMessage("Movimiento confirmado y sincronizado.")
+                    showMessage(
+                        if (markComplete && !zeroConfirmed) {
+                            "Conteo guardado con faltante definitivo."
+                        } else {
+                            "Movimiento confirmado y sincronizado."
+                        },
+                    )
                     onConfirmed()
                 },
                 onFailure = { error ->
@@ -2879,6 +2980,7 @@ class MainViewModel(
                                 observations = observations,
                                 allocations = updatedDraftAllocs,
                                 pendingUpload = true,
+                                markComplete = markComplete,
                                 savedAtEpochMs = System.currentTimeMillis(),
                             ),
                         )
@@ -2890,6 +2992,93 @@ class MainViewModel(
                     } else {
                         _activeLockState.value = _activeLockState.value.copy(isSubmitting = false)
                         showMessage(toUserFacingErrorMessage(error, "No se pudo confirmar el movimiento."))
+                    }
+                },
+            )
+        }
+    }
+
+    fun confirmDefinitiveShortage(
+        invoiceId: String,
+        itemId: String,
+        reason: String,
+        onCompleted: () -> Unit = {},
+    ) {
+        val actor = currentAccount.value ?: return
+        val cleanReason = reason.trim()
+        if (cleanReason.length < 4) {
+            showMessage("Indica un motivo de faltante definitivo (mínimo 4 caracteres).")
+            return
+        }
+        if (isPreviewMode) {
+            val items = previewItemsByInvoice.value[invoiceId].orEmpty()
+            val item = items.firstOrNull { it.id == itemId } ?: return
+            val opId = "short_${itemId}_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+            val existingMoves = previewMovementsByInvoice.value[invoiceId].orEmpty()
+            val moveObj = ReceptionMovement(
+                id = opId,
+                operationId = opId,
+                invoiceId = invoiceId,
+                itemId = itemId,
+                providerCode = item.productCode,
+                invoiceDescription = item.description,
+                expectedInvoiceQuantity = item.expectedQuantity,
+                receivedQuantity = 0L,
+                shelfQuantity = 0L,
+                warehouseQuantity = 0L,
+                employeeUid = actor.userId,
+                employeeName = actor.displayName,
+                observations = cleanReason,
+                recordType = "DEFINITIVE_SHORTAGE_CONFIRMATION",
+            )
+            val combinedMoves = existingMoves + moveObj
+            previewMovementsByInvoice.value = previewMovementsByInvoice.value + (invoiceId to combinedMoves)
+            val agg = ReceptionCalculator.aggregateItemMovements(item, combinedMoves, invoiceIsClosed = false)
+            val updatedItems = items.map {
+                if (it.id == itemId) {
+                    it.copy(
+                        status = agg.status.name,
+                        receivedQuantity = agg.totalReceived,
+                        shelfQuantity = agg.totalShelf,
+                        warehouseQuantity = agg.totalWarehouse,
+                        difference = agg.difference,
+                        movementCount = agg.movementCount.toLong(),
+                        observations = cleanReason,
+                    )
+                } else it
+            }
+            previewItemsByInvoice.value = previewItemsByInvoice.value + (invoiceId to updatedItems)
+            recalculatePreviewInvoice(invoiceId, updatedItems, combinedMoves)
+            _activeLockState.value = ActiveCountLockState()
+            showMessage("Faltante definitivo registrado.")
+            onCompleted()
+            return
+        }
+        viewModelScope.launch {
+            val activeSession = ensureSessionId()
+            receptionRepository.finalizeItemShortage(
+                actor = actor,
+                invoiceId = invoiceId,
+                itemId = itemId,
+                reason = cleanReason,
+                sessionId = activeSession,
+            ).fold(
+                onSuccess = {
+                    lockRenewalJob?.cancel()
+                    lockRenewalJob = null
+                    _activeLockState.value = ActiveCountLockState()
+                    showMessage("Faltante definitivo confirmado sin duplicar conteos.")
+                    onCompleted()
+                },
+                onFailure = { error ->
+                    if (error is PendingSyncQueuedException) {
+                        lockRenewalJob?.cancel()
+                        lockRenewalJob = null
+                        _activeLockState.value = ActiveCountLockState()
+                        showMessage("Faltante definitivo en cola offline; se sincronizará al volver la conexión.")
+                        onCompleted()
+                    } else {
+                        showMessage(toUserFacingErrorMessage(error, "No se pudo confirmar el faltante definitivo."))
                     }
                 },
             )
@@ -2909,6 +3098,7 @@ class MainViewModel(
             observations = draft.observations,
             boxOrLotId = draft.boxOrLotId,
             operationIdOverride = draft.operationId,
+            markComplete = draft.markComplete,
             onConfirmed = {},
         )
     }

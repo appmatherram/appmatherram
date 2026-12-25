@@ -231,6 +231,7 @@ class LocalPreferencesStore(private val context: Context) {
             put("evidencePhotoUri", draft.evidencePhotoUri ?: "")
             put("allocations", allocArray)
             put("pendingUpload", draft.pendingUpload)
+            put("markComplete", draft.markComplete)
             put("savedAtEpochMs", draft.savedAtEpochMs)
         }.toString()
         context.matherramDataStore.edit { prefs ->
@@ -325,6 +326,7 @@ class LocalPreferencesStore(private val context: Context) {
             evidencePhotoUri = obj.optString("evidencePhotoUri", "").ifBlank { null },
             allocations = allocs,
             pendingUpload = obj.optBoolean("pendingUpload", false),
+            markComplete = obj.optBoolean("markComplete", false),
             savedAtEpochMs = obj.optLong("savedAtEpochMs", 0L),
         )
     }.getOrNull()

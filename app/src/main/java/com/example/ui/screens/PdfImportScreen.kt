@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.import.DocumentScanPdfBuilder
+import com.example.domain.catalog.LocalProductComparator
 import com.example.domain.model.CompatibilityStatus
 import com.example.domain.model.ExtractedLineItemDraft
 import com.example.domain.model.MasterProduct
@@ -503,10 +504,19 @@ fun PdfImportScreen(
                     var dateInput by remember(draft.fileSha256) { mutableStateOf(draft.invoiceDate) }
                     var uuidInput by remember(draft.fileSha256) { mutableStateOf(draft.fiscalUuid.orEmpty()) }
 
+                    val activeDraftItems = draft.items.filter { !it.excludedNonInventory }
+                    val incompatibleCount = activeDraftItems.count { it.associationStatus == ProductAssociationStatus.INCOMPATIBLE }
+                    val unresolvedAssociationCount = activeDraftItems.count {
+                        it.associationStatus == ProductAssociationStatus.PENDING ||
+                            it.associationStatus == ProductAssociationStatus.DOUBTFUL_MATCH ||
+                            it.internalProductId.isNullOrBlank()
+                    }
                     val canProceedDuplicate = duplicate == null ||
                         (account.roleEnum.canManageSettings() && settings.allowAdminDuplicateOverride && duplicateOverrideReason.trim().length >= 8)
                     val validHeader = folioInput.isNotBlank() && supplierInput.isNotBlank() && dateInput.isNotBlank() &&
-                        draft.items.any { !it.excludedNonInventory } && draft.items.none { !it.excludedNonInventory && it.productCode.isBlank() }
+                        activeDraftItems.isNotEmpty() && activeDraftItems.none { it.productCode.isBlank() }
+                    val canOpenReceptionNow = isOnline && validHeader && canProceedDuplicate &&
+                        !reviewState.isSaving && incompatibleCount == 0 && unresolvedAssociationCount == 0
 
                     Column(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
@@ -933,6 +943,22 @@ fun PdfImportScreen(
                                 .padding(MatherramSpacing.md),
                             verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                         ) {
+                            if (incompatibleCount > 0 || unresolvedAssociationCount > 0) {
+                                Text(
+                                    text = buildString {
+                                        if (incompatibleCount > 0) {
+                                            append("$incompatibleCount partida(s) incompatibles bloquean el paso directo a recepción. ")
+                                        }
+                                        if (unresolvedAssociationCount > 0) {
+                                            append("$unresolvedAssociationCount partida(s) sin asociación confirmada en catálogo. ")
+                                        }
+                                        append("Asocia un producto compatible, marca No inventariable o guarda en espera de autorización.")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (incompatibleCount > 0) ext.statusIncident else ext.statusReview,
+                                    modifier = Modifier.testTag("pdf_association_gate_banner"),
+                                )
+                            }
                             MatherramPrimaryButton(
                                 text = "Confirmar y abrir recepción",
                                 onClick = {
@@ -941,7 +967,7 @@ fun PdfImportScreen(
                                         if (duplicate != null) duplicateOverrideReason.trim() else null,
                                     )
                                 },
-                                enabled = isOnline && validHeader && canProceedDuplicate && !reviewState.isSaving,
+                                enabled = canOpenReceptionNow,
                                 loading = reviewState.isSaving,
                                 icon = Icons.Default.Check,
                                 accentStyle = true,
@@ -972,7 +998,8 @@ fun PdfImportScreen(
         CatalogPickerDialog(
             title = "Vincular catálogo · ${target.productCode}",
             invoiceDescription = target.description,
-            canOverrideIncompatible = account.roleEnum.canApproveCorrections(),
+            invoiceProviderCode = target.productCode,
+            canOverrideIncompatible = false,
             catalogViewModel = catalogViewModel,
             showRememberToggle = true,
             onDismiss = { associatingItem = null },
@@ -1205,6 +1232,7 @@ fun CatalogPickerDialog(
     canOverrideIncompatible: Boolean,
     catalogViewModel: CatalogAndSearchViewModel,
     onDismiss: () -> Unit,
+    invoiceProviderCode: String = "",
     showRememberToggle: Boolean = false,
     onSelectProductWithPreference: ((MasterProduct, String?, Boolean) -> Unit)? = null,
     onSelectProduct: (MasterProduct, String?) -> Unit = { _, _ -> },
@@ -1221,6 +1249,16 @@ fun CatalogPickerDialog(
         if (query.isBlank()) recent.take(30)
         else (searchResults as? UiState.Success)?.data.orEmpty().take(30)
     }
+    val selectedCompatibility = remember(selected, invoiceDescription, invoiceProviderCode) {
+        selected?.let { prod ->
+            LocalProductComparator.evaluateCompatibility(
+                invoiceDescription = invoiceDescription,
+                invoiceProviderCode = invoiceProviderCode,
+                masterProduct = prod,
+            )
+        }
+    }
+    val isSelectedIncompatible = selectedCompatibility?.status == CompatibilityStatus.INCOMPATIBLE
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1279,14 +1317,27 @@ fun CatalogPickerDialog(
                         }
                     }
                 }
-                if (canOverrideIncompatible && selected != null) {
+                if (isSelectedIncompatible && selectedCompatibility != null) {
+                    StatusTag(
+                        label = "Producto incompatible — no se puede asociar",
+                        tone = StatusTone.INCIDENT,
+                    )
+                    Text(
+                        text = selectedCompatibility.justification.ifBlank {
+                            "El producto seleccionado no coincide con la descripción de la factura. Elige otro compatible o márcalo como no inventariable."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.statusIncident,
+                    )
+                }
+                if (canOverrideIncompatible && selected != null && !isSelectedIncompatible) {
                     MatherramTextField(
                         value = overrideReason,
                         onValueChange = { overrideReason = it },
                         label = "Nota (opcional)",
                     )
                 }
-                if (showRememberToggle && selected != null) {
+                if (showRememberToggle && selected != null && !isSelectedIncompatible) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1309,7 +1360,7 @@ fun CatalogPickerDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = selected != null,
+                enabled = selected != null && !isSelectedIncompatible,
                 onClick = {
                     selected?.let { prod ->
                         val reason = overrideReason.trim().ifBlank { null }

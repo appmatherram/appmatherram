@@ -312,6 +312,9 @@ object ReceptionCalculator {
             val totalShelf = activeMovements.sumOf { it.shelfQuantity }
             val totalWarehouse = activeMovements.sumOf { it.warehouseQuantity }
             val anyZeroConfirm = activeMovements.any { it.recordType == "NO_ARRIVAL_CONFIRMATION" } || item.zeroConfirmed
+            val anyDefinitiveShortageConfirm = activeMovements.any {
+                it.recordType == "DEFINITIVE_SHORTAGE_CONFIRMATION" || it.recordType == "NO_ARRIVAL_CONFIRMATION"
+            } || (item.statusEnum == ItemCountStatus.DISCREPANCY && (item.difference ?: 0L) < 0L)
             activeMovements.forEach { mv ->
                 mv.allocations.forEach { alloc ->
                     if (alloc.warehouseId.isNotBlank() && alloc.quantity > 0L) {
@@ -320,11 +323,11 @@ object ReceptionCalculator {
                 }
             }
             val diff = totalReceived - item.expectedQuantity
+            val isDefinitiveShort = diff < 0L && (invoiceIsClosed || anyDefinitiveShortageConfirm || (totalReceived == 0L && anyZeroConfirm))
             val status = when {
                 diff == 0L -> ItemCountStatus.EXACT
-                totalReceived == 0L && anyZeroConfirm -> ItemCountStatus.DISCREPANCY
                 totalReceived > item.expectedQuantity -> ItemCountStatus.DISCREPANCY
-                invoiceIsClosed -> ItemCountStatus.DISCREPANCY
+                isDefinitiveShort -> ItemCountStatus.DISCREPANCY
                 else -> ItemCountStatus.PARTIAL
             }
             return ItemAggregationSummary(
@@ -336,8 +339,8 @@ object ReceptionCalculator {
                 difference = diff,
                 movementCount = activeMovements.size,
                 status = status,
-                isDefinitiveShortage = diff < 0L && (invoiceIsClosed || (totalReceived == 0L && anyZeroConfirm)),
-                isPartialWhileOpen = diff < 0L && !invoiceIsClosed && !(totalReceived == 0L && anyZeroConfirm),
+                isDefinitiveShortage = isDefinitiveShort,
+                isPartialWhileOpen = diff < 0L && !isDefinitiveShort,
                 warehouseBreakdown = warehouseMap,
             )
         }
@@ -348,6 +351,11 @@ object ReceptionCalculator {
         val warehouse = item.warehouseQuantity ?: (received - shelf).coerceAtLeast(0L)
         val counted = item.statusEnum.isCounted()
         val diff = if (counted) received - item.expectedQuantity else -item.expectedQuantity
+        val legacyDefinitive = counted && diff < 0L && (
+            invoiceIsClosed ||
+                item.zeroConfirmed ||
+                (item.statusEnum == ItemCountStatus.DISCREPANCY && (item.difference ?: 0L) < 0L)
+            )
         return ItemAggregationSummary(
             itemId = item.id,
             expectedQuantity = item.expectedQuantity,
@@ -357,8 +365,8 @@ object ReceptionCalculator {
             difference = diff,
             movementCount = if (counted) 1 else 0,
             status = item.statusEnum,
-            isDefinitiveShortage = counted && diff < 0L && (invoiceIsClosed || item.zeroConfirmed),
-            isPartialWhileOpen = counted && diff < 0L && !invoiceIsClosed && !item.zeroConfirmed,
+            isDefinitiveShortage = legacyDefinitive,
+            isPartialWhileOpen = counted && diff < 0L && !legacyDefinitive,
             warehouseBreakdown = emptyMap(),
         )
     }

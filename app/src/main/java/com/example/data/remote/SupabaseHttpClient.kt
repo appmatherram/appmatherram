@@ -6,6 +6,8 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import androidx.annotation.VisibleForTesting
+import com.example.domain.model.BackendCapabilities
+import com.example.domain.model.MATHERRAM_ORG_ID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,6 +88,9 @@ class SupabaseHttpClient private constructor(
 
     private val _isServerPaused = MutableStateFlow(false)
     val isServerPaused: StateFlow<Boolean> = _isServerPaused.asStateFlow()
+
+    private val _backendCapabilities = MutableStateFlow<BackendCapabilities?>(null)
+    val backendCapabilities: StateFlow<BackendCapabilities?> = _backendCapabilities.asStateFlow()
 
     val currentUserId: String?
         get() = _session.value?.userId
@@ -262,6 +267,7 @@ class SupabaseHttpClient private constructor(
                 sessionGeneration.incrementAndGet()
                 val t = _session.value?.accessToken
                 saveSession(null)
+                _backendCapabilities.value = null
                 t
             }
             if (!tokenToRevoke.isNullOrBlank() && (baseUrlOverride != null || SupabaseConfig.isConfigured)) {
@@ -352,6 +358,101 @@ class SupabaseHttpClient private constructor(
                 .build()
             executeRawRequest(req, raw.length.toLong(), suppressMissingSchemaErrorLog)
         }
+
+    suspend fun fetchBackendCapabilities(forceRefresh: Boolean = false): Result<BackendCapabilities> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (!forceRefresh) {
+                    _backendCapabilities.value?.let { cached ->
+                        if ((System.currentTimeMillis() - cached.checkedAtEpochMs) < 60_000L && cached.isAudit20261225Ready) {
+                            return@withContext Result.success(cached)
+                        }
+                    }
+                }
+                val raw = rpc("fn_get_backend_capabilities", JSONObject(), suppressMissingSchemaErrorLog = true)
+                val obj = JSONObject(raw)
+                val caps = BackendCapabilities(
+                    schemaVersion = obj.optString("schema_version", ""),
+                    organizationId = obj.optString("organization_id", MATHERRAM_ORG_ID),
+                    supportsDefinitiveShortage = obj.optBoolean("supports_definitive_shortage", false),
+                    supportsBackendCapabilities = obj.optBoolean("supports_backend_capabilities", false),
+                    supportsDualShaDuplicateCheck = obj.optBoolean("supports_dual_sha_duplicate_check", false),
+                    supportsDeviceSyncHeartbeats = obj.optBoolean("supports_device_sync_heartbeats", false),
+                    supportsFullIdempotency = obj.optBoolean("supports_full_idempotency", false),
+                    supportsCanonicalAssociations = obj.optBoolean("supports_canonical_associations", false),
+                    supportsCatalogDeltaKeyset = obj.optBoolean("supports_catalog_delta_keyset", false),
+                    checkedAtEpochMs = System.currentTimeMillis(),
+                )
+                _backendCapabilities.value = caps
+                Result.success(caps)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SupabaseException) {
+                if (e.isSchemaMissing) {
+                    val missing = BackendCapabilities(
+                        schemaVersion = "missing",
+                        organizationId = MATHERRAM_ORG_ID,
+                        checkedAtEpochMs = System.currentTimeMillis(),
+                    )
+                    _backendCapabilities.value = missing
+                    Result.failure(
+                        SupabaseException(
+                            httpStatus = e.httpStatus,
+                            message = "El servidor Supabase aún no tiene aplicadas las funciones obligatorias de auditoría (migración 202612250001). Aplícalas antes de continuar.",
+                            isSchemaMissing = true,
+                            category = SupabaseErrorCategory.BACKEND_CAPABILITY_MISSING,
+                            errorCode = "BACKEND_CAPABILITY_MISSING",
+                        ),
+                    )
+                } else {
+                    Result.failure(e)
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun requireBackendCapability(
+        check: (BackendCapabilities) -> Boolean,
+        featureName: String,
+    ): BackendCapabilities {
+        val caps = fetchBackendCapabilities(forceRefresh = _backendCapabilities.value?.isAudit20261225Ready != true).getOrThrow()
+        if (!check(caps)) {
+            throw SupabaseException(
+                httpStatus = 428,
+                message = "El backend actual no soporta '$featureName' (versión ${caps.schemaVersion.ifBlank { "desconocida" }}). Aplica las migraciones pendientes.",
+                isSchemaMissing = true,
+                category = SupabaseErrorCategory.BACKEND_CAPABILITY_MISSING,
+                errorCode = "BACKEND_CAPABILITY_MISSING",
+            )
+        }
+        return caps
+    }
+
+    suspend fun reportDeviceSyncStatus(
+        sessionId: String,
+        pendingOpsCount: Int,
+        conflictOpsCount: Int,
+        pendingInvoiceIds: List<String>,
+        lastError: String? = null,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val cleanSession = sessionId.trim().take(128).ifBlank { "device_unknown" }
+            val params = JSONObject().apply {
+                put("p_session_id", cleanSession)
+                put("p_pending_ops_count", pendingOpsCount.coerceAtLeast(0))
+                put("p_conflict_ops_count", conflictOpsCount.coerceAtLeast(0))
+                put("p_pending_invoice_ids", JSONArray(pendingInvoiceIds.filter { it.isNotBlank() }.distinct().take(100)))
+                put("p_last_error", lastError?.trim()?.take(240)?.ifBlank { null } ?: JSONObject.NULL)
+            }
+            rpc("fn_report_device_sync_status", params, suppressMissingSchemaErrorLog = true)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
     suspend fun restGet(table: String, queryParams: Map<String, String> = emptyMap()): JSONArray =
         withContext(Dispatchers.IO) {
@@ -630,12 +731,30 @@ class SupabaseHttpClient private constructor(
                 if (plain.isNotBlank() && !plain.startsWith("<")) plain.take(160) else ""
             }
 
+            val structuredErrorCode = listOf(
+                "SESSION_LOCK_CONFLICT",
+                "IDEMPOTENCY_CONFLICT",
+                "INCOMPATIBLE_ASSOCIATION_BLOCKED",
+                "EVIDENCE_DRIVE_FILE_REQUIRED",
+                "MULTI_DEVICE_SYNC_PENDING",
+                "BACKEND_CAPABILITY_MISSING",
+                "DUPLICATE_INVOICE",
+                "IMPORT_SESSION_CONFLICT",
+                "DEFINITIVE_SHORTAGE_ALREADY_RECORDED",
+                "ZERO_CONFIRMATION_REQUIRED",
+                "TOMBSTONE_DELETED",
+                "EVIDENCE_PHOTO_REQUIRED",
+            ).firstOrNull { code ->
+                extractedMsg.contains(code, ignoreCase = true) || rawBody.contains(code, ignoreCase = true)
+            }
+
             return when (statusCode) {
                 540, 503 -> SupabaseException(
                     httpStatus = statusCode,
                     message = "El servicio estuvo en reposo temporal. Intenta de nuevo en unos segundos.",
                     isServerPaused = true,
                     category = SupabaseErrorCategory.SERVER_BUSY,
+                    errorCode = structuredErrorCode,
                 )
                 429 -> SupabaseException(
                     httpStatus = statusCode,
@@ -646,12 +765,14 @@ class SupabaseHttpClient private constructor(
                     },
                     isRateLimited = true,
                     category = SupabaseErrorCategory.SERVER_BUSY,
+                    errorCode = structuredErrorCode,
                 )
                 401 -> SupabaseException(
                     httpStatus = statusCode,
                     message = extractedMsg.ifBlank { "Tu sesión expiró o las credenciales son incorrectas." },
                     isAuthExpired = true,
                     category = SupabaseErrorCategory.EXPIRED_SESSION,
+                    errorCode = structuredErrorCode,
                 )
                 403 -> {
                     val suspended = extractedMsg.contains("suspend", ignoreCase = true) ||
@@ -661,34 +782,39 @@ class SupabaseHttpClient private constructor(
                         httpStatus = statusCode,
                         message = extractedMsg.ifBlank { "Acceso denegado: verifica que tu cuenta siga activa y autorizada." },
                         category = if (suspended) SupabaseErrorCategory.SUSPENDED_ACCOUNT else SupabaseErrorCategory.PERMISSION_DENIED,
+                        errorCode = structuredErrorCode,
                     )
                 }
                 409 -> SupabaseException(
                     httpStatus = statusCode,
                     message = extractedMsg.ifBlank { "Otro usuario actualizó este registro al mismo tiempo. Refresca e intenta de nuevo." },
                     category = SupabaseErrorCategory.VERSION_CONFLICT,
+                    errorCode = structuredErrorCode,
                 )
                 400, 422 -> SupabaseException(
                     httpStatus = statusCode,
                     message = extractedMsg.ifBlank { "Los datos enviados no son válidos para completar la operación." },
                     isSchemaMissing = isSchemaMissing,
                     category = if (isSchemaMissing) SupabaseErrorCategory.SCHEMA_MISSING else SupabaseErrorCategory.VALIDATION_ERROR,
+                    errorCode = structuredErrorCode,
                 )
                 404 -> SupabaseException(
                     httpStatus = statusCode,
                     message = if (isSchemaMissing) {
-                        "Trabajando con compatibilidad local mientras se actualiza el servidor."
+                        "La función solicitada requiere compatibilidad local mientras se aplican las actualizaciones pendientes del servidor."
                     } else {
                         extractedMsg.ifBlank { "El servicio no está disponible temporalmente. Intenta de nuevo en unos momentos." }
                     },
                     isSchemaMissing = isSchemaMissing,
                     category = if (isSchemaMissing) SupabaseErrorCategory.SCHEMA_MISSING else SupabaseErrorCategory.SERVER_UNREACHABLE,
+                    errorCode = structuredErrorCode ?: if (isSchemaMissing) "BACKEND_CAPABILITY_MISSING" else null,
                 )
                 else -> SupabaseException(
                     httpStatus = statusCode,
                     message = extractedMsg.ifBlank { "No se pudo completar la operación en el servidor." },
                     isSchemaMissing = isSchemaMissing,
                     category = if (statusCode >= 500) SupabaseErrorCategory.SERVER_UNREACHABLE else SupabaseErrorCategory.UNKNOWN,
+                    errorCode = structuredErrorCode,
                 )
             }
         }

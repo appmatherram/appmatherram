@@ -163,6 +163,9 @@ fun CountCaptureScreen(
     var pendingCameraRawPath by remember { mutableStateOf<String?>(null) }
 
     var showZeroConfirmDialog by remember { mutableStateOf(false) }
+    var markDefinitiveShortageOnSave by rememberSaveable(itemId) { mutableStateOf(false) }
+    var showDefinitiveShortageDialog by remember { mutableStateOf(false) }
+    var shortageReasonInput by rememberSaveable(itemId) { mutableStateOf("") }
     var postSaveSuccess by rememberSaveable(itemId) { mutableStateOf(false) }
 
     LaunchedEffect(savedDraft) {
@@ -177,6 +180,7 @@ fun CountCaptureScreen(
             }
             boxOrLotId = d.boxOrLotId
             observations = d.observations
+            markDefinitiveShortageOnSave = d.markComplete
             allocations.clear()
             allocations.addAll(d.allocations)
             draftLoaded = true
@@ -514,9 +518,19 @@ fun CountCaptureScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                     ) {
+                        val isAlreadyDefinitiveShortage = itemAggregation?.isDefinitiveShortage == true
+                        val isOpenPartial = alreadyReceived in 1 until expectedQty && !isAlreadyDefinitiveShortage
                         StatusTag(
-                            label = "Contado previo: $alreadyReceived / $expectedQty",
-                            tone = if (alreadyReceived > 0) StatusTone.REVIEW else StatusTone.NEUTRAL,
+                            label = when {
+                                isAlreadyDefinitiveShortage -> "Faltante definitivo ($alreadyReceived / $expectedQty)"
+                                isOpenPartial -> "Recepción parcial ($alreadyReceived / $expectedQty)"
+                                else -> "Contado previo: $alreadyReceived / $expectedQty"
+                            },
+                            tone = when {
+                                isAlreadyDefinitiveShortage -> StatusTone.INCIDENT
+                                isOpenPartial -> StatusTone.REVIEW
+                                else -> StatusTone.NEUTRAL
+                            },
                         )
                         if (itemAggregation != null && itemAggregation.movementCount > 0) {
                             StatusTag(
@@ -524,6 +538,19 @@ fun CountCaptureScreen(
                                 tone = StatusTone.NEUTRAL,
                             )
                         }
+                    }
+                    if (alreadyReceived in 1 until expectedQty &&
+                        itemAggregation?.isDefinitiveShortage != true &&
+                        activeInvoice?.statusEnum?.isTerminal() != true
+                    ) {
+                        MatherramSecondaryButton(
+                            text = "Confirmar faltante definitivo ($remainingExpected pzas)",
+                            icon = MatherramIcons.WarningAmber,
+                            destructive = true,
+                            onClick = { showDefinitiveShortageDialog = true },
+                            modifier = Modifier.fillMaxWidth(),
+                            testTag = "count_finalize_shortage_button",
+                        )
                     }
                     if (savedDraft != null) {
                         StatusTag(
@@ -605,15 +632,21 @@ fun CountCaptureScreen(
                     if (receivedQty != null) {
                         val cumulativeAfter = alreadyReceived + receivedQty
                         val diff = cumulativeAfter - expectedQty
+                        val effectiveMarkComplete = markDefinitiveShortageOnSave && receivedQty > 0 && diff < 0
                         val (tone, verdictText, icon) = when {
                             diff == 0 -> Triple(
                                 StatusTone.CORRECT,
                                 "Cuadra exacto ($cumulativeAfter / $expectedQty pzas)",
                                 Icons.Default.CheckCircle,
                             )
+                            diff < 0 && effectiveMarkComplete -> Triple(
+                                StatusTone.INCIDENT,
+                                "Faltante definitivo ($cumulativeAfter / $expectedQty · faltan ${abs(diff)})",
+                                MatherramIcons.ErrorOutline,
+                            )
                             diff < 0 -> Triple(
                                 StatusTone.REVIEW,
-                                "Parcial ($cumulativeAfter / $expectedQty) · faltan ${abs(diff)}",
+                                "Recepción parcial ($cumulativeAfter / $expectedQty · faltan ${abs(diff)})",
                                 MatherramIcons.WarningAmber,
                             )
                             else -> Triple(
@@ -623,6 +656,39 @@ fun CountCaptureScreen(
                             )
                         }
                         StatusTag(label = verdictText, tone = tone, icon = icon)
+
+                        if (receivedQty > 0 && diff < 0 && activeInvoice?.statusEnum?.isTerminal() != true) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clip(MaterialTheme.shapes.small)
+                                    .background(if (markDefinitiveShortageOnSave) ext.statusIncidentSurface else ext.surfaceSubtle)
+                                    .border(
+                                        1.dp,
+                                        if (markDefinitiveShortageOnSave) ext.statusIncident else ext.divider,
+                                        MaterialTheme.shapes.small,
+                                    )
+                                    .clickable { markDefinitiveShortageOnSave = !markDefinitiveShortageOnSave }
+                                    .padding(end = MatherramSpacing.sm)
+                                    .testTag("count_mark_complete_shortage_row"),
+                            ) {
+                                Checkbox(
+                                    checked = markDefinitiveShortageOnSave,
+                                    onCheckedChange = { markDefinitiveShortageOnSave = it },
+                                    colors = CheckboxDefaults.colors(checkedColor = ext.brandRed),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("count_mark_complete_shortage_checkbox"),
+                                )
+                                Text(
+                                    text = "Confirmar faltante definitivo al guardar (las ${abs(diff)} restantes no llegaron)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (markDefinitiveShortageOnSave) ext.statusIncident else ext.textSecondary,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -978,6 +1044,10 @@ fun CountCaptureScreen(
                         .padding(MatherramSpacing.md),
                     horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                 ) {
+                    val effectiveMarkCompleteOnSubmit = markDefinitiveShortageOnSave &&
+                        (receivedQty ?: 0) > 0 &&
+                        (alreadyReceived + (receivedQty ?: 0)) < expectedQty &&
+                        activeInvoice?.statusEnum?.isTerminal() != true
                     if (useLocalDraftMode) {
                         MatherramSecondaryButton(
                             text = "Guardar borrador",
@@ -1000,6 +1070,7 @@ fun CountCaptureScreen(
                                         observations = observations.trim(),
                                         allocations = allocations.toList(),
                                         pendingUpload = true,
+                                        markComplete = effectiveMarkCompleteOnSubmit,
                                         savedAtEpochMs = System.currentTimeMillis(),
                                     ),
                                 )
@@ -1013,7 +1084,7 @@ fun CountCaptureScreen(
                             compressingAllocId == null &&
                             !lockState.isSubmitting
                         MatherramPrimaryButton(
-                            text = "Confirmar conteo",
+                            text = if (effectiveMarkCompleteOnSubmit) "Confirmar faltante definitivo" else "Confirmar conteo",
                             icon = Icons.Default.CheckCircle,
                             enabled = canSubmit,
                             loading = lockState.isSubmitting,
@@ -1035,6 +1106,7 @@ fun CountCaptureScreen(
                                         zeroConfirmed = false,
                                         observations = observations.trim(),
                                         boxOrLotId = boxOrLotId.trim(),
+                                        markComplete = effectiveMarkCompleteOnSubmit,
                                         onConfirmed = { postSaveSuccess = true },
                                     )
                                 }
@@ -1046,6 +1118,55 @@ fun CountCaptureScreen(
                 }
             }
         }
+    }
+
+    if (showDefinitiveShortageDialog && item != null) {
+        val cleanReason = shortageReasonInput.trim()
+        AlertDialog(
+            onDismissRequest = { showDefinitiveShortageDialog = false },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Confirmar faltante definitivo", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "Facturadas: $expectedQty · Contadas hasta ahora: $alreadyReceived · Faltante definitivo: $remainingExpected pzas.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        text = "No se duplicarán conteos anteriores ni se inventarán piezas en cero; la partida quedará cerrada como faltante definitivo.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary,
+                    )
+                    MatherramTextField(
+                        value = shortageReasonInput,
+                        onValueChange = { shortageReasonInput = it },
+                        label = "Motivo del faltante definitivo *",
+                        placeholder = "Ej. Proveedor envió caja incompleta",
+                        singleLine = false,
+                        testTag = "count_shortage_reason_input",
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = cleanReason.length >= 4,
+                    onClick = {
+                        showDefinitiveShortageDialog = false
+                        viewModel.confirmDefinitiveShortage(
+                            invoiceId = invoiceId,
+                            itemId = itemId,
+                            reason = cleanReason,
+                            onCompleted = { postSaveSuccess = true },
+                        )
+                    },
+                    modifier = Modifier.testTag("count_shortage_confirm_dialog_button"),
+                ) { Text("Confirmar faltante", color = ext.brandRedText) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDefinitiveShortageDialog = false }) { Text("Cancelar") }
+            },
+        )
     }
 
     if (showZeroConfirmDialog && item != null) {
