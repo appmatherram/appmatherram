@@ -11,6 +11,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.data.local.CatalogLocalCache
+import com.example.data.local.LocalPreferencesStore
 import com.example.data.media.EvidencePhotoManager
 import com.example.data.remote.GoogleDriveEdgeClient
 import com.example.data.remote.SupabaseConfig
@@ -155,7 +156,34 @@ class OfflineSyncWorker(
                                 put("p_sha256_hash", uploadRes.sha256)
                                 put("p_compressed_bytes", uploadRes.byteSize)
                             }
-                            httpClient.rpc("fn_attach_reception_evidence_photo", attachParams)
+                            try {
+                                httpClient.rpc(
+                                    "fn_attach_reception_evidence_photo",
+                                    attachParams,
+                                    suppressMissingSchemaErrorLog = true,
+                                )
+                            } catch (attachErr: SupabaseException) {
+                                if (!attachErr.isSchemaMissing) throw attachErr
+                                val legacyPhotoRow = JSONObject().apply {
+                                    put("id", photoId)
+                                    put("photo_id", photoId)
+                                    put("invoice_id", op.invoiceId)
+                                    put("item_id", op.itemId)
+                                    put("movement_id", movementOpId)
+                                    put("product_code", payload.optString("productCode", ""))
+                                    put("warehouse_id", warehouseId)
+                                    put("stored_quantity", storedQuantity)
+                                    put("employee_uid", session.userId)
+                                    put("employee_name", payload.optString("employeeName", "").ifBlank { session.email.substringBefore("@") })
+                                    put("storage_path", uploadRes.storagePath)
+                                    if (uploadRes.fileId.isNotBlank()) put("drive_file_id", uploadRes.fileId)
+                                    if (uploadRes.sha256.isNotBlank()) put("sha256_hash", uploadRes.sha256)
+                                    put("compressed_bytes", uploadRes.byteSize)
+                                    put("status", "CONFIRMED")
+                                    put("organization_id", MATHERRAM_ORG_ID)
+                                }
+                                httpClient.restUpsert("evidence_photos", legacyPhotoRow.toString(), onConflict = "id")
+                            }
                         }
                         cache.markPendingSyncSuccess(op.operationId)
                         EvidencePhotoManager.cleanupLocalPath(localPath)
@@ -169,10 +197,33 @@ class OfflineSyncWorker(
                         if (!payload.has("p_evidence_photos_payload")) {
                             payload.put("p_evidence_photos_payload", legacyPhotos ?: JSONArray())
                         }
-                        if (!payload.has("p_session_id")) {
-                            payload.put("p_session_id", JSONObject.NULL)
+                        val existingSessionId = payload.optString("p_session_id", "").trim()
+                        if (existingSessionId.isBlank() || existingSessionId.equals("null", ignoreCase = true)) {
+                            val deviceSessionId = LocalPreferencesStore(applicationContext).getOrCreateDeviceSessionId()
+                            payload.put("p_session_id", deviceSessionId)
                         }
-                        httpClient.rpc("fn_record_reception_movement_v2", payload)
+                        try {
+                            httpClient.rpc(
+                                "fn_record_reception_movement_v2",
+                                payload,
+                                suppressMissingSchemaErrorLog = true,
+                            )
+                        } catch (rpcErr: SupabaseException) {
+                            if (!rpcErr.isSchemaMissing) throw rpcErr
+                            val embeddedPhotos = payload.optJSONArray("p_evidence_photos_payload")
+                            val legacyPayload = JSONObject(payload.toString()).apply {
+                                remove("p_session_id")
+                                remove("p_evidence_photos_payload")
+                            }
+                            httpClient.rpc("fn_record_reception_movement", legacyPayload)
+                            if (embeddedPhotos != null && embeddedPhotos.length() > 0) {
+                                try {
+                                    httpClient.restUpsert("evidence_photos", embeddedPhotos.toString(), onConflict = "id")
+                                } catch (photoErr: SupabaseException) {
+                                    if (!photoErr.isSchemaMissing) throw photoErr
+                                }
+                            }
+                        }
                         cache.markPendingSyncSuccess(op.operationId)
                     }
 
@@ -361,10 +412,18 @@ class OfflineSyncWorker(
                     }
                     cache.markPendingSyncSuccess(op.operationId)
                 } else if (isPermanentClientError) {
+                    val structuredReasonCode = when {
+                        e.message.contains("SESSION_LOCK_CONFLICT", ignoreCase = true) -> "SESSION_LOCK_CONFLICT"
+                        e.message.contains("IDEMPOTENCY_CONFLICT", ignoreCase = true) -> "IDEMPOTENCY_CONFLICT"
+                        e.message.contains("DUPLICATE_INVOICE", ignoreCase = true) -> "DUPLICATE_INVOICE"
+                        e.message.contains("TOMBSTONE_DELETED", ignoreCase = true) -> "TOMBSTONE_DELETED"
+                        e.message.contains("EVIDENCE_PHOTO_REQUIRED", ignoreCase = true) -> "EVIDENCE_PHOTO_REQUIRED"
+                        else -> "HTTP_${e.httpStatus}"
+                    }
                     cache.markPendingSyncPermanentFailure(
                         operationId = op.operationId,
                         category = e.category.name,
-                        reasonCode = "HTTP_${e.httpStatus}",
+                        reasonCode = structuredReasonCode,
                         error = e.message,
                     )
                 } else {

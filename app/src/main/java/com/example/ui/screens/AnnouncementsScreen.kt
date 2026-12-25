@@ -44,6 +44,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -811,12 +812,18 @@ private fun AnnouncementEditorDialog(
                     onSelect = { priority = AnnouncementPriority.fromRaw(it) },
                 )
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text("Solicitar confirmación de lectura", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = requiresConfirmation, onCheckedChange = { requiresConfirmation = it })
+                    Switch(
+                        checked = requiresConfirmation,
+                        onCheckedChange = { requiresConfirmation = it },
+                        modifier = Modifier.minimumInteractiveComponentSize(),
+                    )
                 }
 
                 if (initial == null) {
@@ -843,6 +850,7 @@ private fun AnnouncementEditorDialog(
                                     onCheckedChange = { isChecked ->
                                         selectedUids = if (isChecked) selectedUids + member.uid else selectedUids - member.uid
                                     },
+                                    modifier = Modifier.minimumInteractiveComponentSize(),
                                 )
                                 Text(member.displayName, style = MaterialTheme.typography.bodyMedium)
                             }

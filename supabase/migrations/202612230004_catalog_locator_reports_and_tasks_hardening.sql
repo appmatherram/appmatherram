@@ -155,7 +155,7 @@ BEGIN
             v_next_version,
             v_actor.organization_id,
             NOW(),
-            CASE WHEN COALESCE((v_elem->>'active')::boolean, TRUE) THEN NULL ELSE COALESCE(deleted_at, NOW()) END
+            CASE WHEN COALESCE((v_elem->>'active')::boolean, TRUE) THEN NULL ELSE NOW() END
         )
         ON CONFLICT (internal_product_id) DO UPDATE SET
             product_name = EXCLUDED.product_name,

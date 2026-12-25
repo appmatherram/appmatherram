@@ -215,7 +215,10 @@ fun ReceptionsScreen(
                     )
                     if (!latestDeletionError.isNullOrBlank()) {
                         Text(
-                            text = latestDeletionError,
+                            text = sanitizeTechnicalErrorText(
+                                latestDeletionError,
+                                "Algunos elementos quedaron pendientes por actualizar en la nube.",
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = ext.statusIncident,
                             maxLines = 2,

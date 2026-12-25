@@ -27,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -161,6 +162,7 @@ fun BulkImportWizardDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .clip(MaterialTheme.shapes.small)
                                 .background(ext.surfaceSubtle)
                                 .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs),
@@ -175,6 +177,7 @@ fun BulkImportWizardDialog(
                             Switch(
                                 checked = hasHeader,
                                 onCheckedChange = { hasHeader = it },
+                                modifier = Modifier.minimumInteractiveComponentSize(),
                             )
                         }
                         HorizontalDivider(color = ext.divider)

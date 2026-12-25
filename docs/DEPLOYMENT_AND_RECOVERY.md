@@ -21,6 +21,17 @@ No editar ni re-ejecutar migraciones previas (`202612190001` a `202612220004`). 
    - Bloqueo transaccional de versión de catálogo, `catalog_batch_idempotency` con SHA-256 del contenido, `fn_upsert_products_batch_v2`, `fn_get_catalog_delta_keyset`, `fn_admin_confirm_product_classification`.
    - RPCs de servidor sin límites artificiales: `fn_locate_merchandise`, `fn_report_analytics_summary`, `fn_list_movements_page`, `fn_list_incidents_page`.
    - `task_instruction_versions`, transición estricta `SUBMITTED -> APPROVED/CORRECTION_REQUESTED` en `fn_review_task_assignment`, bloqueo de evidencias post-aprobación, `fn_create_announcement_revision`, y revocación global de `EXECUTE` para `PUBLIC` y `anon` en funciones propias de `public`.
+5. `supabase/migrations/202612230005_settings_and_catalog_admin_rpcs.sql`
+   - `fn_update_operational_settings` (solo Administrador activo), `fn_admin_upsert_single_product` con bitácora `product_modification_logs` e incremento atómico de `catalog_versions`.
+   - `fn_record_catalog_import_review_findings` y `fn_list_catalog_classification_candidates` para revisión paginada de códigos en catálogo.
+6. `supabase/migrations/202612240001_corrective_audit_hardening.sql`
+   - Endurecimiento de `operation_ids` (`organization_id`, `item_id`, `payload_sha256`), `inventory_import_batches.import_session_id` + índice único `uq_import_batches_org_session`.
+   - Revocación explícita de helpers internos (`fn_recompute_invoice_totals(TEXT)`, `fn_guard_users_protected_columns()`, `fn_enforce_last_active_admin_guard()`) para `PUBLIC`, `anon` y `authenticated` (`service_role` únicamente), más barrido global de privilegios en `public`.
+   - Bloqueo estricto de `p_session_id := NULL` y arreglo vacío de evidencias en `fn_record_reception_movement_v2`, `fn_approve_correction_v2` y `fn_close_reception` (evidencias confirmadas obligatorias al cerrar).
+   - Validación de propiedad organizacional en `drive_files`, bloqueo incondicional de `CONFIRMED_DUPLICATE` e inmutabilidad post-movimiento en `fn_check_invoice_duplicate`, `fn_create_invoice_with_items`, `fn_attach_invoice_document`, `fn_update_invoice_item_association` y `fn_toggle_item_non_inventory`.
+   - Firma única de 13 parámetros en `fn_upsert_products_batch_v2` (eliminada sobrecarga ambigua de 12 parámetros), `pg_advisory_xact_lock` previo al chequeo de idempotencia, detección de manipulación por SHA-256 (`IDEMPOTENCY_CONFLICT`) y preservación estricta de ceros a la izquierda (`TEXT`).
+   - Trigger `trg_users_last_active_admin_guard` y endurecimiento de `fn_admin_update_employee` para impedir eliminación, degradación o desactivación del último Administrador activo.
+   - Corrección de lógica trivaluada `NULL` en `fn_classify_empty_drive_folders` y `fn_classify_and_recover_orphans` (`COALESCE(..., FALSE)`, reinicio por iteración de `v_cache_org_id := NULL`, y evaluación `IS DISTINCT FROM TRUE`) para garantizar que carpetas y archivos sin origen verificable pasen siempre a `MANUAL_REVIEW`.
 
 > Nota sobre duplicados históricos: Si `invoice_duplicate_audit_notes` registra conflictos preexistentes durante `202612230003`, revisa manualmente esas facturas antes de habilitar el índice único correspondiente; la protección concurrente sigue operando mediante `pg_advisory_xact_lock` en `fn_create_invoice_with_items`.
 
@@ -29,7 +40,7 @@ No editar ni re-ejecutar migraciones previas (`202612190001` a `202612220004`). 
 Desplegar después de aplicar las migraciones SQL:
 - `supabase/functions/drive-proxy` (incluye módulo compartido `supabase/functions/_shared/driveClient.ts`)
 - `supabase/functions/admin-users`
-- `supabase/functions/backup-export`
+- `supabase/functions/backup-export` (incluye tablas `product_code_index`, `catalog_batch_idempotency`, `drive_folder_write_leases`, `invoice_duplicate_audit_notes` y `operation_ids`, paginación determinista por llave primaria y omisión de `fcm_token`)
 
 ## 3. Variables de entorno requeridas en Supabase Secrets
 
@@ -48,9 +59,9 @@ Nunca incluir `SUPABASE_SERVICE_ROLE_KEY` ni credenciales OAuth de Google Drive 
 ## 4. Orden recomendado de despliegue (requiere autorización del Administrador)
 
 1. Generar un respaldo preventivo en producción con `backup-export` antes de aplicar cambios.
-2. Probar las migraciones `202612230001`..`202612230004` en un proyecto/rama de pruebas aislado (`supabase db reset` o instancia staging).
+2. Probar las migraciones `202612220003`..`202612240001` (o las pendientes a partir de la última aplicada en remoto, verificando `supabase_migrations.schema_migrations`) en un proyecto/rama de pruebas aislado (`supabase db reset` o instancia staging).
 3. Ejecutar verificación de políticas y RPCs reales contra la instancia aislada usando `scripts/verify_backend.mjs` y pruebas de roles (`anon`, pendiente, suspendido, `EMPLOYEE`, `SUPERVISOR`, `ADMIN`, otra organización).
-4. Con autorización del administrador, aplicar las 4 migraciones al proyecto Supabase productivo.
+4. Con autorización del administrador, aplicar las migraciones pendientes en orden secuencial exacto (`202612220003` -> `202612220004` -> `202612230001` -> `202612230002` -> `202612230003` -> `202612230004` -> `202612230005` -> `202612240001`) al proyecto Supabase productivo.
 5. Desplegar las Edge Functions en este orden:
    - `supabase functions deploy drive-proxy`
    - `supabase functions deploy admin-users`
@@ -61,8 +72,16 @@ Nunca incluir `SUPABASE_SERVICE_ROLE_KEY` ni credenciales OAuth de Google Drive 
 
 - **Pruebas locales / estáticas**: `node --test scripts/backend_verification.test.mjs` y `./gradlew :app:testDebugUnitTest`.
 - **Verificación HTTP / RLS contra entorno aislado**: Configurar `SUPABASE_URL`, `SUPABASE_ANON_KEY` y tokens JWT de prueba en entorno staging (nunca ejecutar pruebas destructivas sobre producción) y correr `node scripts/verify_backend.mjs`.
-- **Revisión post-despliegue**:
-  - Confirmar en Supabase logs que no hay errores `42501`/`42P13`/`42702` al abrir recepciones, escanear, subir evidencias o ejecutar respaldos.
+- **Consultas SQL de verificación post-despliegue** (solo lectura sobre remoto):
+  - Verificar integridad intacta del catálogo (`~16,074` productos):
+    `SELECT COUNT(*) AS total_products, COUNT(*) FILTER (WHERE active) AS active_products FROM public.products;`
+  - Confirmar que ninguna función propia en `public` mantiene `EXECUTE` para `PUBLIC` o `anon`:
+    `SELECT p.proname, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace LEFT JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e' WHERE n.nspname = 'public' AND p.prokind = 'f' AND d.objid IS NULL AND (has_function_privilege('anon', p.oid, 'EXECUTE') OR has_function_privilege('PUBLIC', p.oid, 'EXECUTE'));`
+  - Confirmar firma única de 13 parámetros en `fn_upsert_products_batch_v2` y columnas de idempotencia en `operation_ids` e `inventory_import_batches`:
+    `SELECT oid::regprocedure FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = 'fn_upsert_products_batch_v2';`
+    `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND ((table_name = 'operation_ids' AND column_name IN ('organization_id', 'item_id', 'payload_sha256')) OR (table_name = 'inventory_import_batches' AND column_name = 'import_session_id'));`
+- **Revisión operativa post-despliegue**:
+  - Confirmar en logs de Supabase que no hay errores `42501`/`42P13`/`42702` al abrir recepciones, escanear, subir evidencias o ejecutar respaldos.
   - Verificar que `backup-export` genera un manifiesto nuevo con `sha256_hash`, fecha y tamaño visible en *Cuenta → Sistema*.
 
 ## 6. Plan de recuperación y prueba de restauración (solo entorno aislado)
@@ -72,6 +91,7 @@ Nunca incluir `SUPABASE_SERVICE_ROLE_KEY` ni credenciales OAuth de Google Drive 
    - Comparar el hash obtenido contra `backup_manifests.sha256_hash`. Si difiere, descartar el archivo por corrupción.
 3. En una instancia Postgres/Supabase de pruebas limpia (esquema con migraciones al día):
    - Deshabilitar temporalmente triggers de auditoría solo si se importan IDs históricos en el entorno aislado.
-   - Insertar en orden referencial: `organizations` -> `warehouses` -> `users` -> `operational_settings` -> `catalog_versions` -> `products` -> `supplier_mappings` -> `supplier_parsing_rules` -> `barcode_mappings` -> `drive_folders_cache` -> `drive_files` -> `invoices` -> `invoice_documents` -> `invoice_items` -> `reception_participants` -> `reception_movements` -> `reception_allocations` -> `physical_lot_reservations` -> `evidence_photos` -> `incidents` -> `tasks` -> `task_assignments` -> `task_evidences` -> `task_events` -> `announcements` -> `announcement_targets` -> `announcement_reads` -> `deleted_entity_tombstones` -> `audit_logs` -> `backup_manifests`.
+   - Insertar en orden referencial: `organizations` -> `warehouses` -> `users` -> `operational_settings` -> `catalog_versions` -> `products` -> `product_code_index` -> `supplier_mappings` -> `supplier_parsing_rules` -> `barcode_mappings` -> `drive_folders_cache` -> `drive_files` -> `drive_folder_write_leases` -> `invoices` -> `invoice_documents` -> `invoice_items` -> `invoice_duplicate_audit_notes` -> `reception_participants` -> `reception_movements` -> `reception_allocations` -> `physical_lot_reservations` -> `evidence_photos` -> `incidents` -> `tasks` -> `task_assignments` -> `task_evidences` -> `task_events` -> `announcements` -> `announcement_targets` -> `announcement_reads` -> `operation_ids` -> `catalog_batch_idempotency` -> `deleted_entity_tombstones` -> `audit_logs` -> `backup_manifests`.
    - Validar conteos por tabla comparando contra `row_counts` del respaldo y verificar integridad de `invoices`, `products` (~16,074 registros) y referencias `drive_files`.
-4. Si una migración nueva presentara fallos funcionales tras desplegar en producción: revertir tráfico de app o publicar una migración correctiva hacia adelante sin ejecutar `DROP TABLE` ni truncar `public.products`.
+4. Si una migración nueva presentara fallos funcionales tras desplegar en producción: revertir temporalmente la versión de app cliente afectada o publicar una **migración correctiva hacia adelante (`forward-only`)**. **Nunca** ejecutar `DROP TABLE`, `TRUNCATE public.products` ni editar migraciones históricas ya aplicadas.
+

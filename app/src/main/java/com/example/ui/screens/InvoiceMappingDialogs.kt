@@ -25,6 +25,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -300,6 +301,7 @@ fun VisualColumnMapperDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clickable(enabled = isOnline) { saveTemplate = !saveTemplate },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -307,6 +309,7 @@ fun VisualColumnMapperDialog(
                             checked = saveTemplate && isOnline,
                             onCheckedChange = { if (isOnline) saveTemplate = it },
                             enabled = isOnline,
+                            modifier = Modifier.minimumInteractiveComponentSize(),
                         )
                         Text(
                             text = "Guardar como plantilla para $supplierName ($supplierRfc)",

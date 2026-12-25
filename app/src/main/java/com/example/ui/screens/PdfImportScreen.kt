@@ -50,6 +50,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -1289,12 +1290,14 @@ fun CatalogPickerDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clickable { rememberEquivalence = !rememberEquivalence },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Checkbox(
                             checked = rememberEquivalence,
                             onCheckedChange = { rememberEquivalence = it },
+                            modifier = Modifier.minimumInteractiveComponentSize(),
                         )
                         Text(
                             text = "Recordar para este proveedor",

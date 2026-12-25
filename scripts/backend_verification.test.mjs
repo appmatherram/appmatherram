@@ -2873,3 +2873,73 @@ test("Hardened Edge Functions avoid direct .catch() on Supabase queries, export 
   assert.ok(!backupTs.includes("fcm_token: row.fcm_token"), "backup-export must omit fcm_token");
   assert.ok(driveTs.includes("supportsAllDrives") || driveTs.includes("deletePrivateFileFromDrive"));
 });
+
+test("Migration 202612240001, backup-export keyset pagination, and Android clients close remaining audit & concurrency gaps", () => {
+  const mig0019 = fs.readFileSync("supabase/migrations/202612240001_corrective_audit_hardening.sql", "utf8");
+  const backupTs = fs.readFileSync("supabase/functions/backup-export/index.ts", "utf8");
+  const receptionRepoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/ReceptionRepository.kt", "utf8");
+  const offlineWorkerKt = fs.readFileSync("app/src/main/java/com/example/data/sync/OfflineSyncWorker.kt", "utf8");
+  const catalogRepoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/ProductCatalogRepository.kt", "utf8");
+  const catalogScreenKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/CatalogScreen.kt", "utf8");
+  const accountScreenKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/AccountTeamScreen.kt", "utf8");
+
+  // 1. Product catalog untouched
+  assert.ok(!/\b(TRUNCATE|DROP TABLE|DELETE FROM)\s+public\.products\b/i.test(mig0019));
+
+  // 2. Internal helper & global PUBLIC/anon REVOKE sweep
+  assert.ok(mig0019.includes("REVOKE ALL ON FUNCTION public.fn_recompute_invoice_totals(TEXT) FROM PUBLIC, anon, authenticated;"));
+  assert.ok(mig0019.includes("REVOKE ALL ON FUNCTION %I.%I(%s) FROM PUBLIC, anon"));
+  assert.ok(mig0019.includes("NOTIFY pgrst, 'reload schema';"));
+
+  // 3. Reception idempotency, session lock, evidence & closure hardening
+  const recBody = extractFunctionBody(mig0019, "fn_record_reception_movement_v2");
+  assert.ok(recBody.includes("IDEMPOTENCY_CONFLICT"));
+  assert.ok(recBody.includes("SESSION_LOCK_CONFLICT"));
+  assert.ok(recBody.includes("v_clean_session IS NULL"));
+  assert.ok(recBody.includes("requiere evidencia fotográfica vinculada"));
+
+  const closeBody = extractFunctionBody(mig0019, "fn_close_reception");
+  assert.ok(closeBody.includes("sin evidencia fotográfica confirmada"));
+
+  // 4. Duplicate enforcement & attachment ownership
+  const createInvBody = extractFunctionBody(mig0019, "fn_create_invoice_with_items");
+  assert.ok(createInvBody.includes("RAISE EXCEPTION 'DUPLICATE_INVOICE:CONFIRMED_DUPLICATE:%'"));
+  const attachBody = extractFunctionBody(mig0019, "fn_attach_invoice_document");
+  assert.ok(attachBody.includes("Archivo en Drive no pertenece a esta organización."));
+
+  // 5. Catalog bulk import: single 13-arg overload, advisory lock first, SHA conflict, import_session_id
+  assert.ok(mig0019.includes("DROP FUNCTION IF EXISTS public.fn_upsert_products_batch_v2(JSONB, TEXT, TEXT, TEXT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, TEXT, TEXT);"));
+  assert.ok(mig0019.includes("uq_import_batches_org_session"));
+  const catBody = extractFunctionBody(mig0019, "fn_upsert_products_batch_v2");
+  assert.ok(catBody.indexOf("pg_advisory_xact_lock") < catBody.indexOf("FROM public.catalog_batch_idempotency"));
+
+  // 6. Last active admin trigger & NULL three-valued logic fix in Drive cleanup RPCs
+  assert.ok(mig0019.includes("CREATE TRIGGER trg_users_last_active_admin_guard"));
+  const emptyClsBody = extractFunctionBody(mig0019, "fn_classify_empty_drive_folders");
+  assert.ok(emptyClsBody.includes("IF v_has_verifiable_ownership IS DISTINCT FROM TRUE THEN"));
+  const orphanClsBody = extractFunctionBody(mig0019, "fn_classify_and_recover_orphans");
+  assert.ok(orphanClsBody.includes("IF v_has_verifiable_ownership IS DISTINCT FROM TRUE THEN"));
+
+  // 7. Backup export completeness & deterministic keyset pagination
+  for (const tbl of [
+    "product_code_index",
+    "catalog_batch_idempotency",
+    "drive_folder_write_leases",
+    "invoice_duplicate_audit_notes",
+    "operation_ids",
+  ]) {
+    assert.ok(backupTs.includes(`"${tbl}"`), `backup-export must export ${tbl}`);
+  }
+  assert.ok(backupTs.includes("internal_product_id") && backupTs.includes("code_key") && backupTs.includes("folder_path"));
+  assert.ok(backupTs.includes("orgInvoiceIds.size === 0"));
+
+  // 8. Android repositories & UX polish
+  assert.ok(receptionRepoKt.includes("getOrCreateDeviceSessionId()"));
+  assert.ok(offlineWorkerKt.includes("getOrCreateDeviceSessionId()"));
+  assert.ok(offlineWorkerKt.includes("SESSION_LOCK_CONFLICT") && offlineWorkerKt.includes("IDEMPOTENCY_CONFLICT"));
+  assert.ok(catalogRepoKt.includes('put("p_import_session_id", batchId)'));
+  assert.ok(catalogScreenKt.includes("Código pendiente de registro"));
+  assert.ok(catalogScreenKt.includes("Sin proveedor registrado"));
+  assert.ok(!catalogScreenKt.includes("ID: ${product.internalProductId}"));
+  assert.ok(!accountScreenKt.includes("Abrir Firebase"));
+});

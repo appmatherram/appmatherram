@@ -241,66 +241,101 @@ class ReceptionOperationsRepository(
         return try {
             core.requireUserId()
             if (core.useSupabase) {
-                val raw = core.supabaseHttp().rpc(
-                    "fn_locate_merchandise",
-                    JSONObject().apply {
-                        put("p_query", query)
-                        put("p_warehouse_id", cleanWh ?: JSONObject.NULL)
-                        put("p_limit", limit.coerceIn(1, 100))
-                        put("p_offset", offset.coerceAtLeast(0))
-                    },
-                )
-                val root = JSONObject(raw)
-                val arr = root.optJSONArray("items") ?: JSONArray()
-                val hasMore = root.optBoolean("has_more", arr.length() >= limit.coerceIn(1, 100))
+                val safeLimit = limit.coerceIn(1, 100)
+                val safeOffset = offset.coerceAtLeast(0)
                 val movements = mutableListOf<ReceptionMovement>()
-                for (i in 0 until arr.length()) {
-                    val row = arr.optJSONObject(i) ?: continue
-                    val whId = row.optString("warehouse_id", "")
-                    val whName = row.optString("warehouse_name", whId.ifBlank { "Bodega" })
-                    val qty = row.optLong("quantity", 0L)
-                    val boxLot = row.optString("box_or_lot_id", "").ifBlank { null }
-                    val evId = row.optString("evidence_photo_id", "").ifBlank { null }
-                    val evPath = row.optString("evidence_storage_path", "").ifBlank { null }
-                    val recordedAtIso = row.optString("recorded_at", "").ifBlank { null }
-                    val ts = recordedAtIso?.let { iso ->
-                        runCatching {
-                            val instant = java.time.Instant.parse(iso)
-                            Timestamp(instant.epochSecond, instant.nano)
-                        }.getOrNull()
-                    }
-                    val alloc = WarehouseStorageAllocation(
-                        warehouseId = whId,
-                        warehouseName = whName,
-                        quantity = qty,
-                        boxOrLotId = boxLot,
-                        evidencePhotoId = evId,
-                        evidenceStoragePath = evPath,
+                var hasMore = false
+                try {
+                    val raw = core.supabaseHttp().rpc(
+                        "fn_locate_merchandise",
+                        JSONObject().apply {
+                            put("p_query", query)
+                            put("p_warehouse_id", cleanWh ?: JSONObject.NULL)
+                            put("p_limit", safeLimit)
+                            put("p_offset", safeOffset)
+                        },
+                        suppressMissingSchemaErrorLog = true,
                     )
-                    movements.add(
-                        ReceptionMovement(
-                            id = row.optString("movement_id", row.optString("allocation_id", "")),
-                            operationId = row.optString("movement_id", row.optString("allocation_id", "")),
-                            invoiceId = row.optString("invoice_id", ""),
-                            invoiceFolio = row.optString("invoice_folio", ""),
-                            itemId = row.optString("item_id", ""),
-                            internalProductId = row.optString("internal_product_id", "").ifBlank { null },
-                            providerCode = row.optString("provider_code", ""),
-                            catalogCode1 = row.optString("catalog_code1", "").ifBlank { null },
-                            catalogCode2 = row.optString("catalog_code2", "").ifBlank { null },
-                            invoiceDescription = row.optString("product_name", ""),
-                            masterProductName = row.optString("product_name", "").ifBlank { null },
-                            receivedQuantity = qty,
-                            shelfQuantity = row.optLong("shelf_quantity", 0L),
-                            warehouseQuantity = qty,
-                            allocations = listOf(alloc),
-                            warehouseIds = listOfNotNull(whId.ifBlank { null }),
-                            evidencePhotoIds = listOfNotNull(evId),
+                    val root = JSONObject(raw)
+                    val arr = root.optJSONArray("items") ?: JSONArray()
+                    hasMore = root.optBoolean("has_more", arr.length() >= safeLimit)
+                    for (i in 0 until arr.length()) {
+                        val row = arr.optJSONObject(i) ?: continue
+                        val whId = row.optString("warehouse_id", "")
+                        val whName = row.optString("warehouse_name", whId.ifBlank { "Bodega" })
+                        val qty = row.optLong("quantity", 0L)
+                        val boxLot = row.optString("box_or_lot_id", "").ifBlank { null }
+                        val evId = row.optString("evidence_photo_id", "").ifBlank { null }
+                        val evPath = row.optString("evidence_storage_path", "").ifBlank { null }
+                        val recordedAtIso = row.optString("recorded_at", "").ifBlank { null }
+                        val ts = recordedAtIso?.let { iso ->
+                            runCatching {
+                                val instant = java.time.Instant.parse(iso)
+                                Timestamp(instant.epochSecond, instant.nano)
+                            }.getOrNull()
+                        }
+                        val alloc = WarehouseStorageAllocation(
+                            warehouseId = whId,
+                            warehouseName = whName,
+                            quantity = qty,
                             boxOrLotId = boxLot,
-                            employeeName = row.optString("employee_name", ""),
-                            createdAt = ts,
+                            evidencePhotoId = evId,
+                            evidenceStoragePath = evPath,
+                        )
+                        movements.add(
+                            ReceptionMovement(
+                                id = row.optString("movement_id", row.optString("allocation_id", "")),
+                                operationId = row.optString("movement_id", row.optString("allocation_id", "")),
+                                invoiceId = row.optString("invoice_id", ""),
+                                invoiceFolio = row.optString("invoice_folio", ""),
+                                itemId = row.optString("item_id", ""),
+                                internalProductId = row.optString("internal_product_id", "").ifBlank { null },
+                                providerCode = row.optString("provider_code", ""),
+                                catalogCode1 = row.optString("catalog_code1", "").ifBlank { null },
+                                catalogCode2 = row.optString("catalog_code2", "").ifBlank { null },
+                                invoiceDescription = row.optString("product_name", ""),
+                                masterProductName = row.optString("product_name", "").ifBlank { null },
+                                receivedQuantity = qty,
+                                shelfQuantity = row.optLong("shelf_quantity", 0L),
+                                warehouseQuantity = qty,
+                                allocations = listOf(alloc),
+                                warehouseIds = listOfNotNull(whId.ifBlank { null }),
+                                evidencePhotoIds = listOfNotNull(evId),
+                                boxOrLotId = boxLot,
+                                employeeName = row.optString("employee_name", ""),
+                                createdAt = ts,
+                            ),
+                        )
+                    }
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    val restArr = core.supabaseHttp().restGet(
+                        "reception_movements",
+                        mapOf(
+                            "select" to "*",
+                            "warehouse_quantity" to "gt.0",
+                            "status" to "neq.SUPERSEDED",
+                            "order" to "created_at.desc,id.desc",
+                            "limit" to "200",
                         ),
                     )
+                    val qLower = query.lowercase()
+                    val allMoves = List(restArr.length()) { restArr.optJSONObject(it).toReceptionMovement() }
+                        .filter { mv ->
+                            val matchesWh = cleanWh == null ||
+                                mv.warehouseIds.any { it.equals(cleanWh, ignoreCase = true) } ||
+                                mv.allocations.any { it.warehouseId.equals(cleanWh, ignoreCase = true) }
+                            val matchesQ = query.isBlank() ||
+                                mv.providerCode.lowercase().contains(qLower) ||
+                                (mv.catalogCode1?.lowercase()?.contains(qLower) == true) ||
+                                (mv.catalogCode2?.lowercase()?.contains(qLower) == true) ||
+                                mv.invoiceDescription.lowercase().contains(qLower) ||
+                                (mv.masterProductName?.lowercase()?.contains(qLower) == true) ||
+                                mv.invoiceFolio.lowercase().contains(qLower)
+                            matchesWh && matchesQ
+                        }
+                    movements.addAll(allMoves.drop(safeOffset).take(safeLimit))
+                    hasMore = allMoves.size > safeOffset + safeLimit
                 }
                 val grouped = movements.groupBy { mv ->
                     mv.internalProductId ?: mv.providerCode.ifBlank { mv.invoiceDescription }
@@ -309,7 +344,9 @@ class ReceptionOperationsRepository(
                     val breakdown = linkedMapOf<String, Long>()
                     mvs.forEach { mv ->
                         mv.allocations.forEach { alloc ->
-                            if (alloc.warehouseId.isNotBlank() && alloc.quantity > 0L) {
+                            if ((cleanWh == null || alloc.warehouseId.equals(cleanWh, ignoreCase = true)) &&
+                                alloc.warehouseId.isNotBlank() && alloc.quantity > 0L
+                            ) {
                                 breakdown[alloc.warehouseId] = (breakdown[alloc.warehouseId] ?: 0L) + alloc.quantity
                             }
                         }
@@ -331,8 +368,8 @@ class ReceptionOperationsRepository(
                 return Result.success(
                     PagedMerchandiseLocationResult(
                         items = results,
-                        limit = limit.coerceIn(1, 100),
-                        offset = offset.coerceAtLeast(0),
+                        limit = safeLimit,
+                        offset = safeOffset,
                         hasMore = hasMore,
                     ),
                 )
@@ -449,19 +486,20 @@ class ReceptionOperationsRepository(
         if (!core.useSupabase) return Result.success(ReportAnalyticsSummary())
         return try {
             core.requireUserId()
-            val raw = core.supabaseHttp().rpc(
-                "fn_report_analytics_summary",
-                JSONObject().apply {
-                    put("p_date_from", dateFromIso?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_date_to", dateToIso?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_supplier", supplier?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_employee_uid", employeeUid?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_status", status?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_invoice_id", invoiceId?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                },
-            )
-            val obj = JSONObject(raw)
-            Result.success(
+            val summary = try {
+                val raw = core.supabaseHttp().rpc(
+                    "fn_report_analytics_summary",
+                    JSONObject().apply {
+                        put("p_date_from", dateFromIso?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_date_to", dateToIso?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_supplier", supplier?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_employee_uid", employeeUid?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_status", status?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_invoice_id", invoiceId?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                    },
+                    suppressMissingSchemaErrorLog = true,
+                )
+                val obj = JSONObject(raw)
                 ReportAnalyticsSummary(
                     invoicesCount = obj.optLong("invoices_count", 0L),
                     closedCleanCount = obj.optLong("closed_clean_count", 0L),
@@ -476,13 +514,104 @@ class ReceptionOperationsRepository(
                     movementsCount = obj.optLong("movements_count", 0L),
                     openIncidentsCount = obj.optLong("open_incidents_count", 0L),
                     resolvedIncidentsCount = obj.optLong("resolved_incidents_count", 0L),
-                ),
-            )
+                )
+            } catch (e: SupabaseException) {
+                if (!e.isSchemaMissing) throw e
+                computeAnalyticsSummaryRestFallback(
+                    dateFromIso = dateFromIso,
+                    dateToIso = dateToIso,
+                    supplier = supplier,
+                    employeeUid = employeeUid,
+                    status = status,
+                    invoiceId = invoiceId,
+                )
+            }
+            Result.success(summary)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private suspend fun computeAnalyticsSummaryRestFallback(
+        dateFromIso: String?,
+        dateToIso: String?,
+        supplier: String?,
+        employeeUid: String?,
+        status: String?,
+        invoiceId: String?,
+    ): ReportAnalyticsSummary {
+        val http = core.supabaseHttp()
+        val fromInstant = dateFromIso?.trim()?.takeIf { it.isNotBlank() }?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
+        val toInstant = dateToIso?.trim()?.takeIf { it.isNotBlank() }?.let { runCatching { java.time.Instant.parse(it) }.getOrNull() }
+        val cleanSup = supplier?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+        val cleanEmp = employeeUid?.trim()?.takeIf { it.isNotBlank() }
+        val cleanStatus = status?.trim()?.takeIf { it.isNotBlank() }
+        val cleanInvId = invoiceId?.trim()?.takeIf { it.isNotBlank() }
+
+        val invArr = http.restGet("invoices", mapOf("select" to "*", "order" to "created_at.desc", "limit" to "250"))
+        val invoices = List(invArr.length()) { invArr.optJSONObject(it).toInvoice() }.filter { inv ->
+            val createdMs = inv.createdAt?.toDate()?.time
+            val inFrom = fromInstant == null || (createdMs != null && createdMs >= fromInstant.toEpochMilli())
+            val inTo = toInstant == null || (createdMs != null && createdMs <= toInstant.toEpochMilli())
+            val matchSup = cleanSup == null || inv.supplierName.lowercase().contains(cleanSup)
+            val matchStatus = cleanStatus == null || inv.status.equals(cleanStatus, ignoreCase = true)
+            val matchInv = cleanInvId == null || inv.id == cleanInvId
+            val matchEmp = cleanEmp == null || inv.participantUids.contains(cleanEmp)
+            inFrom && inTo && matchSup && matchStatus && matchInv && matchEmp
+        }
+        val matchedIds = invoices.map { it.id }.toSet()
+        val movArr = http.restGet(
+            "reception_movements",
+            buildMap {
+                put("select", "*")
+                put("status", "neq.SUPERSEDED")
+                put("order", "created_at.desc")
+                put("limit", "250")
+                if (cleanInvId != null) put("invoice_id", "eq.$cleanInvId")
+                if (cleanEmp != null) put("employee_uid", "eq.$cleanEmp")
+            },
+        )
+        val moves = List(movArr.length()) { movArr.optJSONObject(it).toReceptionMovement() }.filter { mv ->
+            val createdMs = mv.createdAt?.toDate()?.time
+            val inFrom = fromInstant == null || (createdMs != null && createdMs >= fromInstant.toEpochMilli())
+            val inTo = toInstant == null || (createdMs != null && createdMs <= toInstant.toEpochMilli())
+            val matchSup = cleanSup == null || mv.invoiceId in matchedIds
+            inFrom && inTo && matchSup
+        }
+        val incArr = http.restGet(
+            "incidents",
+            buildMap {
+                put("select", "*")
+                put("order", "created_at.desc")
+                put("limit", "250")
+                if (cleanInvId != null) put("invoice_id", "eq.$cleanInvId")
+            },
+        )
+        val incidents = List(incArr.length()) { incArr.optJSONObject(it).toIncident() }.filter { inc ->
+            cleanSup == null || inc.invoiceId in matchedIds
+        }
+
+        return ReportAnalyticsSummary(
+            invoicesCount = invoices.size.toLong(),
+            closedCleanCount = invoices.count { it.status == InvoiceStatus.CLOSED_CLEAN.name }.toLong(),
+            closedWithIncidentsCount = invoices.count { it.status == InvoiceStatus.CLOSED_WITH_INCIDENTS.name }.toLong(),
+            activeInvoicesCount = invoices.count {
+                it.status == InvoiceStatus.PENDING_RECEPTION.name ||
+                    it.status == InvoiceStatus.IN_PROGRESS.name ||
+                    it.status == InvoiceStatus.PENDING_CLOSURE.name
+            }.toLong(),
+            totalExpectedPieces = invoices.sumOf { it.totalExpectedPieces },
+            totalReceivedPieces = invoices.sumOf { it.totalReceivedPieces },
+            totalShelfPieces = invoices.sumOf { it.totalShelfPieces },
+            totalWarehousePieces = invoices.sumOf { it.totalWarehousePieces },
+            totalShortagePieces = invoices.sumOf { it.totalShortagePieces },
+            totalOveragePieces = invoices.sumOf { it.totalOveragePieces },
+            movementsCount = moves.size.toLong(),
+            openIncidentsCount = incidents.count { it.status == IncidentStatus.OPEN.name }.toLong(),
+            resolvedIncidentsCount = incidents.count { it.status != IncidentStatus.OPEN.name }.toLong(),
+        )
     }
 
     suspend fun fetchMovementsPage(
@@ -499,30 +628,81 @@ class ReceptionOperationsRepository(
             core.requireUserId()
             val safeLimit = limit.coerceIn(1, 200)
             val safeOffset = offset.coerceAtLeast(0)
-            val raw = core.supabaseHttp().rpc(
-                "fn_list_movements_page",
-                JSONObject().apply {
-                    put("p_date_from", dateFromIso?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_date_to", dateToIso?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_supplier", supplier?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_employee_uid", employeeUid?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_invoice_id", invoiceId?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_limit", safeLimit)
-                    put("p_offset", safeOffset)
-                },
-            )
-            val root = JSONObject(raw)
-            val arr = root.optJSONArray("items") ?: JSONArray()
-            val list = List(arr.length()) { arr.optJSONObject(it).toReceptionMovement() }
-            val hasMore = root.optBoolean("has_more", list.size >= safeLimit)
-            Result.success(
-                PagedResult(
-                    items = list,
-                    lastSnapshot = null,
-                    hasMore = hasMore,
-                    nextOffset = if (hasMore) safeOffset + list.size else null,
-                ),
-            )
+            try {
+                val raw = core.supabaseHttp().rpc(
+                    "fn_list_movements_page",
+                    JSONObject().apply {
+                        put("p_date_from", dateFromIso?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_date_to", dateToIso?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_supplier", supplier?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_employee_uid", employeeUid?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_invoice_id", invoiceId?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_limit", safeLimit)
+                        put("p_offset", safeOffset)
+                    },
+                    suppressMissingSchemaErrorLog = true,
+                )
+                val root = JSONObject(raw)
+                val arr = root.optJSONArray("items") ?: JSONArray()
+                val list = List(arr.length()) { arr.optJSONObject(it).toReceptionMovement() }
+                val hasMore = root.optBoolean("has_more", list.size >= safeLimit)
+                Result.success(
+                    PagedResult(
+                        items = list,
+                        lastSnapshot = null,
+                        hasMore = hasMore,
+                        nextOffset = if (hasMore) safeOffset + list.size else null,
+                    ),
+                )
+            } catch (e: SupabaseException) {
+                if (!e.isSchemaMissing) throw e
+                val http = core.supabaseHttp()
+                val cleanInv = invoiceId?.trim()?.takeIf { it.isNotBlank() }
+                val cleanEmp = employeeUid?.trim()?.takeIf { it.isNotBlank() }
+                val cleanSup = supplier?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+                val allowedInvoiceIds = if (cleanSup != null) {
+                    val invArr = http.restGet("invoices", mapOf("select" to "id,supplier_name", "limit" to "250"))
+                    buildSet<String> {
+                        for (i in 0 until invArr.length()) {
+                            val obj = invArr.optJSONObject(i)
+                            if (obj != null && obj.optString("supplier_name").lowercase().contains(cleanSup)) {
+                                add(obj.optString("id"))
+                            }
+                        }
+                    }
+                } else null
+                val arr = http.restGet(
+                    "reception_movements",
+                    buildMap {
+                        put("select", "*")
+                        put("status", "neq.SUPERSEDED")
+                        put("order", "created_at.desc,id.desc")
+                        put("limit", (safeLimit + 1).toString())
+                        put("offset", safeOffset.toString())
+                        if (cleanInv != null) put("invoice_id", "eq.$cleanInv")
+                        if (cleanEmp != null) put("employee_uid", "eq.$cleanEmp")
+                    },
+                )
+                val fromMs = dateFromIso?.trim()?.takeIf { it.isNotBlank() }?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() }
+                val toMs = dateToIso?.trim()?.takeIf { it.isNotBlank() }?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() }
+                val rawList = List(arr.length()) { arr.optJSONObject(it).toReceptionMovement() }.filter { mv ->
+                    val createdMs = mv.createdAt?.toDate()?.time
+                    val inFrom = fromMs == null || (createdMs != null && createdMs >= fromMs)
+                    val inTo = toMs == null || (createdMs != null && createdMs <= toMs)
+                    val matchSup = allowedInvoiceIds == null || mv.invoiceId in allowedInvoiceIds
+                    inFrom && inTo && matchSup
+                }
+                val hasMore = rawList.size > safeLimit
+                val pageList = rawList.take(safeLimit)
+                Result.success(
+                    PagedResult(
+                        items = pageList,
+                        lastSnapshot = null,
+                        hasMore = hasMore,
+                        nextOffset = if (hasMore) safeOffset + pageList.size else null,
+                    ),
+                )
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -543,29 +723,64 @@ class ReceptionOperationsRepository(
             core.requireUserId()
             val safeLimit = limit.coerceIn(1, 200)
             val safeOffset = offset.coerceAtLeast(0)
-            val raw = core.supabaseHttp().rpc(
-                "fn_list_incidents_page",
-                JSONObject().apply {
-                    put("p_status", status)
-                    put("p_date_from", dateFromIso?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_date_to", dateToIso?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_invoice_id", invoiceId?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                    put("p_limit", safeLimit)
-                    put("p_offset", safeOffset)
-                },
-            )
-            val root = JSONObject(raw)
-            val arr = root.optJSONArray("items") ?: JSONArray()
-            val list = List(arr.length()) { arr.optJSONObject(it).toIncident() }
-            val hasMore = root.optBoolean("has_more", list.size >= safeLimit)
-            Result.success(
-                PagedResult(
-                    items = list,
-                    lastSnapshot = null,
-                    hasMore = hasMore,
-                    nextOffset = if (hasMore) safeOffset + list.size else null,
-                ),
-            )
+            try {
+                val raw = core.supabaseHttp().rpc(
+                    "fn_list_incidents_page",
+                    JSONObject().apply {
+                        put("p_status", status)
+                        put("p_date_from", dateFromIso?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_date_to", dateToIso?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_invoice_id", invoiceId?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                        put("p_limit", safeLimit)
+                        put("p_offset", safeOffset)
+                    },
+                    suppressMissingSchemaErrorLog = true,
+                )
+                val root = JSONObject(raw)
+                val arr = root.optJSONArray("items") ?: JSONArray()
+                val list = List(arr.length()) { arr.optJSONObject(it).toIncident() }
+                val hasMore = root.optBoolean("has_more", list.size >= safeLimit)
+                Result.success(
+                    PagedResult(
+                        items = list,
+                        lastSnapshot = null,
+                        hasMore = hasMore,
+                        nextOffset = if (hasMore) safeOffset + list.size else null,
+                    ),
+                )
+            } catch (e: SupabaseException) {
+                if (!e.isSchemaMissing) throw e
+                val cleanInv = invoiceId?.trim()?.takeIf { it.isNotBlank() }
+                val arr = core.supabaseHttp().restGet(
+                    "incidents",
+                    buildMap {
+                        put("select", "*")
+                        if (status.isNotBlank() && status != "ALL") put("status", "eq.$status")
+                        if (cleanInv != null) put("invoice_id", "eq.$cleanInv")
+                        put("order", "created_at.desc,id.desc")
+                        put("limit", (safeLimit + 1).toString())
+                        put("offset", safeOffset.toString())
+                    },
+                )
+                val fromMs = dateFromIso?.trim()?.takeIf { it.isNotBlank() }?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() }
+                val toMs = dateToIso?.trim()?.takeIf { it.isNotBlank() }?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() }
+                val rawList = List(arr.length()) { arr.optJSONObject(it).toIncident() }.filter { inc ->
+                    val createdMs = inc.createdAt?.toDate()?.time
+                    val inFrom = fromMs == null || (createdMs != null && createdMs >= fromMs)
+                    val inTo = toMs == null || (createdMs != null && createdMs <= toMs)
+                    inFrom && inTo
+                }
+                val hasMore = rawList.size > safeLimit
+                val pageList = rawList.take(safeLimit)
+                Result.success(
+                    PagedResult(
+                        items = pageList,
+                        lastSnapshot = null,
+                        hasMore = hasMore,
+                        nextOffset = if (hasMore) safeOffset + pageList.size else null,
+                    ),
+                )
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -600,10 +815,20 @@ class ReceptionOperationsRepository(
             }
 
             if (core.useSupabase) {
-                core.supabaseHttp().rpc(
-                    "fn_finish_my_participation",
-                    JSONObject().put("p_invoice_id", invoiceId),
-                )
+                try {
+                    core.supabaseHttp().rpc(
+                        "fn_finish_my_participation",
+                        JSONObject().put("p_invoice_id", invoiceId),
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    core.supabaseHttp().restPatch(
+                        "reception_participants",
+                        mapOf("invoice_id" to "eq.$invoiceId", "user_id" to "eq.$uid"),
+                        JSONObject().put("status", ParticipantStatus.FINISHED.name).toString(),
+                    )
+                }
                 core.notifyLocalMutation("reception_participants")
                 core.notifyLocalMutation("notifications")
                 return Result.success(Unit)
@@ -694,10 +919,20 @@ class ReceptionOperationsRepository(
         val path = "invoices/$invoiceId/participants/$uid"
         return try {
             if (core.useSupabase) {
-                core.supabaseHttp().rpc(
-                    "fn_reactivate_my_participation",
-                    JSONObject().put("p_invoice_id", invoiceId),
-                )
+                try {
+                    core.supabaseHttp().rpc(
+                        "fn_reactivate_my_participation",
+                        JSONObject().put("p_invoice_id", invoiceId),
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    core.supabaseHttp().restPatch(
+                        "reception_participants",
+                        mapOf("invoice_id" to "eq.$invoiceId", "user_id" to "eq.$uid"),
+                        JSONObject().put("status", ParticipantStatus.REACTIVATED.name).toString(),
+                    )
+                }
                 core.notifyLocalMutation("reception_participants")
                 return Result.success(Unit)
             }
@@ -743,14 +978,29 @@ class ReceptionOperationsRepository(
             }
             require(note.trim().length >= 5) { "Indica el motivo del cierre administrativo del participante." }
             if (core.useSupabase) {
-                core.supabaseHttp().rpc(
-                    "fn_resolve_participant_by_supervisor",
-                    JSONObject().apply {
-                        put("p_invoice_id", invoiceId)
-                        put("p_participant_user_id", targetUid)
-                        put("p_note", note.trim().take(300))
-                    },
-                )
+                try {
+                    core.supabaseHttp().rpc(
+                        "fn_resolve_participant_by_supervisor",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoiceId)
+                            put("p_participant_user_id", targetUid)
+                            put("p_note", note.trim().take(300))
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    core.supabaseHttp().restPatch(
+                        "reception_participants",
+                        mapOf("invoice_id" to "eq.$invoiceId", "user_id" to "eq.$targetUid"),
+                        JSONObject().apply {
+                            put("status", ParticipantStatus.RESOLVED_BY_SUPERVISOR.name)
+                            put("resolved_by_uid", uid)
+                            put("resolved_by_name", actor.displayName.take(120))
+                            put("resolution_note", note.trim().take(300))
+                        }.toString(),
+                    )
+                }
                 core.notifyLocalMutation("reception_participants")
                 return Result.success(Unit)
             }
@@ -805,17 +1055,41 @@ class ReceptionOperationsRepository(
             val descText = description.trim().take(300).ifBlank { "Producto no facturado" }
 
             if (core.useSupabase) {
-                core.supabaseHttp().rpc(
-                    "fn_report_unbilled_merchandise",
-                    JSONObject().apply {
-                        put("p_invoice_id", invoiceId)
-                        put("p_product_code", barcodeOrCode.trim().take(64))
-                        put("p_description", descText)
-                        put("p_quantity", foundQuantity.toLong())
-                        put("p_reason", reasonText)
-                        put("p_evidence_photo_uri", JSONObject.NULL)
-                    },
-                )
+                try {
+                    core.supabaseHttp().rpc(
+                        "fn_report_unbilled_merchandise",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoiceId)
+                            put("p_product_code", barcodeOrCode.trim().take(64))
+                            put("p_description", descText)
+                            put("p_quantity", foundQuantity.toLong())
+                            put("p_reason", reasonText)
+                            put("p_evidence_photo_uri", JSONObject.NULL)
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    core.supabaseHttp().restUpsert(
+                        "incidents",
+                        JSONObject().apply {
+                            put("id", incidentId)
+                            put("invoice_id", invoiceId)
+                            put("invoice_folio", invoiceFolio.take(80))
+                            put("product_code", barcodeOrCode.trim().take(64))
+                            put("product_description", descText)
+                            put("incident_type", IncidentType.UNBILLED_MERCHANDISE.name)
+                            put("category", "SUPPLIER_VARIANCE")
+                            put("status", IncidentStatus.OPEN.name)
+                            put("expected_quantity", 0L)
+                            put("reported_quantity", foundQuantity.toLong())
+                            put("reason", reasonText)
+                            put("reported_by_uid", uid)
+                            put("reported_by_name", actor.displayName.take(120))
+                            put("organization_id", MATHERRAM_ORG_ID)
+                        }.toString(),
+                    )
+                }
                 core.notifyLocalMutation("incidents")
                 core.notifyLocalMutation("notifications")
                 return Result.success(Unit)
@@ -886,18 +1160,47 @@ class ReceptionOperationsRepository(
 
             val proposedWarehouse = proposedReceived - proposedShelf
             if (core.useSupabase) {
-                core.supabaseHttp().rpc(
-                    "fn_request_count_correction",
-                    JSONObject().apply {
-                        put("p_invoice_id", invoice.id)
-                        put("p_item_id", item.id)
-                        put("p_proposed_received", proposedReceived.toLong())
-                        put("p_proposed_shelf", proposedShelf.toLong())
-                        put("p_proposed_warehouse", proposedWarehouse.toLong())
-                        put("p_reason", reason.trim().take(1000))
-                        put("p_movement_id", movementId ?: JSONObject.NULL)
-                    },
-                )
+                try {
+                    core.supabaseHttp().rpc(
+                        "fn_request_count_correction",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoice.id)
+                            put("p_item_id", item.id)
+                            put("p_proposed_received", proposedReceived.toLong())
+                            put("p_proposed_shelf", proposedShelf.toLong())
+                            put("p_proposed_warehouse", proposedWarehouse.toLong())
+                            put("p_reason", reason.trim().take(1000))
+                            put("p_movement_id", movementId ?: JSONObject.NULL)
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    core.supabaseHttp().restUpsert(
+                        "incidents",
+                        JSONObject().apply {
+                            put("id", incidentId)
+                            put("invoice_id", invoice.id)
+                            put("invoice_folio", invoice.folio)
+                            put("item_id", item.id)
+                            put("movement_id", movementId ?: JSONObject.NULL)
+                            put("product_code", item.productCode)
+                            put("product_description", item.description)
+                            put("incident_type", IncidentType.CORRECTION_REQUEST.name)
+                            put("category", "CAPTURE_ERROR")
+                            put("status", IncidentStatus.OPEN.name)
+                            put("expected_quantity", item.expectedQuantity)
+                            put("reported_quantity", item.receivedQuantity ?: 0L)
+                            put("proposed_received_quantity", proposedReceived.toLong())
+                            put("proposed_shelf_quantity", proposedShelf.toLong())
+                            put("proposed_warehouse_quantity", proposedWarehouse.toLong())
+                            put("reason", reason.trim().take(1000))
+                            put("reported_by_uid", uid)
+                            put("reported_by_name", actor.displayName.take(120))
+                            put("organization_id", MATHERRAM_ORG_ID)
+                        }.toString(),
+                    )
+                }
                 core.notifyLocalMutation("incidents")
                 core.notifyLocalMutation("notifications")
                 return Result.success(Unit)
@@ -1014,17 +1317,31 @@ class ReceptionOperationsRepository(
                         )
                     }
                 }
-                core.supabaseHttp().rpc(
-                    "fn_approve_correction_v2",
-                    JSONObject().apply {
-                        put("p_incident_id", incident.id)
-                        put("p_approve", true)
-                        put("p_note", resolutionNote.trim().ifBlank { "Corrección aplicada." }.take(1000))
-                        put("p_target_movement_id", incident.movementId ?: JSONObject.NULL)
-                        put("p_proposed_allocations", allocsJson ?: JSONObject.NULL)
-                        put("p_evidence_photos", photosJson)
-                    },
-                )
+                val cleanNote = resolutionNote.trim().ifBlank { "Corrección aplicada." }.take(1000)
+                try {
+                    core.supabaseHttp().rpc(
+                        "fn_approve_correction_v2",
+                        JSONObject().apply {
+                            put("p_incident_id", incident.id)
+                            put("p_approve", true)
+                            put("p_note", cleanNote)
+                            put("p_target_movement_id", incident.movementId ?: JSONObject.NULL)
+                            put("p_proposed_allocations", allocsJson ?: JSONObject.NULL)
+                            put("p_evidence_photos", photosJson)
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    core.supabaseHttp().rpc(
+                        "fn_approve_correction",
+                        JSONObject().apply {
+                            put("p_incident_id", incident.id)
+                            put("p_approve", true)
+                            put("p_note", cleanNote)
+                        },
+                    )
+                }
                 core.notifyLocalMutation("incidents")
                 core.notifyLocalMutation("reception_movements")
                 core.notifyLocalMutation("invoice_items")
@@ -1277,23 +1594,51 @@ class ReceptionOperationsRepository(
                 val arr = core.supabaseHttp().restGet("incidents", mapOf("id" to "eq.$incidentId", "limit" to "1"))
                 val inc = arr.optJSONObject(0)?.toIncident()
                 if (inc?.typeEnum == IncidentType.CORRECTION_REQUEST && targetStatus == IncidentStatus.REJECTED) {
-                    core.supabaseHttp().rpc(
-                        "fn_approve_correction_v2",
-                        JSONObject().apply {
-                            put("p_incident_id", incidentId)
-                            put("p_approve", false)
-                            put("p_note", cleanNote)
-                        },
-                    )
+                    try {
+                        core.supabaseHttp().rpc(
+                            "fn_approve_correction_v2",
+                            JSONObject().apply {
+                                put("p_incident_id", incidentId)
+                                put("p_approve", false)
+                                put("p_note", cleanNote)
+                            },
+                            suppressMissingSchemaErrorLog = true,
+                        )
+                    } catch (e: SupabaseException) {
+                        if (!e.isSchemaMissing) throw e
+                        core.supabaseHttp().rpc(
+                            "fn_approve_correction",
+                            JSONObject().apply {
+                                put("p_incident_id", incidentId)
+                                put("p_approve", false)
+                                put("p_note", cleanNote)
+                            },
+                        )
+                    }
                 } else {
-                    core.supabaseHttp().rpc(
-                        "fn_resolve_incident",
-                        JSONObject().apply {
-                            put("p_incident_id", incidentId)
-                            put("p_status", targetStatus.name)
-                            put("p_note", cleanNote)
-                        },
-                    )
+                    try {
+                        core.supabaseHttp().rpc(
+                            "fn_resolve_incident",
+                            JSONObject().apply {
+                                put("p_incident_id", incidentId)
+                                put("p_status", targetStatus.name)
+                                put("p_note", cleanNote)
+                            },
+                            suppressMissingSchemaErrorLog = true,
+                        )
+                    } catch (e: SupabaseException) {
+                        if (!e.isSchemaMissing) throw e
+                        core.supabaseHttp().restPatch(
+                            "incidents",
+                            mapOf("id" to "eq.$incidentId"),
+                            JSONObject().apply {
+                                put("status", targetStatus.name)
+                                put("resolved_by_uid", uid)
+                                put("resolved_by_name", actor.displayName.take(120))
+                                put("resolution_note", cleanNote)
+                            }.toString(),
+                        )
+                    }
                 }
                 core.notifyLocalMutation("incidents")
                 return Result.success(Unit)
@@ -1587,13 +1932,28 @@ class ReceptionOperationsRepository(
             }
             val note = reason.trim().ifBlank { "Cancelada por administración." }.take(1000)
             if (core.useSupabase) {
-                core.supabaseHttp().rpc(
-                    "fn_cancel_reception",
-                    JSONObject().apply {
-                        put("p_invoice_id", invoiceId)
-                        put("p_reason", note)
-                    },
-                )
+                try {
+                    core.supabaseHttp().rpc(
+                        "fn_cancel_reception",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoiceId)
+                            put("p_reason", note)
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    core.supabaseHttp().restPatch(
+                        "invoices",
+                        mapOf("id" to "eq.$invoiceId"),
+                        JSONObject().apply {
+                            put("status", InvoiceStatus.CANCELLED.name)
+                            put("closed_by_uid", uid)
+                            put("closed_by_name", actor.displayName.take(120))
+                            put("closure_notes", note)
+                        }.toString(),
+                    )
+                }
                 core.notifyLocalMutation("invoices")
                 return Result.success(Unit)
             }
@@ -2128,24 +2488,31 @@ class ReceptionOperationsRepository(
             val cleanPres = presentation?.trim()?.take(80)?.ifBlank { null }
 
             if (core.useSupabase) {
-                core.supabaseHttp().rpc(
-                    "fn_save_barcode_mapping",
-                    JSONObject().put(
-                        "p_mapping",
-                        JSONObject().apply {
-                            put("id", mappingId)
-                            put("barcode", cleanBarcode)
-                            put("barcode_format", cleanFormat ?: JSONObject.NULL)
-                            put("internal_code", cleanInternalCode)
-                            put("internal_product_id", internalProductId ?: JSONObject.NULL)
-                            put("product_description", cleanDesc)
-                            put("supplier_name", cleanSupplierName ?: JSONObject.NULL)
-                            put("supplier_rfc", cleanSupplierRfc ?: JSONObject.NULL)
-                            put("unit_of_measure", cleanUnit ?: JSONObject.NULL)
-                            put("presentation", cleanPres ?: JSONObject.NULL)
-                        },
-                    ),
-                )
+                val mappingObj = JSONObject().apply {
+                    put("id", mappingId)
+                    put("barcode", cleanBarcode)
+                    put("barcode_format", cleanFormat ?: JSONObject.NULL)
+                    put("internal_code", cleanInternalCode)
+                    put("internal_product_id", internalProductId ?: JSONObject.NULL)
+                    put("product_description", cleanDesc)
+                    put("supplier_name", cleanSupplierName ?: JSONObject.NULL)
+                    put("supplier_rfc", cleanSupplierRfc ?: JSONObject.NULL)
+                    put("unit_of_measure", cleanUnit ?: JSONObject.NULL)
+                    put("presentation", cleanPres ?: JSONObject.NULL)
+                }
+                try {
+                    core.supabaseHttp().rpc(
+                        "fn_save_barcode_mapping",
+                        JSONObject().put("p_mapping", mappingObj),
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    mappingObj.put("verified_by_uid", uid)
+                    mappingObj.put("verified_by_name", actor.displayName.take(120))
+                    mappingObj.put("organization_id", MATHERRAM_ORG_ID)
+                    core.supabaseHttp().restUpsert("barcode_mappings", mappingObj.toString(), onConflict = "id")
+                }
             } else {
                 val docRef = db.collection("barcodeMappings").document(mappingId)
                 val existing = docRef.get().await()

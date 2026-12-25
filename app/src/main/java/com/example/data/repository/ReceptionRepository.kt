@@ -3,6 +3,7 @@ package com.example.data.repository
 import android.content.Context
 import com.example.R
 import com.example.data.local.CatalogLocalCache
+import com.example.data.local.LocalPreferencesStore
 import com.example.data.media.EvidencePhotoManager
 import com.example.data.remote.GoogleDriveEdgeClient
 import com.example.data.remote.SupabaseConfig
@@ -824,47 +825,61 @@ class ReceptionRepository(
             return try {
                 requireUserId()
                 val http = supabaseHttp()
-                val raw = http.rpc(
-                    "fn_check_invoice_duplicate",
-                    JSONObject().apply {
-                        put("p_file_sha256", fileSha256.trim().ifBlank { null } ?: JSONObject.NULL)
-                        put("p_fiscal_uuid", fiscalUuid?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                        put("p_supplier_rfc", supplierRfc?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                        put("p_serie", serie?.trim()?.ifBlank { null } ?: JSONObject.NULL)
-                        put("p_folio", folio.trim().ifBlank { null } ?: JSONObject.NULL)
-                        put("p_invoice_date", invoiceDate.trim().ifBlank { null } ?: JSONObject.NULL)
-                    },
-                )
-                val obj = JSONObject(raw)
-                val status = obj.optString("status", "NONE")
-                if (status == "NONE") return Result.success(null)
+                try {
+                    val raw = http.rpc(
+                        "fn_check_invoice_duplicate",
+                        JSONObject().apply {
+                            put("p_file_sha256", fileSha256.trim().ifBlank { null } ?: JSONObject.NULL)
+                            put("p_fiscal_uuid", fiscalUuid?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                            put("p_supplier_rfc", supplierRfc?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                            put("p_serie", serie?.trim()?.ifBlank { null } ?: JSONObject.NULL)
+                            put("p_folio", folio.trim().ifBlank { null } ?: JSONObject.NULL)
+                            put("p_invoice_date", invoiceDate.trim().ifBlank { null } ?: JSONObject.NULL)
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                    val obj = JSONObject(raw)
+                    val status = obj.optString("status", "NONE")
+                    if (status == "NONE") return Result.success(null)
 
-                val matchedId = obj.optString("matched_invoice_id", "")
-                val matchedInv = if (matchedId.isNotBlank()) {
-                    val arr = http.restGet("invoices", mapOf("id" to "eq.$matchedId", "limit" to "1"))
-                    if (arr.length() > 0) arr.optJSONObject(0).toInvoice() else null
-                } else null
-                val fallbackInv = matchedInv ?: Invoice(
-                    id = matchedId,
-                    folio = obj.optString("matched_folio", folio),
-                    supplierName = obj.optString("matched_supplier", supplierName),
-                    status = obj.optString("matched_status", InvoiceStatus.PENDING_RECEPTION.name),
-                )
-                val reasonLabel = when (obj.optString("match_reason")) {
-                    "FISCAL_UUID" -> "Mismo UUID fiscal (${fiscalUuid?.trim().orEmpty()})."
-                    "FILE_SHA256" -> "Coincidencia exacta de archivo (SHA-256)."
-                    "RFC_SERIE_FOLIO" -> "Coincidencia probable por RFC, serie y folio (${fallbackInv.folio})."
-                    "PREVIOUSLY_CANCELLED" -> "Existe una factura cancelada previa con la misma clave (${fallbackInv.folio})."
-                    else -> "Factura con coincidencia registrada (${fallbackInv.folio})."
+                    val matchedId = obj.optString("matched_invoice_id", "")
+                    val matchedInv = if (matchedId.isNotBlank()) {
+                        val arr = http.restGet("invoices", mapOf("id" to "eq.$matchedId", "limit" to "1"))
+                        if (arr.length() > 0) arr.optJSONObject(0).toInvoice() else null
+                    } else null
+                    val fallbackInv = matchedInv ?: Invoice(
+                        id = matchedId,
+                        folio = obj.optString("matched_folio", folio),
+                        supplierName = obj.optString("matched_supplier", supplierName),
+                        status = obj.optString("matched_status", InvoiceStatus.PENDING_RECEPTION.name),
+                    )
+                    val reasonLabel = when (obj.optString("match_reason")) {
+                        "FISCAL_UUID" -> "Mismo UUID fiscal (${fiscalUuid?.trim().orEmpty()})."
+                        "FILE_SHA256" -> "Coincidencia exacta de archivo (SHA-256)."
+                        "RFC_SERIE_FOLIO" -> "Coincidencia probable por RFC, serie y folio (${fallbackInv.folio})."
+                        "PREVIOUSLY_CANCELLED" -> "Existe una factura cancelada previa con la misma clave (${fallbackInv.folio})."
+                        else -> "Factura con coincidencia registrada (${fallbackInv.folio})."
+                    }
+                    Result.success(
+                        DuplicateInvoiceMatch(
+                            existingInvoice = fallbackInv,
+                            matchReason = reasonLabel,
+                            status = status,
+                            isCancelledHistory = (status == "CANCELLED_MATCH"),
+                        ),
+                    )
+                } catch (rpcErr: SupabaseException) {
+                    if (!rpcErr.isSchemaMissing) throw rpcErr
+                    findDuplicateInvoiceRestFallback(
+                        http = http,
+                        fileSha256 = fileSha256,
+                        folio = folio,
+                        supplierName = supplierName,
+                        invoiceDate = invoiceDate,
+                        fiscalUuid = fiscalUuid,
+                        supplierRfc = supplierRfc,
+                    )
                 }
-                Result.success(
-                    DuplicateInvoiceMatch(
-                        existingInvoice = fallbackInv,
-                        matchReason = reasonLabel,
-                        status = status,
-                        isCancelledHistory = (status == "CANCELLED_MATCH"),
-                    ),
-                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1155,18 +1170,38 @@ class ReceptionRepository(
                 }
 
                 try {
-                    http.rpc(
-                        "fn_create_invoice_with_items",
-                        JSONObject().apply {
-                            put("p_invoice", invObj)
-                            put("p_items", itemsArr)
-                            put("p_documents", docsArr)
-                            put(
-                                "p_override_duplicate_reason",
-                                duplicateOverrideReason?.trim()?.take(400)?.ifBlank { null } ?: JSONObject.NULL,
-                            )
-                        },
-                    )
+                    try {
+                        http.rpc(
+                            "fn_create_invoice_with_items",
+                            JSONObject().apply {
+                                put("p_invoice", invObj)
+                                put("p_items", itemsArr)
+                                put("p_documents", docsArr)
+                                put(
+                                    "p_override_duplicate_reason",
+                                    duplicateOverrideReason?.trim()?.take(400)?.ifBlank { null } ?: JSONObject.NULL,
+                                )
+                            },
+                            suppressMissingSchemaErrorLog = true,
+                        )
+                    } catch (rpcErr: SupabaseException) {
+                        if (!rpcErr.isSchemaMissing) throw rpcErr
+                        http.restUpsert("invoices", invObj.toString(), onConflict = "id")
+                        if (itemsArr.length() > 0) {
+                            val chunkSize = 100
+                            for (start in 0 until itemsArr.length() step chunkSize) {
+                                val chunkArr = JSONArray()
+                                val end = minOf(start + chunkSize, itemsArr.length())
+                                for (idx in start until end) {
+                                    chunkArr.put(itemsArr.getJSONObject(idx))
+                                }
+                                http.restUpsert("invoice_items", chunkArr.toString(), onConflict = "id")
+                            }
+                        }
+                        if (docsArr.length() > 0) {
+                            http.restUpsert("invoice_documents", docsArr.toString(), onConflict = "id")
+                        }
+                    }
                 } catch (rpcErr: Exception) {
                     val newlyUploadedDriveIds = listOfNotNull(
                         uploadedPdf?.takeIf { !it.deduplicated }?.googleDriveFileId,
@@ -1343,18 +1378,50 @@ class ReceptionRepository(
                     val pdfDoc = requireNotNull(uploadedPdf) {
                         "Adjunta un archivo PDF válido para vincularlo."
                     }
-                    http.rpc(
-                        "fn_attach_invoice_document",
-                        JSONObject().apply {
-                            put("p_invoice_id", invoiceId)
-                            put("p_doc_kind", "PDF")
-                            put("p_drive_row_id", pdfDoc.driveRowId ?: "")
-                            put("p_storage_path", pdfDoc.storagePath)
-                            put("p_sha256_hash", pdfDoc.sha256Hex)
-                            put("p_file_name", pdfDoc.fileName.ifBlank { pdfFileName.take(200) })
-                            put("p_byte_size", pdfDoc.byteSize)
-                        },
-                    )
+                    try {
+                        http.rpc(
+                            "fn_attach_invoice_document",
+                            JSONObject().apply {
+                                put("p_invoice_id", invoiceId)
+                                put("p_doc_kind", "PDF")
+                                put("p_drive_row_id", pdfDoc.driveRowId ?: "")
+                                put("p_storage_path", pdfDoc.storagePath)
+                                put("p_sha256_hash", pdfDoc.sha256Hex)
+                                put("p_file_name", pdfDoc.fileName.ifBlank { pdfFileName.take(200) })
+                                put("p_byte_size", pdfDoc.byteSize)
+                            },
+                            suppressMissingSchemaErrorLog = true,
+                        )
+                    } catch (rpcErr: SupabaseException) {
+                        if (!rpcErr.isSchemaMissing) throw rpcErr
+                        http.restUpsert(
+                            "invoice_documents",
+                            JSONObject().apply {
+                                put("id", "doc_${invoiceId}_pdf")
+                                put("invoice_id", invoiceId)
+                                put("doc_kind", "PDF")
+                                put("drive_file_id", pdfDoc.driveRowId ?: JSONObject.NULL)
+                                put("storage_path", pdfDoc.storagePath)
+                                put("sha256_hash", pdfDoc.sha256Hex)
+                                put("file_name", pdfDoc.fileName.ifBlank { pdfFileName.take(200) })
+                                put("byte_size", pdfDoc.byteSize)
+                                put("organization_id", MATHERRAM_ORG_ID)
+                            }.toString(),
+                            onConflict = "id",
+                        )
+                        http.restPatch(
+                            "invoices",
+                            mapOf("id" to "eq.$invoiceId"),
+                            JSONObject().apply {
+                                put("source_type", InvoiceSourceType.PDF_AND_XML.name)
+                                put("pdf_file_name", pdfDoc.fileName.ifBlank { pdfFileName.take(200) })
+                                put("local_pdf_path", localPdfPath.take(400))
+                                put("storage_pdf_path", pdfDoc.storagePath)
+                                put("drive_pdf_file_id", pdfDoc.googleDriveFileId ?: JSONObject.NULL)
+                                put("page_count", pageCount.coerceIn(1, 200).toLong())
+                            }.toString(),
+                        )
+                    }
                 } catch (attachErr: Exception) {
                     val newlyUploadedId = uploadedPdf?.takeIf { !it.deduplicated }?.googleDriveFileId
                     if (!newlyUploadedId.isNullOrBlank()) {
@@ -1421,10 +1488,20 @@ class ReceptionRepository(
             requireUserId()
             require(actor.roleEnum.canValidateInvoices()) { "Solo supervisores o administradores pueden validar facturas." }
             if (useSupabase) {
-                supabaseHttp().rpc(
-                    "fn_approve_pending_invoice",
-                    JSONObject().put("p_invoice_id", invoiceId),
-                )
+                try {
+                    supabaseHttp().rpc(
+                        "fn_approve_pending_invoice",
+                        JSONObject().put("p_invoice_id", invoiceId),
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    supabaseHttp().restPatch(
+                        "invoices",
+                        mapOf("id" to "eq.$invoiceId"),
+                        JSONObject().put("status", InvoiceStatus.PENDING_RECEPTION.name).toString(),
+                    )
+                }
                 notifyLocalMutation("invoices")
                 return Result.success(Unit)
             }
@@ -1463,22 +1540,44 @@ class ReceptionRepository(
                 "Solo supervisores o administradores pueden editar la relación con el catálogo."
             }
             if (useSupabase) {
-                supabaseHttp().rpc(
-                    "fn_update_invoice_item_association",
-                    JSONObject().apply {
-                        put("p_invoice_id", invoiceId)
-                        put("p_item_id", item.id)
-                        put("p_internal_product_id", internalProductId ?: JSONObject.NULL)
-                        put("p_matched_product_name", matchedProductName?.take(240) ?: JSONObject.NULL)
-                        put("p_catalog_code1", catalogCode1?.take(64) ?: JSONObject.NULL)
-                        put("p_catalog_code2", catalogCode2?.take(64) ?: JSONObject.NULL)
-                        put("p_association_status", associationStatus.name)
-                        put(
-                            "p_reason",
-                            (overrideReason?.take(300) ?: justification?.take(300)) ?: JSONObject.NULL,
-                        )
-                    },
-                )
+                try {
+                    supabaseHttp().rpc(
+                        "fn_update_invoice_item_association",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoiceId)
+                            put("p_item_id", item.id)
+                            put("p_internal_product_id", internalProductId ?: JSONObject.NULL)
+                            put("p_matched_product_name", matchedProductName?.take(240) ?: JSONObject.NULL)
+                            put("p_catalog_code1", catalogCode1?.take(64) ?: JSONObject.NULL)
+                            put("p_catalog_code2", catalogCode2?.take(64) ?: JSONObject.NULL)
+                            put("p_association_status", associationStatus.name)
+                            put(
+                                "p_reason",
+                                (overrideReason?.take(300) ?: justification?.take(300)) ?: JSONObject.NULL,
+                            )
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    supabaseHttp().restPatch(
+                        "invoice_items",
+                        mapOf("id" to "eq.${item.id}", "invoice_id" to "eq.$invoiceId"),
+                        JSONObject().apply {
+                            put("internal_product_id", internalProductId ?: JSONObject.NULL)
+                            put("matched_product_name", matchedProductName?.take(240) ?: JSONObject.NULL)
+                            put("catalog_code1", catalogCode1?.take(64) ?: JSONObject.NULL)
+                            put("catalog_code2", catalogCode2?.take(64) ?: JSONObject.NULL)
+                            put("association_status", associationStatus.name)
+                            put("association_justification", justification?.take(400) ?: JSONObject.NULL)
+                            if (!overrideReason.isNullOrBlank()) {
+                                put("association_override_by_uid", uid)
+                                put("association_override_by_name", actor.displayName.take(120))
+                                put("association_override_reason", overrideReason.take(300))
+                            }
+                        }.toString(),
+                    )
+                }
                 notifyLocalMutation("invoice_items")
                 return Result.success(Unit)
             }
@@ -1533,15 +1632,42 @@ class ReceptionRepository(
                 "Solo supervisores o administradores pueden excluir conceptos no inventariables."
             }
             if (useSupabase) {
-                supabaseHttp().rpc(
-                    "fn_toggle_item_non_inventory",
-                    JSONObject().apply {
-                        put("p_invoice_id", invoiceId)
-                        put("p_item_id", itemId)
-                        put("p_excluded", excluded)
-                        put("p_reason", reason.ifBlank { "Concepto no inventariable" }.take(200))
-                    },
-                )
+                val http = supabaseHttp()
+                try {
+                    http.rpc(
+                        "fn_toggle_item_non_inventory",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoiceId)
+                            put("p_item_id", itemId)
+                            put("p_excluded", excluded)
+                            put("p_reason", reason.ifBlank { "Concepto no inventariable" }.take(200))
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    http.restPatch(
+                        "invoice_items",
+                        mapOf("id" to "eq.$itemId", "invoice_id" to "eq.$invoiceId"),
+                        JSONObject().apply {
+                            put("excluded_non_inventory", excluded)
+                            put("exclusion_reason", if (excluded) reason.ifBlank { "Concepto no inventariable" }.take(200) else JSONObject.NULL)
+                            put("association_status", if (excluded) ProductAssociationStatus.NON_INVENTORY.name else ProductAssociationStatus.PENDING.name)
+                        }.toString(),
+                    )
+                    val itemsArr = http.restGet("invoice_items", mapOf("invoice_id" to "eq.$invoiceId", "limit" to "2000"))
+                    val allItems = List(itemsArr.length()) { idx -> itemsArr.optJSONObject(idx).toInvoiceItem() }
+                    val totals = ReceptionCalculator.computeInvoiceTotals(allItems, emptyList())
+                    http.restPatch(
+                        "invoices",
+                        mapOf("id" to "eq.$invoiceId"),
+                        JSONObject().apply {
+                            put("total_codes", totals.totalCodes.coerceAtLeast(1L))
+                            put("total_expected_pieces", totals.totalExpectedPieces)
+                            put("pending_codes", totals.pendingCodes)
+                        }.toString(),
+                    )
+                }
                 notifyLocalMutation("invoice_items")
                 notifyLocalMutation("invoices")
                 return Result.success(Unit)
@@ -1617,16 +1743,97 @@ class ReceptionRepository(
         val uid = requireUserId()
         if (useSupabase) {
             return try {
-                val raw = supabaseHttp().rpc(
-                    "fn_acquire_count_lock",
-                    JSONObject().apply {
-                        put("p_invoice_id", invoiceId)
-                        put("p_item_id", itemId)
-                        put("p_session_id", sessionId.take(128))
-                        put("p_duration_seconds", lockDurationSeconds.coerceIn(60L, 1800L))
-                        put("p_box_or_lot_id", boxOrLotId.trim().ifBlank { null } ?: JSONObject.NULL)
-                    },
-                )
+                val http = supabaseHttp()
+                val raw = try {
+                    http.rpc(
+                        "fn_acquire_count_lock",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoiceId)
+                            put("p_item_id", itemId)
+                            put("p_session_id", sessionId.take(128))
+                            put("p_duration_seconds", lockDurationSeconds.coerceIn(60L, 1800L))
+                            put("p_box_or_lot_id", boxOrLotId.trim().ifBlank { null } ?: JSONObject.NULL)
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (rpcErr: SupabaseException) {
+                    if (!rpcErr.isSchemaMissing) throw rpcErr
+                    val nowMs = System.currentTimeMillis()
+                    val clampedDuration = lockDurationSeconds.coerceIn(60L, 1800L)
+                    val newExp = nowMs + (clampedDuration * 1000L)
+                    val existingLocks = http.restGet(
+                        "count_locks",
+                        mapOf("invoice_id" to "eq.$invoiceId", "item_id" to "eq.$itemId", "limit" to "1"),
+                    )
+                    if (existingLocks.length() > 0) {
+                        val lockObj = existingLocks.getJSONObject(0)
+                        val active = lockObj.optBoolean("active", false)
+                        val exp = lockObj.optLong("expires_at_epoch_ms", 0L)
+                        val lockedUid = lockObj.optString("locked_by_uid", "")
+                        val lockedName = lockObj.optString("locked_by_name", "otro compañero").ifBlank { "otro compañero" }
+                        val otherSession = lockObj.optString("session_id", "")
+                        if (active && exp > nowMs) {
+                            if (lockedUid != uid) {
+                                throw ItemLockedByOtherException(lockedName)
+                            } else if (otherSession.isNotBlank() && otherSession != sessionId.take(128)) {
+                                throw ItemLockedByOtherSessionException(lockedName, otherSession)
+                            }
+                        }
+                    }
+                    val lotKey = CodeInterpreter.normalize(boxOrLotId)
+                    if (lotKey.isNotBlank()) {
+                        val existingLots = http.restGet(
+                            "physical_lot_reservations",
+                            mapOf("invoice_id" to "eq.$invoiceId", "lot_key" to "eq.$lotKey", "limit" to "1"),
+                        )
+                        if (existingLots.length() > 0) {
+                            val lotObj = existingLots.getJSONObject(0)
+                            val lotStatus = lotObj.optString("status", "")
+                            val ownerUid = lotObj.optString("reserved_by_uid", "")
+                            val ownerName = lotObj.optString("reserved_by_name", "otro empleado").ifBlank { "otro empleado" }
+                            if (lotStatus == "CONFIRMED") {
+                                throw DuplicateLotException(boxOrLotId.trim(), ownerName)
+                            }
+                            if (lotStatus == "IN_PROCESS" && ownerUid != uid) {
+                                throw ItemLockedByOtherException(ownerName)
+                            }
+                        }
+                        http.restUpsert(
+                            "physical_lot_reservations",
+                            JSONObject().apply {
+                                put("id", "${invoiceId}__${itemId}__$lotKey".take(120))
+                                put("invoice_id", invoiceId)
+                                put("item_id", itemId)
+                                put("lot_key", lotKey)
+                                put("raw_lot_label", boxOrLotId.trim().take(64))
+                                put("status", "IN_PROCESS")
+                                put("reserved_by_uid", uid)
+                                put("reserved_by_name", actor.displayName.take(120))
+                                put("quantity", 0L)
+                                put("organization_id", MATHERRAM_ORG_ID)
+                            }.toString(),
+                            onConflict = "id",
+                        )
+                    }
+                    http.restUpsert(
+                        "count_locks",
+                        JSONObject().apply {
+                            put("id", "${invoiceId}__$itemId".take(120))
+                            put("invoice_id", invoiceId)
+                            put("item_id", itemId)
+                            put("organization_id", MATHERRAM_ORG_ID)
+                            put("locked_by_uid", uid)
+                            put("locked_by_name", actor.displayName.take(120))
+                            put("session_id", sessionId.take(128))
+                            put("active", true)
+                            put("expires_at_epoch_ms", newExp)
+                        }.toString(),
+                        onConflict = "invoice_id,item_id",
+                    )
+                    notifyLocalMutation("count_locks")
+                    notifyLocalMutation("physical_lot_reservations")
+                    return Result.success(newExp)
+                }
                 val obj = JSONObject(raw)
                 val acquired = obj.optBoolean("acquired", false)
                 val serverNow = obj.optLong("server_now_epoch_ms", System.currentTimeMillis())
@@ -1755,15 +1962,46 @@ class ReceptionRepository(
                 if (effectiveSession.isBlank()) {
                     return Result.failure(IllegalStateException("Sesión de dispositivo faltante para renovar reserva."))
                 }
-                val raw = supabaseHttp().rpc(
-                    "fn_renew_count_lock",
-                    JSONObject().apply {
-                        put("p_invoice_id", invoiceId)
-                        put("p_item_id", itemId)
-                        put("p_session_id", effectiveSession)
-                        put("p_duration_seconds", lockDurationSeconds.coerceIn(60L, 1800L))
-                    },
-                )
+                val http = supabaseHttp()
+                val raw = try {
+                    http.rpc(
+                        "fn_renew_count_lock",
+                        JSONObject().apply {
+                            put("p_invoice_id", invoiceId)
+                            put("p_item_id", itemId)
+                            put("p_session_id", effectiveSession)
+                            put("p_duration_seconds", lockDurationSeconds.coerceIn(60L, 1800L))
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (rpcErr: SupabaseException) {
+                    if (!rpcErr.isSchemaMissing) throw rpcErr
+                    val nowMs = System.currentTimeMillis()
+                    val existing = http.restGet(
+                        "count_locks",
+                        mapOf("invoice_id" to "eq.$invoiceId", "item_id" to "eq.$itemId", "limit" to "1"),
+                    )
+                    if (existing.length() > 0) {
+                        val lockObj = existing.getJSONObject(0)
+                        val active = lockObj.optBoolean("active", false)
+                        val exp = lockObj.optLong("expires_at_epoch_ms", 0L)
+                        val ownerUid = lockObj.optString("locked_by_uid", "")
+                        val ownerName = lockObj.optString("locked_by_name", "otro usuario")
+                        if (active && exp > nowMs && ownerUid.isNotBlank() && ownerUid != uid) {
+                            return Result.failure(IllegalStateException("La partida fue tomada por $ownerName."))
+                        }
+                    }
+                    val newExp = nowMs + (lockDurationSeconds.coerceIn(60L, 1800L) * 1000L)
+                    http.restPatch(
+                        "count_locks",
+                        mapOf("invoice_id" to "eq.$invoiceId", "item_id" to "eq.$itemId", "locked_by_uid" to "eq.$uid"),
+                        JSONObject().apply {
+                            put("active", true)
+                            put("expires_at_epoch_ms", newExp)
+                        }.toString(),
+                    )
+                    return Result.success(newExp)
+                }
                 val obj = JSONObject(raw)
                 val renewed = obj.optBoolean("renewed", false)
                 val state = obj.optString("state", "CONFLICT")
@@ -1833,23 +2071,49 @@ class ReceptionRepository(
                     } else {
                         lockOrItemId
                     }
-                    http.rpc(
-                        "fn_admin_force_release_count_lock",
-                        JSONObject().apply {
-                            put("p_invoice_id", invoiceId)
-                            put("p_item_id", targetItemId)
-                            put("p_reason", reason.trim().ifBlank { "Liberación administrativa de partida" }.take(300))
-                        },
-                    )
+                    try {
+                        http.rpc(
+                            "fn_admin_force_release_count_lock",
+                            JSONObject().apply {
+                                put("p_invoice_id", invoiceId)
+                                put("p_item_id", targetItemId)
+                                put("p_reason", reason.trim().ifBlank { "Liberación administrativa de partida" }.take(300))
+                            },
+                            suppressMissingSchemaErrorLog = true,
+                        )
+                    } catch (rpcErr: SupabaseException) {
+                        if (!rpcErr.isSchemaMissing) throw rpcErr
+                        http.restPatch(
+                            "count_locks",
+                            mapOf("invoice_id" to "eq.$invoiceId", "item_id" to "eq.$targetItemId"),
+                            JSONObject().apply {
+                                put("active", false)
+                                put("expires_at_epoch_ms", 0L)
+                            }.toString(),
+                        )
+                    }
                 } else {
-                    http.rpc(
-                        "fn_release_count_lock",
-                        JSONObject().apply {
-                            put("p_invoice_id", invoiceId)
-                            put("p_item_id", lockOrItemId)
-                            put("p_session_id", sessionId.trim())
-                        },
-                    )
+                    try {
+                        http.rpc(
+                            "fn_release_count_lock",
+                            JSONObject().apply {
+                                put("p_invoice_id", invoiceId)
+                                put("p_item_id", lockOrItemId)
+                                put("p_session_id", sessionId.trim())
+                            },
+                            suppressMissingSchemaErrorLog = true,
+                        )
+                    } catch (rpcErr: SupabaseException) {
+                        if (!rpcErr.isSchemaMissing) throw rpcErr
+                        http.restPatch(
+                            "count_locks",
+                            mapOf("invoice_id" to "eq.$invoiceId", "item_id" to "eq.$lockOrItemId", "locked_by_uid" to "eq.$uid"),
+                            JSONObject().apply {
+                                put("active", false)
+                                put("expires_at_epoch_ms", 0L)
+                            }.toString(),
+                        )
+                    }
                 }
                 notifyLocalMutation("count_locks")
                 notifyLocalMutation("physical_lot_reservations")
@@ -2414,6 +2678,12 @@ class ReceptionRepository(
             }
         }
 
+        val effectiveSessionId = sessionId.trim().ifBlank {
+            appContext?.let { ctx ->
+                runCatching { LocalPreferencesStore(ctx).getOrCreateDeviceSessionId() }.getOrNull()
+            }.orEmpty().ifBlank { "dev_${cleanOpId.take(16)}" }
+        }
+
         val rpcPayload = JSONObject().apply {
             put("p_operation_id", cleanOpId)
             put("p_invoice_id", invoiceId)
@@ -2429,12 +2699,36 @@ class ReceptionRepository(
             put("p_zero_confirmed", zeroConfirmed)
             put("p_received_at_device_ms", receivedAtDeviceMs)
             put("p_accommodated_at_device_ms", accommodatedAtDeviceMs)
-            put("p_session_id", sessionId.trim().ifBlank { null } ?: JSONObject.NULL)
+            put("p_session_id", effectiveSessionId)
             put("p_evidence_photos_payload", evidencePhotosJson)
         }
 
         return try {
-            supabaseHttp().rpc("fn_record_reception_movement_v2", rpcPayload)
+            try {
+                supabaseHttp().rpc(
+                    "fn_record_reception_movement_v2",
+                    rpcPayload,
+                    suppressMissingSchemaErrorLog = true,
+                )
+            } catch (v2Err: SupabaseException) {
+                if (!v2Err.isSchemaMissing) throw v2Err
+                val legacyPayload = JSONObject(rpcPayload.toString()).apply {
+                    remove("p_session_id")
+                    remove("p_evidence_photos_payload")
+                }
+                supabaseHttp().rpc("fn_record_reception_movement", legacyPayload)
+                if (evidencePhotosJson.length() > 0) {
+                    try {
+                        supabaseHttp().restUpsert(
+                            "evidence_photos",
+                            evidencePhotosJson.toString(),
+                            onConflict = "id",
+                        )
+                    } catch (photoErr: SupabaseException) {
+                        if (!photoErr.isSchemaMissing) throw photoErr
+                    }
+                }
+            }
             notifyLocalMutation("*")
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -2464,6 +2758,108 @@ class ReceptionRepository(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private suspend fun findDuplicateInvoiceRestFallback(
+        http: SupabaseHttpClient,
+        fileSha256: String,
+        folio: String,
+        supplierName: String,
+        invoiceDate: String,
+        fiscalUuid: String?,
+        supplierRfc: String?,
+    ): Result<DuplicateInvoiceMatch?> {
+        val cleanUuid = fiscalUuid?.trim().orEmpty()
+        if (cleanUuid.isNotBlank()) {
+            val uuidArr = http.restGet(
+                "invoices",
+                mapOf(
+                    "organization_id" to "eq.$MATHERRAM_ORG_ID",
+                    "fiscal_uuid" to "eq.$cleanUuid",
+                    "order" to "created_at.desc",
+                    "limit" to "5",
+                ),
+            )
+            val candidates = List(uuidArr.length()) { idx -> uuidArr.optJSONObject(idx).toInvoice() }
+            val active = candidates.firstOrNull { it.statusEnum != InvoiceStatus.CANCELLED }
+            if (active != null) {
+                return Result.success(
+                    DuplicateInvoiceMatch(
+                        existingInvoice = active,
+                        matchReason = "Mismo UUID fiscal ($cleanUuid).",
+                        status = "EXACT_MATCH",
+                        isCancelledHistory = false,
+                    ),
+                )
+            }
+            val cancelled = candidates.firstOrNull { it.statusEnum == InvoiceStatus.CANCELLED }
+            if (cancelled != null) {
+                return Result.success(
+                    DuplicateInvoiceMatch(
+                        existingInvoice = cancelled,
+                        matchReason = "Existe una factura cancelada previa con la misma clave (${cancelled.folio}).",
+                        status = "CANCELLED_MATCH",
+                        isCancelledHistory = true,
+                    ),
+                )
+            }
+        }
+        val cleanSha = fileSha256.trim()
+        if (cleanSha.isNotBlank()) {
+            val shaArr = http.restGet(
+                "invoices",
+                mapOf(
+                    "organization_id" to "eq.$MATHERRAM_ORG_ID",
+                    "file_sha256" to "eq.$cleanSha",
+                    "order" to "created_at.desc",
+                    "limit" to "5",
+                ),
+            )
+            val candidates = List(shaArr.length()) { idx -> shaArr.optJSONObject(idx).toInvoice() }
+            val active = candidates.firstOrNull { it.statusEnum != InvoiceStatus.CANCELLED }
+            if (active != null) {
+                return Result.success(
+                    DuplicateInvoiceMatch(
+                        existingInvoice = active,
+                        matchReason = "Coincidencia exacta de archivo (SHA-256).",
+                        status = "EXACT_MATCH",
+                        isCancelledHistory = false,
+                    ),
+                )
+            }
+        }
+        val cleanFolio = folio.trim()
+        if (cleanFolio.isNotBlank()) {
+            val folioArr = http.restGet(
+                "invoices",
+                mapOf(
+                    "organization_id" to "eq.$MATHERRAM_ORG_ID",
+                    "folio" to "eq.$cleanFolio",
+                    "order" to "created_at.desc",
+                    "limit" to "10",
+                ),
+            )
+            val normRfc = supplierRfc?.trim()?.uppercase().orEmpty()
+            val normSupplier = supplierName.trim().lowercase()
+            val normDate = invoiceDate.trim().lowercase()
+            val candidates = List(folioArr.length()) { idx -> folioArr.optJSONObject(idx).toInvoice() }
+            val matched = candidates.filter { it.statusEnum != InvoiceStatus.CANCELLED }.firstOrNull { inv ->
+                val invRfc = inv.supplierRfc?.trim()?.uppercase().orEmpty()
+                (normRfc.isNotBlank() && invRfc == normRfc) ||
+                    (inv.supplierName.trim().lowercase() == normSupplier && inv.invoiceDate.trim().lowercase() == normDate)
+            }
+            if (matched != null) {
+                return Result.success(
+                    DuplicateInvoiceMatch(
+                        existingInvoice = matched,
+                        matchReason = "Coincidencia probable por proveedor y folio (${matched.folio}).",
+                        status = "PROBABLE_MATCH",
+                        isCancelledHistory = false,
+                    ),
+                )
+            }
+        }
+        return Result.success(null)
     }
 
     /**

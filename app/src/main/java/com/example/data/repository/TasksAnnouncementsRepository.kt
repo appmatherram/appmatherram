@@ -758,7 +758,21 @@ class TasksAnnouncementsRepository(
                 put("p_target_uids", JSONArray(targetUids.distinct()))
                 put("p_operation_id", opId)
             }
-            val raw = http().rpc("fn_create_announcement_revision", params, suppressMissingSchemaErrorLog = true)
+            val raw = try {
+                http().rpc("fn_create_announcement_revision", params, suppressMissingSchemaErrorLog = true)
+            } catch (e: SupabaseException) {
+                if (!e.isSchemaMissing) throw e
+                val fallbackParams = JSONObject().apply {
+                    put("p_title", title.trim())
+                    put("p_message", message.trim())
+                    put("p_priority", priority.name)
+                    put("p_audience_type", audienceType.name)
+                    put("p_requires_confirmation", requiresReadConfirmation)
+                    put("p_target_uids", JSONArray(targetUids.distinct()))
+                    put("p_operation_id", opId)
+                }
+                http().rpc("fn_create_announcement", fallbackParams, suppressMissingSchemaErrorLog = true)
+            }
             _backendMigrationPending.value = false
             val annId = JSONObject(raw).optString("announcement_id", opId)
             refreshAnnouncements(actor)

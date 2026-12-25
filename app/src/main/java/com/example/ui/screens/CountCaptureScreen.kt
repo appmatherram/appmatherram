@@ -1257,12 +1257,14 @@ private fun WarehouseAllocationCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clickable { onToggleLegibilityException(!allocation.legibilityExceptionUsed) },
             ) {
                 Checkbox(
                     checked = allocation.legibilityExceptionUsed,
                     onCheckedChange = onToggleLegibilityException,
                     colors = CheckboxDefaults.colors(checkedColor = ext.brandRed),
+                    modifier = Modifier.minimumInteractiveComponentSize(),
                 )
                 Text(
                     text = "Etiqueta pequeña (permitir foto hasta 600 KB)",

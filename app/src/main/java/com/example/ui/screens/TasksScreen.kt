@@ -56,6 +56,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -977,7 +978,9 @@ private fun TaskDetailDialog(
                             }
 
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
@@ -990,6 +993,7 @@ private fun TaskDetailDialog(
                                 Switch(
                                     checked = allowLegibilityException,
                                     onCheckedChange = onToggleLegibilityException,
+                                    modifier = Modifier.minimumInteractiveComponentSize(),
                                 )
                             }
 
@@ -1286,12 +1290,18 @@ private fun TaskEditorDialog(
                         )
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text("Requiere evidencia fotográfica", style = MaterialTheme.typography.bodyMedium)
-                        Switch(checked = requiresPhoto, onCheckedChange = { requiresPhoto = it })
+                        Switch(
+                            checked = requiresPhoto,
+                            onCheckedChange = { requiresPhoto = it },
+                            modifier = Modifier.minimumInteractiveComponentSize(),
+                        )
                     }
 
                     Text("Asignar a empleados (${selectedUids.size})", style = MaterialTheme.typography.labelMedium)
@@ -1311,6 +1321,7 @@ private fun TaskEditorDialog(
                                 onCheckedChange = { isChecked ->
                                     selectedUids = if (isChecked) selectedUids + member.uid else selectedUids - member.uid
                                 },
+                                modifier = Modifier.minimumInteractiveComponentSize(),
                             )
                             Text(
                                 text = "${member.displayName} (${member.roleEnum.labelEs})",

@@ -1141,41 +1141,18 @@ fun AccountTeamScreen(
                                 HorizontalDivider(color = ext.divider)
 
                                 Text(
-                                    text = "Lecturas: ${firestoreUsage.readsRequested}/$FIRESTORE_SAFE_DAILY_READ_BUDGET · Escrituras: ${firestoreUsage.writesRequested}/$FIRESTORE_SAFE_DAILY_WRITE_BUDGET",
-                                    style = MatherramTheme.opTypography.tableNumber,
-                                    color = if (firestoreUsage.readsRequested > FIRESTORE_SAFE_DAILY_READ_BUDGET ||
-                                        firestoreUsage.writesRequested > FIRESTORE_SAFE_DAILY_WRITE_BUDGET
-                                    ) ext.statusIncident else MaterialTheme.colorScheme.onSurface,
+                                    text = "Sincronización de respaldo disponible desde este panel.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ext.textSecondary,
                                 )
 
-                                Row(
+                                MatherramSecondaryButton(
+                                    text = "Reiniciar estado",
+                                    icon = MatherramIcons.RestartAlt,
+                                    onClick = { viewModel.resetFirestoreSessionDiagnostics() },
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
-                                ) {
-                                    MatherramSecondaryButton(
-                                        text = "Reiniciar",
-                                        icon = MatherramIcons.RestartAlt,
-                                        onClick = { viewModel.resetFirestoreSessionDiagnostics() },
-                                        modifier = Modifier.weight(1f),
-                                        testTag = "reset_firestore_diagnostics_button",
-                                    )
-                                    MatherramSecondaryButton(
-                                        text = "Abrir Firebase",
-                                        icon = MatherramIcons.OpenInNew,
-                                        onClick = {
-                                            runCatching {
-                                                context.startActivity(
-                                                    Intent(
-                                                        Intent.ACTION_VIEW,
-                                                        Uri.parse("https://console.firebase.google.com/project/recepciondemercancia-45977/firestore/usage"),
-                                                    ),
-                                                )
-                                            }
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                        testTag = "open_firebase_usage_console_button",
-                                    )
-                                }
+                                    testTag = "reset_firestore_diagnostics_button",
+                                )
                             }
                         }
                     }
@@ -1945,7 +1922,7 @@ fun AccountTeamScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .minimumInteractiveComponentSize()
+                                    .heightIn(min = 48.dp)
                                     .clickable(enabled = !isRecoveringOrphans) {
                                         confirmOrphanDelete = !confirmOrphanDelete
                                     }
@@ -1957,7 +1934,9 @@ fun AccountTeamScreen(
                                     onCheckedChange = if (!isRecoveringOrphans) {
                                         { confirmOrphanDelete = it }
                                     } else null,
-                                    modifier = Modifier.testTag("orphan_delete_confirm_checkbox"),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("orphan_delete_confirm_checkbox"),
                                 )
                                 Text(
                                     text = "Confirmo eliminar ${orphanPreview.orphansFound} archivo(s) sin factura",
@@ -2171,7 +2150,7 @@ internal fun EmptyDriveFoldersPreviewDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .minimumInteractiveComponentSize()
+                                .heightIn(min = 48.dp)
                                 .clickable(enabled = !isCleaningEmptyFolders) {
                                     confirmEmptyFolderDelete = !confirmEmptyFolderDelete
                                 }
@@ -2183,7 +2162,9 @@ internal fun EmptyDriveFoldersPreviewDialog(
                                 onCheckedChange = if (!isCleaningEmptyFolders) {
                                     { confirmEmptyFolderDelete = it }
                                 } else null,
-                                modifier = Modifier.testTag("empty_folder_delete_confirm_checkbox"),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("empty_folder_delete_confirm_checkbox"),
                             )
                             Text(
                                 text = "Confirmo eliminar ${folderPreview.emptyFoldersFound} carpeta(s) vacía(s)",
@@ -2228,7 +2209,9 @@ private fun PreferenceSwitchRow(
 ) {
     val ext = MatherramTheme.colors
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -2240,7 +2223,11 @@ private fun PreferenceSwitchRow(
             Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
             Text(subtitle, style = MaterialTheme.typography.bodySmall, color = ext.textSecondary)
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.minimumInteractiveComponentSize(),
+        )
     }
 }
 

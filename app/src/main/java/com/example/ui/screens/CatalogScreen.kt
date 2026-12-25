@@ -626,7 +626,7 @@ fun CatalogScreen(
 }
 
 @Composable
-private fun MasterProductRow(
+internal fun MasterProductRow(
     product: MasterProduct,
     canManage: Boolean,
     onEdit: () -> Unit,
@@ -670,7 +670,7 @@ private fun MasterProductRow(
             product.identifiedBarcode?.let { "Barras (${product.identifiedBarcodeFormat ?: "EAN/UPC"}): $it" },
         ).joinToString(" · ")
         Text(
-            text = codesSummary.ifBlank { product.internalProductId },
+            text = codesSummary.ifBlank { "Código pendiente de registro" },
             style = MatherramTheme.opTypography.productCode,
             color = ext.textSecondary,
         )
@@ -686,7 +686,7 @@ private fun MasterProductRow(
         ) {
             Text(
                 text = listOfNotNull(product.supplierName, product.presentation).joinToString(" · ")
-                    .ifBlank { "ID: ${product.internalProductId}" },
+                    .ifBlank { "Sin proveedor registrado" },
                 style = MaterialTheme.typography.labelSmall,
                 color = ext.textTertiary,
                 maxLines = 1,

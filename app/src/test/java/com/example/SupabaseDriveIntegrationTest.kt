@@ -390,4 +390,28 @@ class SupabaseDriveIntegrationTest {
         assertFalse(cachedPdf.exists())
         dir.deleteRecursively()
     }
+
+    @Test
+    fun mapHttpError_detectsMissingSchemaPgrst202AndPostgres42883() {
+        val pgrst202Keyset = SupabaseHttpClient.mapHttpError(
+            404,
+            """{"code":"PGRST202","details":"Searched for the function public.fn_get_catalog_delta_keyset","hint":null,"message":"Could not find the function public.fn_get_catalog_delta_keyset in the schema cache"}""",
+        )
+        assertTrue(pgrst202Keyset.isSchemaMissing)
+        assertEquals(com.example.data.remote.SupabaseErrorCategory.SCHEMA_MISSING, pgrst202Keyset.category)
+        assertTrue(pgrst202Keyset.message.contains("compatibilidad local", ignoreCase = true))
+
+        val pg42883 = SupabaseHttpClient.mapHttpError(
+            400,
+            """{"code":"42883","message":"function public.fn_list_movements_page does not exist"}""",
+        )
+        assertTrue(pg42883.isSchemaMissing)
+        assertEquals(com.example.data.remote.SupabaseErrorCategory.SCHEMA_MISSING, pg42883.category)
+
+        val pg42703 = SupabaseHttpClient.mapHttpError(
+            400,
+            """{"code":"42703","message":"column parent_announcement_id does not exist"}""",
+        )
+        assertTrue(pg42703.isSchemaMissing)
+    }
 }

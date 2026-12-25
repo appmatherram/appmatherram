@@ -587,8 +587,13 @@ class SupabaseHttpClient private constructor(
             val isSchemaMissing = (statusCode == 404 && (
                 rawBody.contains("PGRST202", ignoreCase = true) ||
                     rawBody.contains("schema cache", ignoreCase = true) ||
-                    rawBody.contains("Could not find the function", ignoreCase = true)
-                )) || (statusCode == 400 && rawBody.contains("42703", ignoreCase = true))
+                    rawBody.contains("Could not find the function", ignoreCase = true) ||
+                    rawBody.contains("42883", ignoreCase = true)
+                )) || (statusCode == 400 && (
+                rawBody.contains("42703", ignoreCase = true) ||
+                    rawBody.contains("42883", ignoreCase = true) ||
+                    rawBody.contains("does not exist", ignoreCase = true)
+                ))
 
             if (isSchemaMissing && suppressMissingSchemaErrorLog) {
                 Log.w(TAG, "Supabase schema/RPC pendiente de migración ($statusCode): ${rawBody.take(300)}")
@@ -672,7 +677,7 @@ class SupabaseHttpClient private constructor(
                 404 -> SupabaseException(
                     httpStatus = statusCode,
                     message = if (isSchemaMissing) {
-                        "Trabajando en modo local mientras se sincroniza la información de tareas y comunicados."
+                        "Trabajando con compatibilidad local mientras se actualiza el servidor."
                     } else {
                         extractedMsg.ifBlank { "El servicio no está disponible temporalmente. Intenta de nuevo en unos momentos." }
                     },

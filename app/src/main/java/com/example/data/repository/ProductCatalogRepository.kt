@@ -530,16 +530,47 @@ class ProductCatalogRepository(
             var barcodeMappingsVer = localState.barcodeMappingsVersion
             var pagesFetched = 0
 
+            var useLegacyOffsetFallback = false
+            var legacyOffset = 0
+
             while (true) {
-                val raw = http.rpc(
-                    "fn_get_catalog_delta_keyset",
-                    JSONObject().apply {
-                        put("p_since_version", sinceVersion)
-                        put("p_after_sync_version", afterSyncVersion)
-                        put("p_after_product_id", afterProductId)
-                        put("p_limit", pageLimit)
-                    },
-                )
+                val raw = if (!useLegacyOffsetFallback) {
+                    try {
+                        http.rpc(
+                            "fn_get_catalog_delta_keyset",
+                            JSONObject().apply {
+                                put("p_since_version", sinceVersion)
+                                put("p_after_sync_version", afterSyncVersion)
+                                put("p_after_product_id", afterProductId)
+                                put("p_limit", pageLimit)
+                            },
+                            suppressMissingSchemaErrorLog = true,
+                        )
+                    } catch (e: SupabaseException) {
+                        if (e.isSchemaMissing) {
+                            useLegacyOffsetFallback = true
+                            http.rpc(
+                                "fn_get_catalog_delta",
+                                JSONObject().apply {
+                                    put("p_since_version", sinceVersion)
+                                    put("p_limit", pageLimit)
+                                    put("p_offset", legacyOffset)
+                                },
+                            )
+                        } else {
+                            throw e
+                        }
+                    }
+                } else {
+                    http.rpc(
+                        "fn_get_catalog_delta",
+                        JSONObject().apply {
+                            put("p_since_version", sinceVersion)
+                            put("p_limit", pageLimit)
+                            put("p_offset", legacyOffset)
+                        },
+                    )
+                }
                 val obj = JSONObject(raw)
                 currentVersion = obj.optLong("current_version", currentVersion)
                 totalProducts = obj.optInt("total_products", totalProducts)
@@ -554,15 +585,22 @@ class ProductCatalogRepository(
                     productsUpdated += batch.size
                 }
                 pagesFetched++
-                val hasMore = obj.optBoolean("has_more", false)
-                val nextSyncVer = obj.optLong("last_sync_version", 0L)
-                val nextProdId = obj.optString("last_product_id", "")
-                if (!hasMore || batch.isEmpty() || (nextSyncVer == afterSyncVersion && nextProdId == afterProductId)) {
-                    break
+                if (useLegacyOffsetFallback) {
+                    legacyOffset += batch.size
+                    if (batch.size < pageLimit || pagesFetched > 200) {
+                        break
+                    }
+                } else {
+                    val hasMore = obj.optBoolean("has_more", false)
+                    val nextSyncVer = obj.optLong("last_sync_version", 0L)
+                    val nextProdId = obj.optString("last_product_id", "")
+                    if (!hasMore || batch.isEmpty() || (nextSyncVer == afterSyncVersion && nextProdId == afterProductId)) {
+                        break
+                    }
+                    afterSyncVersion = nextSyncVer
+                    afterProductId = nextProdId
+                    if (pagesFetched > 200) break
                 }
-                afterSyncVersion = nextSyncVer
-                afterProductId = nextProdId
-                if (pagesFetched > 200) break
                 yield()
             }
 
@@ -1350,24 +1388,47 @@ class ProductCatalogRepository(
 
             if (useSupabase) {
                 val http = supabaseHttp()
-                val resRaw = http.rpc(
-                    "fn_admin_upsert_single_product",
-                    JSONObject().apply {
-                        put("p_product", saved.toSupabaseJson())
-                        put("p_action", if (existingProduct == null) "CREATED" else "UPDATED")
-                        put(
-                            "p_summary",
-                            if (existingProduct == null) {
-                                "Producto creado: $cleanName ($cleanC1 / $cleanC2)"
-                            } else {
-                                "Actualizado a $cleanName ($cleanC1 / $cleanC2)"
-                            },
+                val actionName = if (existingProduct == null) "CREATED" else "UPDATED"
+                val summaryText = if (existingProduct == null) {
+                    "Producto creado: $cleanName ($cleanC1 / $cleanC2)"
+                } else {
+                    "Actualizado a $cleanName ($cleanC1 / $cleanC2)"
+                }
+                val persisted = try {
+                    val resRaw = http.rpc(
+                        "fn_admin_upsert_single_product",
+                        JSONObject().apply {
+                            put("p_product", saved.toSupabaseJson())
+                            put("p_action", actionName)
+                            put("p_summary", summaryText)
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                    runCatching {
+                        JSONObject(resRaw).optJSONObject("product")?.toMasterProduct()
+                    }.getOrNull() ?: saved
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    http.rpc(
+                        "fn_upsert_products_batch",
+                        JSONObject().put("p_batch", JSONArray().put(saved.toSupabaseJson())),
+                    )
+                    runCatching {
+                        http.restUpsert(
+                            "product_modification_logs",
+                            JSONObject().apply {
+                                put("id", "pmod_${UUID.randomUUID().toString().replace("-", "").take(16)}")
+                                put("internal_product_id", productId)
+                                put("action", actionName)
+                                put("summary", summaryText)
+                                put("actor_uid", uid)
+                                put("actor_name", actor.displayName.take(120))
+                                put("organization_id", MATHERRAM_ORG_ID)
+                            }.toString(),
                         )
-                    },
-                )
-                val persisted = runCatching {
-                    JSONObject(resRaw).optJSONObject("product")?.toMasterProduct()
-                }.getOrNull() ?: saved
+                    }
+                    saved
+                }
                 withContext(Dispatchers.IO) {
                     localCache?.upsertProducts(listOf(persisted))
                 }
@@ -1484,20 +1545,45 @@ class ProductCatalogRepository(
                     updatedAt = Timestamp.now(),
                 )
                 val http = supabaseHttp()
-                val resRaw = http.rpc(
-                    "fn_admin_upsert_single_product",
-                    JSONObject().apply {
-                        put("p_product", updated.toSupabaseJson())
-                        put("p_action", if (active) "REACTIVATED" else "DEACTIVATED")
-                        put(
-                            "p_summary",
-                            reason.trim().ifBlank { if (active) "Producto reactivado" else "Producto desactivado sin borrar historial" },
+                val actionName = if (active) "REACTIVATED" else "DEACTIVATED"
+                val summaryText = reason.trim().ifBlank {
+                    if (active) "Producto reactivado" else "Producto desactivado sin borrar historial"
+                }
+                val persisted = try {
+                    val resRaw = http.rpc(
+                        "fn_admin_upsert_single_product",
+                        JSONObject().apply {
+                            put("p_product", updated.toSupabaseJson())
+                            put("p_action", actionName)
+                            put("p_summary", summaryText)
+                        },
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                    runCatching {
+                        JSONObject(resRaw).optJSONObject("product")?.toMasterProduct()
+                    }.getOrNull() ?: updated
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    http.rpc(
+                        "fn_upsert_products_batch",
+                        JSONObject().put("p_batch", JSONArray().put(updated.toSupabaseJson())),
+                    )
+                    runCatching {
+                        http.restUpsert(
+                            "product_modification_logs",
+                            JSONObject().apply {
+                                put("id", "pmod_${UUID.randomUUID().toString().replace("-", "").take(16)}")
+                                put("internal_product_id", product.internalProductId)
+                                put("action", actionName)
+                                put("summary", summaryText)
+                                put("actor_uid", uid)
+                                put("actor_name", actor.displayName.take(120))
+                                put("organization_id", MATHERRAM_ORG_ID)
+                            }.toString(),
                         )
-                    },
-                )
-                val persisted = runCatching {
-                    JSONObject(resRaw).optJSONObject("product")?.toMasterProduct()
-                }.getOrNull() ?: updated
+                    }
+                    updated
+                }
                 withContext(Dispatchers.IO) {
                     localCache?.upsertProducts(listOf(persisted))
                 }
@@ -1581,10 +1667,16 @@ class ProductCatalogRepository(
                     put("active", true)
                     put("organization_id", MATHERRAM_ORG_ID)
                 }
-                supabaseHttp().rpc(
-                    "fn_save_supplier_mapping",
-                    JSONObject().put("p_mapping", obj),
-                )
+                try {
+                    supabaseHttp().rpc(
+                        "fn_save_supplier_mapping",
+                        JSONObject().put("p_mapping", obj),
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    supabaseHttp().restUpsert("supplier_mappings", obj.toString(), onConflict = "id")
+                }
             } else {
                 db.collection("supplierMappings").document(docId).set(
                     mapOf(
@@ -1695,10 +1787,16 @@ class ProductCatalogRepository(
                     put("updated_by_name", actor.displayName.take(120))
                     put("organization_id", MATHERRAM_ORG_ID)
                 }
-                supabaseHttp().rpc(
-                    "fn_save_supplier_parsing_rule",
-                    JSONObject().put("p_rule", obj),
-                )
+                try {
+                    supabaseHttp().rpc(
+                        "fn_save_supplier_parsing_rule",
+                        JSONObject().put("p_rule", obj),
+                        suppressMissingSchemaErrorLog = true,
+                    )
+                } catch (e: SupabaseException) {
+                    if (!e.isSchemaMissing) throw e
+                    supabaseHttp().restUpsert("supplier_parsing_rules", obj.toString(), onConflict = "id")
+                }
             } else {
                 db.collection("supplierParsingRules").document(docId).set(
                     mapOf(
@@ -2067,25 +2165,60 @@ class ProductCatalogRepository(
             val sheetName = workbook.sheets.getOrNull(mapping.sheetIndex)?.name
             val http = supabaseHttp()
 
+            var finalSyncVersion = 0L
+            var finalTotalProducts = 0
+            val invokeUpsertBatch = suspend { params: JSONObject, legacyParams: JSONObject ->
+                try {
+                    http.rpc("fn_upsert_products_batch_v2", params, suppressMissingSchemaErrorLog = true)
+                } catch (v2Err: SupabaseException) {
+                    if (!v2Err.isSchemaMissing) throw v2Err
+                    val params12 = JSONObject(params.toString()).apply { remove("p_import_session_id") }
+                    try {
+                        http.rpc("fn_upsert_products_batch_v2", params12, suppressMissingSchemaErrorLog = true)
+                    } catch (v2OldErr: SupabaseException) {
+                        if (!v2OldErr.isSchemaMissing) throw v2OldErr
+                        http.rpc("fn_upsert_products_batch", legacyParams)
+                    }
+                }
+            }
+
             if (remainingRows.isEmpty()) {
-                val res = http.rpc(
-                    "fn_upsert_products_batch_v2",
-                    JSONObject().apply {
-                        put("p_batch", JSONArray())
-                        put("p_file_name", workbook.fileName.take(180))
-                        put("p_file_format", workbook.format.name)
-                        put("p_sheet_name", sheetName?.take(80) ?: JSONObject.NULL)
-                        put("p_total_rows", summary.rowsProcessed.toLong())
-                        put("p_valid_rows", summary.validProducts.toLong())
-                        put("p_duplicate_count", summary.duplicateRows.toLong())
-                        put("p_conflict_count", summary.conflictRows.toLong())
-                        put("p_incomplete_count", summary.incompleteRows.toLong())
-                        put("p_needs_review_count", summary.needsReviewRows.toLong())
-                        put("p_content_sha256", contentSha256)
-                        put("p_client_batch_id", "${batchId}_meta")
-                    },
-                )
-                runCatching { JSONObject(res).optString("batch_id", "").takeIf { it.isNotBlank() }?.let { batchId = it } }
+                val params13 = JSONObject().apply {
+                    put("p_batch", JSONArray())
+                    put("p_file_name", workbook.fileName.take(180))
+                    put("p_file_format", workbook.format.name)
+                    put("p_sheet_name", sheetName?.take(80) ?: JSONObject.NULL)
+                    put("p_total_rows", summary.rowsProcessed.toLong())
+                    put("p_valid_rows", summary.validProducts.toLong())
+                    put("p_duplicate_count", summary.duplicateRows.toLong())
+                    put("p_conflict_count", summary.conflictRows.toLong())
+                    put("p_incomplete_count", summary.incompleteRows.toLong())
+                    put("p_needs_review_count", summary.needsReviewRows.toLong())
+                    put("p_content_sha256", contentSha256)
+                    put("p_client_batch_id", "${batchId}_meta")
+                    put("p_import_session_id", batchId)
+                }
+                val legacyParams = JSONObject().apply {
+                    put("p_batch", JSONArray())
+                    put("p_file_name", workbook.fileName.take(180))
+                    put("p_file_format", workbook.format.name)
+                    put("p_sheet_name", sheetName?.take(80) ?: JSONObject.NULL)
+                    put("p_total_rows", summary.rowsProcessed.toLong())
+                    put("p_valid_rows", summary.validProducts.toLong())
+                    put("p_duplicate_count", summary.duplicateRows.toLong())
+                    put("p_conflict_count", summary.conflictRows.toLong())
+                    put("p_incomplete_count", summary.incompleteRows.toLong())
+                    put("p_needs_review_count", summary.needsReviewRows.toLong())
+                }
+                val res = invokeUpsertBatch(params13, legacyParams)
+                runCatching {
+                    val obj = JSONObject(res)
+                    obj.optString("batch_id", "").takeIf { it.isNotBlank() }?.let { batchId = it }
+                    val newVer = obj.optLong("sync_version", 0L)
+                    if (newVer > finalSyncVersion) finalSyncVersion = newVer
+                    val totalProd = obj.optInt("total_products", 0)
+                    if (totalProd > 0) finalTotalProducts = totalProd
+                }
                 onProgress(1, 1)
             } else {
                 val chunkOffsetBase = processedCount / 400
@@ -2146,6 +2279,7 @@ class ProductCatalogRepository(
                         put("p_batch", batchJson)
                         put("p_content_sha256", contentSha256)
                         put("p_client_batch_id", "${batchId}_c${chunkOffsetBase + chunkIdx}")
+                        put("p_import_session_id", batchId)
                         if (isLastChunk) {
                             put("p_file_name", workbook.fileName.take(180))
                             put("p_file_format", workbook.format.name)
@@ -2158,29 +2292,29 @@ class ProductCatalogRepository(
                             put("p_needs_review_count", summary.needsReviewRows.toLong())
                         }
                     }
-                    val rpcRaw = http.rpc("fn_upsert_products_batch_v2", rpcParams)
-                    if (isLastChunk) {
-                        runCatching {
-                            val obj = JSONObject(rpcRaw)
-                            val srvBatch = obj.optString("batch_id", "")
-                            if (srvBatch.isNotBlank()) batchId = srvBatch
-                            val newVer = obj.optLong("sync_version", 0L)
-                            val totalProd = obj.optInt("total_products", localCache?.getProductCount() ?: 0)
-                            if (newVer > 0L) {
-                                withContext(Dispatchers.IO) {
-                                    val st = localCache?.getManifestSyncState()
-                                    localCache?.finalizeChunkedManifestSync(
-                                        manifestVersion = newVer,
-                                        manifestHash = "supabase_v$newVer",
-                                        totalProducts = totalProd,
-                                        supplierDataVersion = st?.supplierDataVersion ?: 0L,
-                                        barcodeMappingsVersion = st?.barcodeMappingsVersion ?: 0L,
-                                        obsoleteChunkIds = emptyList(),
-                                        activeChunkIds = emptySet(),
-                                    )
-                                }
-                            }
+                    val legacyParams = JSONObject().apply {
+                        put("p_batch", batchJson)
+                        if (isLastChunk) {
+                            put("p_file_name", workbook.fileName.take(180))
+                            put("p_file_format", workbook.format.name)
+                            put("p_sheet_name", sheetName?.take(80) ?: JSONObject.NULL)
+                            put("p_total_rows", summary.rowsProcessed.toLong())
+                            put("p_valid_rows", summary.validProducts.toLong())
+                            put("p_duplicate_count", summary.duplicateRows.toLong())
+                            put("p_conflict_count", summary.conflictRows.toLong())
+                            put("p_incomplete_count", summary.incompleteRows.toLong())
+                            put("p_needs_review_count", summary.needsReviewRows.toLong())
                         }
+                    }
+                    val rpcRaw = invokeUpsertBatch(rpcParams, legacyParams)
+                    runCatching {
+                        val obj = JSONObject(rpcRaw)
+                        val srvBatch = obj.optString("batch_id", "")
+                        if (srvBatch.isNotBlank()) batchId = srvBatch
+                        val newVer = obj.optLong("sync_version", 0L)
+                        if (newVer > finalSyncVersion) finalSyncVersion = newVer
+                        val totalProd = obj.optInt("total_products", 0)
+                        if (totalProd > 0) finalTotalProducts = totalProd
                     }
                     if (chunkUpserts.isNotEmpty()) {
                         withContext(Dispatchers.IO) {
@@ -2228,11 +2362,27 @@ class ProductCatalogRepository(
                             put("p_conflict_count", summary.conflictRows.toLong())
                             put("p_needs_review_count", summary.needsReviewRows.toLong())
                         },
+                        suppressMissingSchemaErrorLog = true,
                     )
                 }
             }
 
-            withContext(Dispatchers.IO) { localCache?.clearSyncCheckpoint(BULK_IMPORT_CHECKPOINT_KEY) }
+            withContext(Dispatchers.IO) {
+                if (finalSyncVersion > 0L) {
+                    val stExisting = localCache?.getManifestSyncState()
+                    val resolvedTotal = if (finalTotalProducts > 0) finalTotalProducts else (localCache?.getProductCount() ?: 0)
+                    localCache?.finalizeChunkedManifestSync(
+                        manifestVersion = finalSyncVersion,
+                        manifestHash = "supabase_v$finalSyncVersion",
+                        totalProducts = resolvedTotal,
+                        supplierDataVersion = stExisting?.supplierDataVersion ?: 0L,
+                        barcodeMappingsVersion = stExisting?.barcodeMappingsVersion ?: 0L,
+                        obsoleteChunkIds = emptyList(),
+                        activeChunkIds = emptySet(),
+                    )
+                }
+                localCache?.clearSyncCheckpoint(BULK_IMPORT_CHECKPOINT_KEY)
+            }
             val updatedCount = withContext(Dispatchers.IO) { localCache?.getProductCount() ?: 0 }
             val st = withContext(Dispatchers.IO) { localCache?.getManifestSyncState() }
             _syncStatus.value = _syncStatus.value.copy(
@@ -2540,47 +2690,51 @@ class ProductCatalogRepository(
     ): Result<ClassificationReviewPage> = runCatching {
         requireUserId()
         if (useSupabase) {
-            val raw = supabaseHttp().rpc(
-                "fn_list_catalog_classification_candidates",
-                JSONObject().apply {
-                    put("p_query", query.trim())
-                    put("p_only_pending", onlyPending)
-                    put("p_limit", limit)
-                    put("p_offset", offset)
-                },
-            )
-            val root = JSONObject(raw)
-            val arr = root.optJSONArray("items") ?: JSONArray()
-            val list = List(arr.length()) { arr.optJSONObject(it).toMasterProduct() }
-            ClassificationReviewPage(
-                items = list,
-                total = root.optInt("total", list.size),
-                offset = root.optInt("offset", offset),
-                hasMore = root.optBoolean("has_more", false),
-            )
-        } else {
-            val local = withContext(Dispatchers.IO) {
-                localCache?.searchCatalogFiltered(
-                    query = query,
-                    limit = limit,
-                    offset = offset,
-                ).orEmpty()
+            try {
+                val raw = supabaseHttp().rpc(
+                    "fn_list_catalog_classification_candidates",
+                    JSONObject().apply {
+                        put("p_query", query.trim())
+                        put("p_only_pending", onlyPending)
+                        put("p_limit", limit)
+                        put("p_offset", offset)
+                    },
+                    suppressMissingSchemaErrorLog = true,
+                )
+                val root = JSONObject(raw)
+                val arr = root.optJSONArray("items") ?: JSONArray()
+                val list = List(arr.length()) { arr.optJSONObject(it).toMasterProduct() }
+                return@runCatching ClassificationReviewPage(
+                    items = list,
+                    total = root.optInt("total", list.size),
+                    offset = root.optInt("offset", offset),
+                    hasMore = root.optBoolean("has_more", false),
+                )
+            } catch (e: SupabaseException) {
+                if (!e.isSchemaMissing) throw e
             }
-            val filtered = if (onlyPending) {
-                local.filter {
-                    it.hasCorruptedCode ||
-                        it.identifiedProviderCode.isNullOrBlank() ||
-                        it.identifiedBarcode.isNullOrBlank() ||
-                        it.codeClassificationNote.isNullOrBlank()
-                }
-            } else local
-            ClassificationReviewPage(
-                items = filtered,
-                total = filtered.size,
-                offset = offset,
-                hasMore = local.size >= limit,
-            )
         }
+        val local = withContext(Dispatchers.IO) {
+            localCache?.searchCatalogFiltered(
+                query = query,
+                limit = limit,
+                offset = offset,
+            ).orEmpty()
+        }
+        val filtered = if (onlyPending) {
+            local.filter {
+                it.hasCorruptedCode ||
+                    it.identifiedProviderCode.isNullOrBlank() ||
+                    it.identifiedBarcode.isNullOrBlank() ||
+                    it.codeClassificationNote.isNullOrBlank()
+            }
+        } else local
+        ClassificationReviewPage(
+            items = filtered,
+            total = filtered.size,
+            offset = offset,
+            hasMore = local.size >= limit,
+        )
     }
 
     suspend fun confirmProductClassification(
@@ -2599,43 +2753,49 @@ class ProductCatalogRepository(
         val cleanBar = barcode?.trim()?.ifBlank { null }
         val cleanFmt = barcodeFormat?.trim()?.ifBlank { null }
         val cleanNote = note.trim().ifBlank { "Confirmación administrativa de clasificación" }.take(300)
+        val fallbackUpdated = product.copy(
+            identifiedProviderCode = cleanProv,
+            identifiedBarcode = cleanBar,
+            identifiedBarcodeFormat = cleanFmt,
+            codeClassificationNote = cleanNote,
+            hasCorruptedCode = false,
+            modificationCount = product.modificationCount + 1L,
+            updatedAt = Timestamp.now(),
+        )
         if (useSupabase) {
-            val raw = supabaseHttp().rpc(
-                "fn_admin_confirm_product_classification",
-                JSONObject().apply {
-                    put("p_internal_product_id", product.internalProductId)
-                    put("p_provider_code", cleanProv ?: JSONObject.NULL)
-                    put("p_barcode", cleanBar ?: JSONObject.NULL)
-                    put("p_barcode_format", cleanFmt ?: JSONObject.NULL)
-                    put("p_note", cleanNote)
-                },
-            )
-            val updated = runCatching {
-                JSONObject(raw).optJSONObject("product")?.toMasterProduct()
-            }.getOrNull() ?: product.copy(
-                identifiedProviderCode = cleanProv,
-                identifiedBarcode = cleanBar,
-                identifiedBarcodeFormat = cleanFmt,
-                codeClassificationNote = cleanNote,
-                modificationCount = product.modificationCount + 1L,
-            )
+            val persisted = try {
+                val raw = supabaseHttp().rpc(
+                    "fn_admin_confirm_product_classification",
+                    JSONObject().apply {
+                        put("p_internal_product_id", product.internalProductId)
+                        put("p_provider_code", cleanProv ?: JSONObject.NULL)
+                        put("p_barcode", cleanBar ?: JSONObject.NULL)
+                        put("p_barcode_format", cleanFmt ?: JSONObject.NULL)
+                        put("p_note", cleanNote)
+                    },
+                    suppressMissingSchemaErrorLog = true,
+                )
+                runCatching {
+                    JSONObject(raw).optJSONObject("product")?.toMasterProduct()
+                }.getOrNull() ?: fallbackUpdated
+            } catch (e: SupabaseException) {
+                if (!e.isSchemaMissing) throw e
+                supabaseHttp().rpc(
+                    "fn_upsert_products_batch",
+                    JSONObject().put("p_batch", JSONArray().put(fallbackUpdated.toSupabaseJson())),
+                )
+                fallbackUpdated
+            }
             withContext(Dispatchers.IO) {
-                localCache?.upsertProducts(listOf(updated))
+                localCache?.upsertProducts(listOf(persisted))
             }
             modificationsRefreshTrigger.value += 1L
-            updated
+            persisted
         } else {
-            val updated = product.copy(
-                identifiedProviderCode = cleanProv,
-                identifiedBarcode = cleanBar,
-                identifiedBarcodeFormat = cleanFmt,
-                codeClassificationNote = cleanNote,
-                modificationCount = product.modificationCount + 1L,
-            )
             withContext(Dispatchers.IO) {
-                localCache?.upsertProducts(listOf(updated))
+                localCache?.upsertProducts(listOf(fallbackUpdated))
             }
-            updated
+            fallbackUpdated
         }
     }
 
