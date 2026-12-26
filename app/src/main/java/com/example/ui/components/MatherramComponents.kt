@@ -361,7 +361,7 @@ fun ConnectivityBanner(
                 modifier = Modifier.size(16.dp),
             )
             Text(
-                text = "Sin conexión · Guardando en este teléfono",
+                text = "Sin conexión. Tus cambios están guardados",
                 style = MaterialTheme.typography.labelMedium,
                 color = ext.statusReview,
             )

@@ -27,7 +27,7 @@ import java.util.Date
 import java.util.Locale
 
 private const val CACHE_DB_NAME = "matherram_catalog_cache.db"
-const val CATALOG_CACHE_DB_VERSION = 6
+const val CATALOG_CACHE_DB_VERSION = 7
 
 data class LocalManifestState(
     val manifestVersion: Long = 0L,
@@ -82,6 +82,7 @@ class CatalogLocalCache(
         createV3SyncAndDriveTables(db)
         createV4TasksAnnouncementsTables(db)
         ensureV6PendingSyncColumns(db)
+        ensureV7ProductSyncVersionColumn(db)
     }
 
     private fun createCoreTables(db: SQLiteDatabase) {
@@ -113,7 +114,8 @@ class CatalogLocalCache(
                 updated_at_ms INTEGER NOT NULL,
                 chunk_id TEXT NOT NULL DEFAULT '',
                 bucket_key TEXT NOT NULL DEFAULT '',
-                content_hash TEXT NOT NULL DEFAULT ''
+                content_hash TEXT NOT NULL DEFAULT '',
+                sync_version INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -291,6 +293,22 @@ class CatalogLocalCache(
         }
         if (oldVersion < 6) {
             ensureV6PendingSyncColumns(db)
+        }
+        if (oldVersion < 7) {
+            ensureV7ProductSyncVersionColumn(db)
+        }
+    }
+
+    private fun ensureV7ProductSyncVersionColumn(db: SQLiteDatabase) {
+        val existingCols = mutableSetOf<String>()
+        db.rawQuery("PRAGMA table_info(products)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0) existingCols.add(c.getString(nameIdx))
+            }
+        }
+        if ("sync_version" !in existingCols) {
+            db.execSQL("ALTER TABLE products ADD COLUMN sync_version INTEGER NOT NULL DEFAULT 0")
         }
     }
 
@@ -719,6 +737,22 @@ class CatalogLocalCache(
     ) {
         val prodId = product.internalProductId.ifBlank { product.id }
         if (prodId.isBlank()) return
+
+        // Monotonic sync_version guard: never let a stale/older response overwrite newer SQLite data.
+        var existingSyncVersion = 0L
+        db.rawQuery(
+            "SELECT sync_version FROM products WHERE internal_product_id = ? LIMIT 1",
+            arrayOf(prodId),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                existingSyncVersion = c.getLong(0)
+            }
+        }
+        if (existingSyncVersion > 0L && product.syncVersion < existingSyncVersion) {
+            return
+        }
+        val effectiveSyncVersion = maxOf(product.syncVersion, existingSyncVersion)
+
         val cv = ContentValues().apply {
             put("internal_product_id", prodId)
             put("product_name", product.productName)
@@ -741,6 +775,7 @@ class CatalogLocalCache(
             put("corruption_note", product.corruptionNote)
             put("import_batch_id", product.importBatchId)
             put("modification_count", product.modificationCount)
+            put("sync_version", effectiveSyncVersion)
             put("organization_id", product.organizationId)
             put("updated_at_ms", product.updatedAt?.toDate()?.time ?: System.currentTimeMillis())
             put("chunk_id", chunkId)
@@ -820,6 +855,7 @@ class CatalogLocalCache(
             corruptionNote = getStringOrNull("corruption_note"),
             importBatchId = getStringOrNull("import_batch_id"),
             modificationCount = getLong(getColumnIndexOrThrow("modification_count")),
+            syncVersion = getColumnIndex("sync_version").let { idx -> if (idx >= 0 && !isNull(idx)) getLong(idx) else 0L },
             organizationId = getString(getColumnIndexOrThrow("organization_id")),
             updatedAt = if (updatedMs > 0L) Timestamp(Date(updatedMs)) else null,
         )

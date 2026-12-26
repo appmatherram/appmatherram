@@ -1138,7 +1138,7 @@ class UserRepository(
     ): Result<UserDeleteResult> {
         if (!useSupabase) {
             return Result.failure(
-                UnsupportedOperationException("La eliminación definitiva de cuentas requiere conexión con Supabase."),
+                UnsupportedOperationException("La eliminación definitiva de cuentas requiere conexión con el servicio."),
             )
         }
         return runCatching {
@@ -1443,14 +1443,14 @@ class UserRepository(
 
     suspend fun triggerBackupToDrive(): Result<BackupExportResult> {
         if (!useSupabase) {
-            return Result.failure(IllegalStateException("Configura Supabase y Google Drive para crear respaldos automáticos."))
+            return Result.failure(IllegalStateException("Configura el servicio en la nube y Google Drive para crear respaldos automáticos."))
         }
         return edgeClient.triggerBackupToDrive()
     }
 
     suspend fun pruneDatabaseStorage(): Result<String> {
         if (!useSupabase) {
-            return Result.failure(IllegalStateException("Disponible solo en modo Supabase PostgreSQL."))
+            return Result.failure(IllegalStateException("Disponible solo con el servicio en la nube activo."))
         }
         return edgeClient.pruneDatabaseStorage(retentionDays = 14).map { json ->
             val pruned = json.optJSONObject("pruned")

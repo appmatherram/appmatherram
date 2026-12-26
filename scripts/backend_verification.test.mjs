@@ -2937,7 +2937,7 @@ test("Migration 202612240001, backup-export keyset pagination, and Android clien
   assert.ok(receptionRepoKt.includes("getOrCreateDeviceSessionId()"));
   assert.ok(offlineWorkerKt.includes("getOrCreateDeviceSessionId()"));
   assert.ok(offlineWorkerKt.includes("SESSION_LOCK_CONFLICT") && offlineWorkerKt.includes("IDEMPOTENCY_CONFLICT"));
-  assert.ok(catalogRepoKt.includes('put("p_import_session_id", batchId)'));
+  assert.ok(catalogRepoKt.includes('put("p_import_session_id", importSessionId)'));
   assert.ok(catalogScreenKt.includes("Código pendiente de registro"));
   assert.ok(catalogScreenKt.includes("Sin proveedor registrado"));
   assert.ok(!catalogScreenKt.includes("ID: ${product.internalProductId}"));
@@ -3027,7 +3027,7 @@ test("Migration 202612250001, Edge Functions, Android repos, UI screens, and dep
     assert.ok(!code.includes("restPatch("), `${name} must not fall back to direct REST patch`);
   }
   assert.ok(!catalogRepoKt.includes("fn_upsert_products_batch("), "ProductCatalogRepository must only invoke fn_upsert_products_batch_v2");
-  assert.ok(catalogRepoKt.includes("persisted_products"));
+  assert.ok(!catalogRepoKt.includes("persisted_products"), "ProductCatalogRepository must rely on compact server ack instead of persisted_products JSONB");
 
   // 7. Dual PDF+XML duplicate check & advisory lock
   assert.ok(mig0020.includes("p_xml_sha256 TEXT DEFAULT NULL"));
@@ -3054,8 +3054,93 @@ test("Migration 202612250001, Edge Functions, Android repos, UI screens, and dep
 
   // 10. Deployment docs & transactional SQL test suite
   assert.ok(deployDoc.includes("202612250001_second_audit_hardening.sql"));
-  assert.ok(deployDoc.includes("202612220003` -> `202612220004` -> `202612230001` -> `202612230002` -> `202612230003` -> `202612230004` -> `202612230005` -> `202612240001` -> `202612250001"));
+  assert.ok(deployDoc.includes("202612250002_third_audit_fixes.sql"));
   assert.ok(auditSql.includes("BEGIN;") && auditSql.includes("ROLLBACK;"));
   assert.ok(auditSql.includes("fn_finalize_item_shortage"));
 });
+
+test("MATHERRAM third independent audit fixes: chunk manifest import, compact ack, multi-device ownership & ADMIN override, strict evidence, SQL compatibility, Drive parent cleanup & UI copy", () => {
+  const mig0021 = fs.readFileSync("supabase/migrations/202612250002_third_audit_fixes.sql", "utf8");
+  const auditSql = fs.readFileSync("supabase/tests/audit_verification.sql", "utf8");
+  const deployDoc = fs.readFileSync("docs/DEPLOYMENT_AND_RECOVERY.md", "utf8");
+  const driveClientTs = fs.readFileSync("supabase/functions/_shared/driveClient.ts", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+
+  const modelsKt = fs.readFileSync("app/src/main/java/com/example/domain/model/Models.kt", "utf8");
+  const httpKt = fs.readFileSync("app/src/main/java/com/example/data/remote/SupabaseHttpClient.kt", "utf8");
+  const cacheKt = fs.readFileSync("app/src/main/java/com/example/data/local/CatalogLocalCache.kt", "utf8");
+  const catalogRepoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/ProductCatalogRepository.kt", "utf8");
+  const opsRepoKt = fs.readFileSync("app/src/main/java/com/example/data/repository/ReceptionOperationsRepository.kt", "utf8");
+  const closureScreenKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/ReceptionClosureScreen.kt", "utf8");
+  const catalogScreenKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/CatalogScreen.kt", "utf8");
+  const wizardKt = fs.readFileSync("app/src/main/java/com/example/ui/screens/BulkImportWizardDialog.kt", "utf8");
+  const componentsKt = fs.readFileSync("app/src/main/java/com/example/ui/components/MatherramComponents.kt", "utf8");
+  const errKt = fs.readFileSync("app/src/main/java/com/example/security/FirestoreErrorHandler.kt", "utf8");
+
+  // 1. Migration 0021 safety: never drops/truncates public.products, uses schema 202612250002 & reload
+  assert.ok(!/\b(TRUNCATE|DROP TABLE|DELETE FROM)\s+public\.products\b/i.test(mig0021));
+  assert.ok(mig0021.includes("'schema_version', '202612250002'"));
+  assert.ok(mig0021.includes("NOTIFY pgrst, 'reload schema';"));
+  assert.ok(mig0021.includes("warehouses_org_number_key"));
+
+  // 2. Bulk import immutable session contract, chunk manifest & compact ack (no persisted_products)
+  const upsertBody = extractFunctionBody(mig0021, "fn_upsert_products_batch_v2");
+  assert.ok(mig0021.includes("p_chunk_index INT DEFAULT 0"));
+  assert.ok(mig0021.includes("p_total_chunks INT DEFAULT 1"));
+  assert.ok(mig0021.includes("p_is_final_chunk BOOLEAN DEFAULT TRUE"));
+  assert.ok(mig0021.includes("p_file_sha256 TEXT DEFAULT NULL"));
+  assert.ok(upsertBody.includes("IMPORT_SESSION_CONFLICT"));
+  assert.ok(!upsertBody.includes("'persisted_products'"));
+  assert.ok(mig0021.includes("CREATE OR REPLACE FUNCTION public.fn_get_import_session_status("));
+  assert.ok(catalogRepoKt.includes("p_chunk_index"));
+  assert.ok(catalogRepoKt.includes("p_total_chunks"));
+  assert.ok(catalogRepoKt.includes("p_file_sha256"));
+  assert.ok(catalogRepoKt.includes("fn_get_import_session_status"));
+  assert.ok(cacheKt.includes("CATALOG_CACHE_DB_VERSION = 7"));
+  assert.ok(cacheKt.includes("if (existingSyncVersion > 0L && product.syncVersion < existingSyncVersion)"));
+  assert.ok(wizardKt.includes("Continuar importación"));
+  assert.ok(catalogScreenKt.includes("Continuar importación"));
+
+  // 3. Multi-device sync >15 min (no timeout bypass), ownership lock & ADMIN override
+  const heartbeatBody = extractFunctionBody(mig0021, "fn_report_device_sync_status");
+  assert.ok(heartbeatBody.includes("DEVICE_SESSION_OWNERSHIP_CONFLICT"));
+  assert.ok(heartbeatBody.includes("close_sync|"));
+  const closeBody = extractFunctionBody(mig0021, "fn_close_reception");
+  assert.ok(!closeBody.includes("INTERVAL '15 minutes'"), "fn_close_reception must NOT expire pending device sync after 15 minutes");
+  assert.ok(closeBody.includes("resolved_at IS NULL"));
+  assert.ok(mig0021.includes("CREATE OR REPLACE FUNCTION public.fn_list_blocking_device_heartbeats("));
+  assert.ok(mig0021.includes("CREATE OR REPLACE FUNCTION public.fn_admin_resolve_unrecoverable_device("));
+  assert.ok(opsRepoKt.includes("listBlockingDeviceHeartbeats"));
+  assert.ok(opsRepoKt.includes("adminResolveUnrecoverableDevice"));
+  assert.ok(closureScreenKt.includes("Confirmar dispositivo irrecuperable"));
+  assert.ok(modelsKt.includes("BlockingDeviceHeartbeat") && modelsKt.includes("BulkImportResumeCheckpoint"));
+  assert.ok(httpKt.includes("supportsChunkManifestImport") && httpKt.includes("DEVICE_SESSION_OWNERSHIP_CONFLICT"));
+
+  // 4. Strict EVIDENCIA_FOTO category + MATHERRAM/Evidencias/ path + invoice scoping
+  const movBody = extractFunctionBody(mig0021, "fn_record_reception_movement_v2");
+  assert.ok(movBody.includes("df.category = 'EVIDENCIA_FOTO'"));
+  assert.ok(movBody.includes("df.folder_path LIKE 'MATHERRAM/Evidencias/%'"));
+  assert.ok(movBody.includes("(df.invoice_id IS NULL OR df.invoice_id = p_invoice_id)"));
+
+  // 5. Server deterministic compatibility validator
+  assert.ok(mig0021.includes("CREATE OR REPLACE FUNCTION public.fn_evaluate_product_compatibility_sql("));
+  const assocBody = extractFunctionBody(mig0021, "fn_update_invoice_item_association");
+  assert.ok(assocBody.includes("fn_evaluate_product_compatibility_sql"));
+  const approveBody = extractFunctionBody(mig0021, "fn_approve_pending_invoice");
+  assert.ok(approveBody.includes("fn_evaluate_product_compatibility_sql"));
+
+  // 6. Drive emptied parent folder cleanup
+  assert.ok(mig0021.includes("p_emptied_in_current_run BOOLEAN DEFAULT FALSE"));
+  assert.ok(driveClientTs.includes("canBypassEmptiedParentCooldown"));
+  assert.ok(proxyTs.includes("p_emptied_in_current_run"));
+
+  // 7. Non-technical Spanish UX copy & audit SQL / docs updates
+  assert.ok(componentsKt.includes("Sin conexión. Tus cambios están guardados"));
+  assert.ok(errKt.includes("DEVICE_SESSION_OWNERSHIP_CONFLICT") && errKt.includes("IMPORT_SESSION_CONFLICT"));
+  assert.ok(!auditSql.includes("organizations (id, name, active)"), "audit_verification.sql must use real organizations columns");
+  assert.ok(auditSql.includes("warehouses (id, warehouse_number, display_name"), "audit_verification.sql must use real warehouses columns");
+  assert.ok(auditSql.includes("202612250002"));
+  assert.ok(deployDoc.includes("202612250002_third_audit_fixes.sql"));
+});
+
 

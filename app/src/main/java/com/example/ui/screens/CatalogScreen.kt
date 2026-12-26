@@ -103,6 +103,7 @@ fun CatalogScreen(
     val hasMoreCatalogPages by catalogViewModel.hasMoreCatalogPages.collectAsStateWithLifecycle()
     val isLoadingMore by catalogViewModel.isLoadingMore.collectAsStateWithLifecycle()
     val bulkImportState by catalogViewModel.bulkImportState.collectAsStateWithLifecycle()
+    val pendingImportCheckpoint by catalogViewModel.pendingImportCheckpoint.collectAsStateWithLifecycle()
     val supplierRules by catalogViewModel.supplierParsingRules.collectAsStateWithLifecycle()
     val customSynonyms by catalogViewModel.customSynonyms.collectAsStateWithLifecycle()
     val statusMessage by catalogViewModel.statusMessage.collectAsStateWithLifecycle()
@@ -335,6 +336,60 @@ fun CatalogScreen(
                     modifier = Modifier.fillMaxWidth(),
                     testTag = "catalog_review_classification_button",
                 )
+                pendingImportCheckpoint?.let { ckpt ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.small)
+                            .background(ext.statusReviewSurface)
+                            .border(1.dp, ext.statusReview, MaterialTheme.shapes.small)
+                            .padding(MatherramSpacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                    ) {
+                        Text(
+                            text = "Importación pendiente: ${ckpt.fileName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = ext.statusReview,
+                        )
+                        Text(
+                            text = "${ckpt.committedChunks} de ${ckpt.totalChunks} bloques guardados (${ckpt.totalRows} filas)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ext.textSecondary,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                        ) {
+                            MatherramPrimaryButton(
+                                text = "Continuar importación",
+                                enabled = isOnline,
+                                accentStyle = true,
+                                onClick = {
+                                    if (catalogViewModel.canResumeInMemory()) {
+                                        catalogViewModel.resumeBulkImportInMemory()
+                                    } else {
+                                        spreadsheetPicker.launch(
+                                            arrayOf(
+                                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                                "application/vnd.ms-excel",
+                                                "text/csv",
+                                                "text/comma-separated-values",
+                                                "application/csv",
+                                            ),
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                testTag = "catalog_continue_import_button",
+                            )
+                            MatherramSecondaryButton(
+                                text = "Descartar",
+                                onClick = { catalogViewModel.dismissPendingImportCheckpoint() },
+                                testTag = "catalog_discard_import_checkpoint_button",
+                            )
+                        }
+                    }
+                }
             }
         }
         HorizontalDivider(color = ext.divider)
@@ -434,6 +489,7 @@ fun CatalogScreen(
         isOnline = isOnline,
         onEvaluateMapping = { catalogViewModel.evaluateImportMapping(it) },
         onConfirmImport = { catalogViewModel.confirmBulkImport() },
+        onResumeImport = { catalogViewModel.resumeBulkImportInMemory() },
         onDismiss = { catalogViewModel.resetBulkImport() },
     )
 

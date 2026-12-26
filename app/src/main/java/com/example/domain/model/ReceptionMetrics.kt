@@ -553,7 +553,7 @@ object ReceptionCalculator {
             reasons.add("Participantes aún activos: ${activeParts.joinToString(", ")}")
         }
         if (pendingOfflineSyncCountForInvoice > 0) {
-            reasons.add("Existen $pendingOfflineSyncCountForInvoice operaciones en cola offline pendientes de sincronizar")
+            reasons.add("Hay mercancía pendiente de sincronizar ($pendingOfflineSyncCountForInvoice)")
         }
         if (pendingUploadCount > 0) {
             reasons.add("Existen $pendingUploadCount evidencias fotográficas pendientes de subida")

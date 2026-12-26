@@ -22,6 +22,7 @@ import com.example.data.sync.SyncOpStatus
 import com.example.data.sync.SyncOpType
 import com.example.domain.catalog.CodeInterpreter
 import com.example.domain.model.BarcodeMapping
+import com.example.domain.model.BlockingDeviceHeartbeat
 import com.example.domain.model.CountLock
 import com.example.domain.model.EvidencePhotoRecord
 import com.example.domain.model.Incident
@@ -2301,7 +2302,7 @@ class ReceptionOperationsRepository(
                 "La vista previa es el modo predeterminado. Se requiere confirmación explícita para eliminar huérfanos."
             }
             if (!core.useSupabase) {
-                return Result.failure(IllegalStateException("Disponible únicamente en modo Supabase + Google Drive."))
+                return Result.failure(IllegalStateException("Disponible únicamente con el servicio en la nube y Google Drive activos."))
             }
             GoogleDriveEdgeClient(core.supabaseHttp()).recoverOrphanDriveFiles(
                 dryRun = dryRun,
@@ -2313,6 +2314,58 @@ class ReceptionOperationsRepository(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun listBlockingDeviceHeartbeats(invoiceId: String): Result<List<BlockingDeviceHeartbeat>> =
+        runCatching {
+            core.requireUserId()
+            if (!core.useSupabase || invoiceId.isBlank()) return@runCatching emptyList()
+            val raw = core.supabaseHttp().rpc(
+                "fn_list_blocking_device_heartbeats",
+                JSONObject().apply { put("p_invoice_id", invoiceId) },
+                suppressMissingSchemaErrorLog = true,
+            )
+            val arr = org.json.JSONArray(raw.ifBlank { "[]" })
+            List(arr.length()) { idx ->
+                val obj = arr.optJSONObject(idx) ?: JSONObject()
+                BlockingDeviceHeartbeat(
+                    sessionId = obj.optString("session_id", ""),
+                    userId = obj.optString("user_id", ""),
+                    displayName = obj.optString("user_name", "").ifBlank { "Empleado" },
+                    pendingOpsCount = obj.optInt("pending_ops_count", 0),
+                    conflictOpsCount = obj.optInt("conflict_ops_count", 0),
+                    lastHeartbeatAt = obj.optString("last_heartbeat_at", ""),
+                    lastError = obj.optString("last_error", "").ifBlank { null },
+                )
+            }.filter { it.sessionId.isNotBlank() }
+        }
+
+    suspend fun adminResolveUnrecoverableDevice(
+        actor: UserAccount,
+        sessionId: String,
+        invoiceId: String,
+        reason: String,
+    ): Result<Unit> = runCatching {
+        core.requireUserId()
+        require(actor.isOperational && actor.roleEnum == UserRole.ADMIN) {
+            "Solo el Administrador activo puede confirmar un dispositivo irrecuperable."
+        }
+        val cleanReason = reason.trim()
+        require(cleanReason.length >= 10) {
+            "Especifica un motivo detallado (mínimo 10 caracteres)."
+        }
+        if (!core.useSupabase) {
+            throw IllegalStateException("Requiere conexión con el servicio central para liberar dispositivos.")
+        }
+        core.supabaseHttp().rpc(
+            "fn_admin_resolve_unrecoverable_device",
+            JSONObject().apply {
+                put("p_session_id", sessionId.trim())
+                put("p_invoice_id", invoiceId.trim())
+                put("p_reason", cleanReason.take(500))
+            },
+        )
+        Unit
     }
 
     suspend fun recoverEmptyDriveFolders(
@@ -2330,7 +2383,7 @@ class ReceptionOperationsRepository(
                 "La vista previa es el modo predeterminado. Se requiere confirmación explícita para eliminar carpetas vacías."
             }
             if (!core.useSupabase) {
-                return Result.failure(IllegalStateException("Disponible únicamente en modo Supabase + Google Drive."))
+                return Result.failure(IllegalStateException("Disponible únicamente con el servicio en la nube y Google Drive activos."))
             }
             GoogleDriveEdgeClient(core.supabaseHttp()).recoverEmptyDriveFolders(
                 dryRun = dryRun,

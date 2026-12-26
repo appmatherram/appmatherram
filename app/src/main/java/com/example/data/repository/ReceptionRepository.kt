@@ -2548,7 +2548,7 @@ class ReceptionRepository(
         }
         if (!useSupabase) {
             return Result.failure(
-                IllegalStateException("La confirmación transaccional de faltante definitivo requiere Supabase."),
+                IllegalStateException("La confirmación transaccional de faltante definitivo requiere conexión con el servicio."),
             )
         }
         val rpcPayload = JSONObject().apply {

@@ -50,6 +50,7 @@ import com.example.domain.model.AccessRequest
 import com.example.domain.model.AuditLog
 import com.example.domain.model.BackendCapabilities
 import com.example.domain.model.BarcodeMapping
+import com.example.domain.model.BlockingDeviceHeartbeat
 import com.example.domain.model.CompatibilityStatus
 import com.example.domain.model.CountLock
 import com.example.domain.model.CountRecord
@@ -316,6 +317,9 @@ class MainViewModel(
 
     private val _lastEmptyFolderCleanupResult = MutableStateFlow<EmptyFolderCleanupResult?>(null)
     val lastEmptyFolderCleanupResult: StateFlow<EmptyFolderCleanupResult?> = _lastEmptyFolderCleanupResult.asStateFlow()
+
+    private val _blockingDeviceHeartbeats = MutableStateFlow<List<BlockingDeviceHeartbeat>>(emptyList())
+    val blockingDeviceHeartbeats: StateFlow<List<BlockingDeviceHeartbeat>> = _blockingDeviceHeartbeats.asStateFlow()
 
     val pendingSyncOpsForActiveInvoice: StateFlow<Int> = combine(
         _activeInvoiceId,
@@ -1427,8 +1431,53 @@ class MainViewModel(
 
     fun selectActiveInvoice(invoiceId: String) {
         _activeInvoiceId.value = invoiceId
+        _blockingDeviceHeartbeats.value = emptyList()
         viewModelScope.launch {
             preferencesStore.setLastSelectedInvoiceId(invoiceId)
+        }
+        refreshBlockingDeviceHeartbeats(invoiceId)
+    }
+
+    fun refreshBlockingDeviceHeartbeats(invoiceId: String? = _activeInvoiceId.value) {
+        val invId = invoiceId?.takeIf { it.isNotBlank() } ?: return
+        val actor = currentAccount.value
+        if (isPreviewMode || !isOnline.value || actor?.roleEnum?.canCloseReceptions() != true) return
+        viewModelScope.launch {
+            operationsRepository.listBlockingDeviceHeartbeats(invId).onSuccess { list ->
+                if (_activeInvoiceId.value == invId) {
+                    _blockingDeviceHeartbeats.value = list
+                }
+            }
+        }
+    }
+
+    fun adminResolveUnrecoverableDevice(
+        sessionId: String,
+        invoiceId: String,
+        reason: String,
+        onResolved: () -> Unit = {},
+    ) {
+        val actor = currentAccount.value ?: return
+        if (isPreviewMode || !isOnline.value) {
+            showMessage("Se requiere conexión con el servidor para liberar dispositivos.")
+            return
+        }
+        viewModelScope.launch {
+            operationsRepository.adminResolveUnrecoverableDevice(
+                actor = actor,
+                sessionId = sessionId,
+                invoiceId = invoiceId,
+                reason = reason,
+            ).fold(
+                onSuccess = {
+                    showMessage("Dispositivo liberado bajo registro de auditoría.")
+                    refreshBlockingDeviceHeartbeats(invoiceId)
+                    onResolved()
+                },
+                onFailure = { err ->
+                    showMessage(toUserFacingErrorMessage(err, "No se pudo liberar el dispositivo."))
+                },
+            )
         }
     }
 
@@ -3529,10 +3578,14 @@ class MainViewModel(
                 pendingOfflineSyncCountForInvoice = pendingQueueCount,
             ).fold(
                 onSuccess = { finalStatus ->
+                    _blockingDeviceHeartbeats.value = emptyList()
                     showMessage("Recepción finalizada: ${finalStatus.labelEs}.")
                     onClosed()
                 },
-                onFailure = { showMessage(toUserFacingErrorMessage(it, "No se pudo cerrar la recepción.")) },
+                onFailure = { err ->
+                    refreshBlockingDeviceHeartbeats(invoiceId)
+                    showMessage(toUserFacingErrorMessage(err, "No se pudo cerrar la recepción."))
+                },
             )
         }
     }

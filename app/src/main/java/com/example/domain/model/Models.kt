@@ -288,6 +288,7 @@ data class MasterProduct(
     val corruptionNote: String? = null,
     val importBatchId: String? = null,
     val modificationCount: Long = 0L,
+    val syncVersion: Long = 0L,
     val organizationId: String = MATHERRAM_ORG_ID,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
@@ -1011,6 +1012,11 @@ data class BackendCapabilities(
     val supportsFullIdempotency: Boolean = false,
     val supportsCanonicalAssociations: Boolean = false,
     val supportsCatalogDeltaKeyset: Boolean = false,
+    val supportsChunkManifestImport: Boolean = false,
+    val supportsCompactBatchResponse: Boolean = false,
+    val supportsServerCompatibilityCheck: Boolean = false,
+    val supportsAdminUnrecoverableDevice: Boolean = false,
+    val supportsStrictEvidenceCategory: Boolean = false,
     val checkedAtEpochMs: Long = System.currentTimeMillis(),
 ) {
     val isAudit20261225Ready: Boolean
@@ -1032,4 +1038,36 @@ data class ShortageFinalizationResult(
     val difference: Long,
     val idempotentReplay: Boolean = false,
 )
+
+@Keep
+data class BlockingDeviceHeartbeat(
+    val sessionId: String,
+    val userId: String,
+    val displayName: String,
+    val pendingOpsCount: Int = 0,
+    val conflictOpsCount: Int = 0,
+    val lastHeartbeatAt: String = "",
+    val lastError: String? = null,
+)
+
+data class BulkImportResumeCheckpoint(
+    val importSessionId: String,
+    val fileName: String,
+    val sheetName: String? = null,
+    val fileFormat: String = "XLSX",
+    val fileSha256: String,
+    val totalRows: Long,
+    val validRows: Long,
+    val totalChunks: Int,
+    val committedChunks: Int,
+    val committedChunkIndices: List<Int> = emptyList(),
+    val insertedCount: Long = 0L,
+    val updatedCount: Long = 0L,
+    val duplicateCount: Long = 0L,
+    val conflictCount: Long = 0L,
+    val incompleteCount: Long = 0L,
+    val needsReviewCount: Long = 0L,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
 

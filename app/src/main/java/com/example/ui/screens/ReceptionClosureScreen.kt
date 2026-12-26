@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.domain.model.BlockingDeviceHeartbeat
 import com.example.domain.model.InvoiceItem
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.ItemCountStatus
@@ -105,11 +106,13 @@ fun ReceptionClosureScreen(
     val deletingInvoiceIds by viewModel.deletingInvoiceIds.collectAsStateWithLifecycle()
     val isRetryingDeletions by viewModel.isRetryingDeletions.collectAsStateWithLifecycle()
     val lastDeletionError by viewModel.lastDeletionError.collectAsStateWithLifecycle()
+    val blockingDeviceHeartbeats by viewModel.blockingDeviceHeartbeats.collectAsStateWithLifecycle()
 
     LaunchedEffect(invoiceId) {
         viewModel.selectActiveInvoice(invoiceId)
         viewModel.loadOpenIncidentsSummaryIfNeeded()
         viewModel.refreshPendingServerDriveDeletions()
+        viewModel.refreshBlockingDeviceHeartbeats(invoiceId)
     }
 
     val currentInvoice = invoice
@@ -189,6 +192,7 @@ fun ReceptionClosureScreen(
     var showDeleteDialog by remember { mutableStateOf(false) }
     var isDeletingReception by remember { mutableStateOf(false) }
     var showPdfExportChoiceDialog by remember { mutableStateOf(false) }
+    var resolvingDeviceHeartbeat by remember { mutableStateOf<BlockingDeviceHeartbeat?>(null) }
 
     Column(
         modifier = modifier
@@ -413,15 +417,60 @@ fun ReceptionClosureScreen(
                         ) {
                             if (backendCapabilities != null && backendCapabilities?.isAudit20261225Ready == false) {
                                 ChecklistRow(
-                                    label = "El servidor requiere aplicar la migración 202612250001 antes de cerrar recepciones",
+                                    label = "El sistema central requiere mantenimiento para habilitar el cierre seguro",
                                     passed = false,
                                 )
                             }
                             if (conflictOfflineSyncCount > 0) {
                                 ChecklistRow(
-                                    label = "Hay $conflictOfflineSyncCount operación(es) offline en conflicto; resuélvelas en Cuenta y equipo antes de cerrar",
+                                    label = "Hay conflictos de sincronización por revisar en Cuenta y equipo antes de cerrar",
                                     passed = false,
                                 )
+                            }
+                            if (blockingDeviceHeartbeats.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(ext.statusReviewSurface)
+                                        .border(1.dp, ext.statusReview, MaterialTheme.shapes.small)
+                                        .padding(MatherramSpacing.sm)
+                                        .testTag("closure_blocking_devices_card"),
+                                    verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                                ) {
+                                    Text(
+                                        text = "No se puede cerrar todavía: hay dispositivos con mercancía pendiente de sincronizar",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = ext.statusReview,
+                                    )
+                                    blockingDeviceHeartbeats.forEach { hb ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(MaterialTheme.shapes.extraSmall)
+                                                .background(MaterialTheme.colorScheme.surface)
+                                                .padding(MatherramSpacing.sm),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = "${hb.displayName} · ${hb.pendingOpsCount} pendientes" +
+                                                    if (hb.conflictOpsCount > 0) " · ${hb.conflictOpsCount} conflictos" else "",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            if (account.roleEnum == UserRole.ADMIN) {
+                                                MatherramSecondaryButton(
+                                                    text = "Confirmar dispositivo irrecuperable",
+                                                    destructive = true,
+                                                    enabled = isOnline,
+                                                    onClick = { resolvingDeviceHeartbeat = hb },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    testTag = "closure_resolve_unrecoverable_device_button_${hb.sessionId}",
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             if (readiness.blockingReasons.isEmpty() && conflictOfflineSyncCount == 0 && backendAuditReady) {
                                 ChecklistRow(
@@ -811,6 +860,56 @@ fun ReceptionClosureScreen(
                     enabled = !isDeletingThis,
                     onClick = { showDeleteDialog = false },
                 ) { Text("Volver") }
+            },
+        )
+    }
+
+    resolvingDeviceHeartbeat?.let { hb ->
+        var overrideReason by remember(hb.sessionId) { mutableStateOf("") }
+        val trimmedReason = overrideReason.trim()
+        AlertDialog(
+            onDismissRequest = { resolvingDeviceHeartbeat = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = MaterialTheme.shapes.large,
+            title = { Text("Confirmar dispositivo irrecuperable", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs)) {
+                    Text(
+                        text = "Solo utiliza esta opción si el equipo de ${hb.displayName} se dañó, extravió o no podrá sincronizar sus ${hb.pendingOpsCount} movimientos pendientes. Esta autorización quedará registrada en auditoría.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ext.textSecondary,
+                    )
+                    MatherramTextField(
+                        value = overrideReason,
+                        onValueChange = { overrideReason = it },
+                        label = "Motivo obligatorio (mín. 10 caracteres)",
+                        placeholder = "Ej. Teléfono dañado físicamente, conteo verificado en piso",
+                        singleLine = false,
+                        testTag = "closure_unrecoverable_device_reason_input",
+                    )
+                }
+            },
+            confirmButton = {
+                MatherramPrimaryButton(
+                    text = "Confirmar dispositivo irrecuperable",
+                    enabled = isOnline && trimmedReason.length >= 10,
+                    accentStyle = true,
+                    onClick = {
+                        viewModel.adminResolveUnrecoverableDevice(
+                            sessionId = hb.sessionId,
+                            invoiceId = invoiceId,
+                            reason = trimmedReason,
+                            onResolved = { resolvingDeviceHeartbeat = null },
+                        )
+                    },
+                    testTag = "closure_confirm_unrecoverable_device_button",
+                )
+            },
+            dismissButton = {
+                MatherramSecondaryButton(
+                    text = "Cancelar",
+                    onClick = { resolvingDeviceHeartbeat = null },
+                )
             },
         )
     }

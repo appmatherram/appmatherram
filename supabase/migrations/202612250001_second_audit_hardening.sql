@@ -1059,6 +1059,8 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.fn_attach_reception_evidence_photo(TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT, TEXT, TEXT, TEXT, BIGINT);
+
 CREATE OR REPLACE FUNCTION public.fn_attach_reception_evidence_photo(
     p_invoice_id TEXT,
     p_item_id TEXT,

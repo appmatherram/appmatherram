@@ -168,7 +168,7 @@ class SupabaseDriveIntegrationTest {
             pendingOfflineSyncCountForInvoice = 2,
         )
         assertFalse(blocked.canClose)
-        assertTrue(blocked.blockingReasons.any { it.contains("cola offline", ignoreCase = true) })
+        assertTrue(blocked.blockingReasons.any { it.contains("pendiente de sincronizar", ignoreCase = true) })
 
         val ready = ReceptionCalculator.evaluateClosureReadiness(
             items = items,

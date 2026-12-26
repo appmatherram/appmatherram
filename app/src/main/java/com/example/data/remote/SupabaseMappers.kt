@@ -179,6 +179,7 @@ object SupabaseMappers {
             corruptionNote = optStringOrNull("corruption_note"),
             importBatchId = optStringOrNull("import_batch_id"),
             modificationCount = optLong("modification_count", 0L),
+            syncVersion = optLong("sync_version", 0L),
             organizationId = optString("organization_id", MATHERRAM_ORG_ID),
             createdAt = parseIsoTimestamp(optStringOrNull("created_at")),
             updatedAt = parseIsoTimestamp(optStringOrNull("updated_at")),

@@ -153,7 +153,7 @@ class MotionAndAnimationsRobolectricTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("test_skeleton_list").assertIsDisplayed()
         composeRule.onNodeWithText("Pendiente").assertIsDisplayed()
-        composeRule.onNodeWithText("Sin conexión · Guardando en este teléfono").assertDoesNotExist()
+        composeRule.onNodeWithText("Sin conexión. Tus cambios están guardados").assertDoesNotExist()
         composeRule.onNodeWithTag("test_confirm_banner").assertDoesNotExist()
 
         // Mutar estados en tiempo de ejecución (offline, progreso, estado listo, confirmación y cambio de pestaña)
@@ -167,7 +167,7 @@ class MotionAndAnimationsRobolectricTest {
         composeRule.waitForIdle()
         assertEquals("receptions", activeTab)
         composeRule.onNodeWithText("Correcto").assertIsDisplayed()
-        composeRule.onNodeWithText("Sin conexión · Guardando en este teléfono").assertIsDisplayed()
+        composeRule.onNodeWithText("Sin conexión. Tus cambios están guardados").assertIsDisplayed()
         composeRule.onNodeWithTag("test_confirm_banner").assertIsDisplayed()
         composeRule.onNodeWithText("Sincronización completada").assertIsDisplayed()
     }

@@ -5,6 +5,7 @@ import com.example.R
 import com.example.data.import.SpreadsheetParser
 import com.example.data.local.CatalogLocalCache
 import com.example.data.remote.SupabaseConfig
+import com.example.data.remote.SupabaseErrorCategory
 import com.example.data.remote.SupabaseException
 import com.example.data.remote.SupabaseHttpClient
 import com.example.data.remote.SupabaseMappers.toBarcodeMapping
@@ -18,6 +19,7 @@ import com.example.domain.catalog.CatalogChunkEngine
 import com.example.domain.catalog.CodeInterpreter
 import com.example.domain.catalog.ProductMatcher
 import com.example.domain.model.BarcodeMapping
+import com.example.domain.model.BulkImportResumeCheckpoint
 import com.example.domain.model.CATALOG_CHUNKS_COLLECTION
 import com.example.domain.model.CATALOG_MANIFEST_DOC_ID
 import com.example.domain.model.CATALOG_MIGRATION_DOC_ID
@@ -163,6 +165,9 @@ class ProductCatalogRepository(
     private val _syncStatus = MutableStateFlow(CatalogSyncStatus(phase = CatalogSyncPhase.IDLE))
     val syncStatus: StateFlow<CatalogSyncStatus> = _syncStatus.asStateFlow()
 
+    private val _pendingImportCheckpoint = MutableStateFlow<BulkImportResumeCheckpoint?>(null)
+    val pendingImportCheckpoint: StateFlow<BulkImportResumeCheckpoint?> = _pendingImportCheckpoint.asStateFlow()
+
     suspend fun refreshLocalSyncStatusFromCache() {
         val cache = localCache ?: return
         val snapshot = withContext(Dispatchers.IO) {
@@ -175,6 +180,24 @@ class ProductCatalogRepository(
             )
         }
         _syncStatus.value = snapshot
+        loadPendingImportCheckpoint()
+    }
+
+    suspend fun loadPendingImportCheckpoint(): BulkImportResumeCheckpoint? {
+        val loaded = withContext(Dispatchers.IO) {
+            localCache?.loadSyncCheckpoint(BULK_IMPORT_CHECKPOINT_KEY)?.let { raw ->
+                parseBulkImportCheckpoint(raw)
+            }
+        }
+        _pendingImportCheckpoint.value = loaded
+        return loaded
+    }
+
+    suspend fun dismissPendingImportCheckpoint() {
+        withContext(Dispatchers.IO) {
+            localCache?.clearSyncCheckpoint(BULK_IMPORT_CHECKPOINT_KEY)
+        }
+        _pendingImportCheckpoint.value = null
     }
 
     companion object {
@@ -182,6 +205,81 @@ class ProductCatalogRepository(
         private const val PUBLISH_LOCK_TTL_MS = 180_000L
         private const val CHUNKS_PER_WRITE_BATCH = 8
         private const val BULK_IMPORT_CHECKPOINT_KEY = "bulk_import_progress"
+        private const val BULK_IMPORT_CHUNK_SIZE = 400
+
+        fun computeImportFileSha256(
+            workbook: SpreadsheetParser.ParsedWorkbook,
+            sheetName: String?,
+            summary: SpreadsheetParser.ImportPreviewSummary,
+            actionRows: List<SpreadsheetParser.InterpretedImportRow>,
+        ): String {
+            val canonicalContent = buildString {
+                append(workbook.fileName).append('|')
+                append(workbook.format.name).append('|')
+                append(sheetName.orEmpty()).append('|')
+                append(summary.rowsProcessed).append('|')
+                append(summary.validProducts)
+                actionRows.forEach { row ->
+                    append('\n').append(row.matchedProductId.orEmpty()).append('|')
+                        .append(row.originalCode1).append('|')
+                        .append(row.originalCode2).append('|')
+                        .append(row.productName).append('|')
+                        .append(row.unitOfMeasure)
+                }
+            }
+            return CatalogChunkEngine.sha256Hex(canonicalContent)
+        }
+
+        private fun parseBulkImportCheckpoint(rawJson: String): BulkImportResumeCheckpoint? =
+            runCatching {
+                val obj = JSONObject(rawJson)
+                val sessionId = obj.optString("importSessionId", "").trim()
+                val fileSha = obj.optString("fileSha256", "").trim()
+                val fileName = obj.optString("fileName", "").trim()
+                if (sessionId.isBlank() || fileSha.isBlank() || fileName.isBlank()) return@runCatching null
+                val indicesArr = obj.optJSONArray("committedChunkIndices") ?: JSONArray()
+                val indices = List(indicesArr.length()) { idx -> indicesArr.optInt(idx, -1) }.filter { it >= 0 }
+                BulkImportResumeCheckpoint(
+                    importSessionId = sessionId,
+                    fileName = fileName,
+                    sheetName = obj.optString("sheetName", "").ifBlank { null },
+                    fileFormat = obj.optString("fileFormat", "XLSX"),
+                    fileSha256 = fileSha,
+                    totalRows = obj.optLong("totalRows", 0L),
+                    validRows = obj.optLong("validRows", 0L),
+                    totalChunks = obj.optInt("totalChunks", 1).coerceAtLeast(1),
+                    committedChunks = obj.optInt("committedChunks", indices.size),
+                    committedChunkIndices = indices,
+                    insertedCount = obj.optLong("insertedCount", 0L),
+                    updatedCount = obj.optLong("updatedCount", 0L),
+                    duplicateCount = obj.optLong("duplicateCount", 0L),
+                    conflictCount = obj.optLong("conflictCount", 0L),
+                    incompleteCount = obj.optLong("incompleteCount", 0L),
+                    needsReviewCount = obj.optLong("needsReviewCount", 0L),
+                    updatedAtMs = obj.optLong("updatedAtMs", System.currentTimeMillis()),
+                )
+            }.getOrNull()
+
+        private fun BulkImportResumeCheckpoint.toCheckpointJson(): String =
+            JSONObject().apply {
+                put("importSessionId", importSessionId)
+                put("fileName", fileName)
+                put("sheetName", sheetName ?: JSONObject.NULL)
+                put("fileFormat", fileFormat)
+                put("fileSha256", fileSha256)
+                put("totalRows", totalRows)
+                put("validRows", validRows)
+                put("totalChunks", totalChunks)
+                put("committedChunks", committedChunks)
+                put("committedChunkIndices", JSONArray(committedChunkIndices))
+                put("insertedCount", insertedCount)
+                put("updatedCount", updatedCount)
+                put("duplicateCount", duplicateCount)
+                put("conflictCount", conflictCount)
+                put("incompleteCount", incompleteCount)
+                put("needsReviewCount", needsReviewCount)
+                put("updatedAtMs", updatedAtMs)
+            }.toString()
     }
 
     /**
@@ -806,7 +904,7 @@ class ProductCatalogRepository(
         actor: UserAccount,
         onProgress: (MigrationProgress) -> Unit = {},
     ): Result<CatalogDeltaSyncSummary> = syncMutex.withLock {
-        val cache = localCache ?: return@withLock Result.failure(IllegalStateException("Caché SQLite no disponible."))
+        val cache = localCache ?: return@withLock Result.failure(IllegalStateException("Caché local no disponible."))
         return@withLock try {
             val uid = requireUserId()
             require(actor.isOperational && actor.roleEnum == UserRole.ADMIN) {
@@ -2076,73 +2174,110 @@ class ProductCatalogRepository(
                 it.action == SpreadsheetParser.RowAction.NEW_PRODUCT ||
                     it.action == SpreadsheetParser.RowAction.UPDATE_EXISTING
             }
-            val canonicalContent = buildString {
-                append(workbook.fileName).append('|').append(summary.rowsProcessed)
-                actionRows.forEach { row ->
-                    append('\n').append(row.matchedProductId ?: "").append('|')
-                        .append(row.originalCode1).append('|')
-                        .append(row.originalCode2).append('|')
-                        .append(row.productName).append('|')
-                        .append(row.unitOfMeasure)
-                }
-            }
-            val contentSha256 = CatalogChunkEngine.sha256Hex(canonicalContent)
-            val importFingerprint = contentSha256.take(16)
-            val savedCheckpoint = withContext(Dispatchers.IO) { localCache?.loadSyncCheckpoint(BULK_IMPORT_CHECKPOINT_KEY) }
-            val checkpointObj = savedCheckpoint?.let { runCatching { JSONObject(it) }.getOrNull() }
-                ?.takeIf { it.optString("fingerprint") == importFingerprint }
-            var batchId = checkpointObj?.optString("batchId")?.ifBlank { null }
-                ?: "imp_${importFingerprint}"
-            val alreadyCommittedCount = checkpointObj?.optInt("committedCount", 0) ?: 0
+            val cleanFileName = workbook.fileName.take(180)
+            val cleanFileFormat = workbook.format.name
+            val sheetName = workbook.sheets.getOrNull(mapping.sheetIndex)?.name?.take(80)?.ifBlank { null }
+            val fileSha256 = computeImportFileSha256(workbook, sheetName, summary, actionRows)
+            val importFingerprint = fileSha256.take(16)
+            val importSessionId = "imp_$importFingerprint"
 
+            val chunks = if (actionRows.isEmpty()) {
+                listOf(emptyList())
+            } else {
+                actionRows.chunked(BULK_IMPORT_CHUNK_SIZE)
+            }
+            val totalChunks = chunks.size
             val totalToWrite = actionRows.size
-            var processedCount = alreadyCommittedCount.coerceIn(0, totalToWrite)
-            val remainingRows = actionRows.drop(processedCount)
-            val sheetName = workbook.sheets.getOrNull(mapping.sheetIndex)?.name
+
             val http = supabaseHttp()
+            http.requireBackendCapability(
+                check = {
+                    it.supportsCatalogDeltaKeyset &&
+                        it.supportsFullIdempotency &&
+                        it.supportsChunkManifestImport &&
+                        it.supportsCompactBatchResponse
+                },
+                featureName = "Importación transaccional por bloques de catálogo",
+            )
+
+            // Revisa sesión previa en servidor y checkpoint local para reanudar exactamente desde los bloques faltantes.
+            val localCheckpoint = withContext(Dispatchers.IO) {
+                localCache?.loadSyncCheckpoint(BULK_IMPORT_CHECKPOINT_KEY)?.let { parseBulkImportCheckpoint(it) }
+            }
+            val remoteSessionRaw = runCatching {
+                http.rpc(
+                    "fn_get_import_session_status",
+                    JSONObject().apply { put("p_import_session_id", importSessionId) },
+                    suppressMissingSchemaErrorLog = true,
+                )
+            }.getOrNull()
+            val remoteSessionObj = remoteSessionRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+            val committedChunkSet = linkedSetOf<Int>()
+            var accumInserted = 0L
+            var accumUpdated = 0L
+            var serverAlreadyCompleted = false
+
+            if (remoteSessionObj != null && remoteSessionObj.optBoolean("found", false)) {
+                val remoteFileName = remoteSessionObj.optString("file_name", "")
+                val remoteTotalRows = remoteSessionObj.optLong("total_rows_read", 0L)
+                val remoteSha = remoteSessionObj.optString("session_manifest_sha256", "")
+                val remoteChunksExp = remoteSessionObj.optInt("total_chunks_expected", totalChunks)
+                if ((remoteFileName.isNotBlank() && remoteFileName != cleanFileName) ||
+                    (remoteTotalRows > 0L && remoteTotalRows != summary.rowsProcessed.toLong()) ||
+                    (remoteSha.isNotBlank() && remoteSha != fileSha256) ||
+                    remoteChunksExp != totalChunks
+                ) {
+                    throw SupabaseException(
+                        httpStatus = 409,
+                        message = "IMPORT_SESSION_CONFLICT: La sesión de importación pertenece a otro archivo o configuración.",
+                        category = SupabaseErrorCategory.VERSION_CONFLICT,
+                        errorCode = "IMPORT_SESSION_CONFLICT",
+                    )
+                }
+                val remoteIndices = remoteSessionObj.optJSONArray("committed_chunk_indices")
+                if (remoteIndices != null) {
+                    for (i in 0 until remoteIndices.length()) {
+                        val idx = remoteIndices.optInt(i, -1)
+                        if (idx in 0 until totalChunks) committedChunkSet.add(idx)
+                    }
+                }
+                accumInserted = remoteSessionObj.optLong("inserted_count", 0L)
+                accumUpdated = remoteSessionObj.optLong("updated_count", 0L)
+                serverAlreadyCompleted = remoteSessionObj.optString("import_status", "") == "COMPLETED"
+            } else if (localCheckpoint != null &&
+                localCheckpoint.importSessionId == importSessionId &&
+                localCheckpoint.fileSha256 == fileSha256 &&
+                localCheckpoint.totalChunks == totalChunks
+            ) {
+                committedChunkSet.addAll(localCheckpoint.committedChunkIndices.filter { it in 0 until totalChunks })
+                accumInserted = localCheckpoint.insertedCount
+                accumUpdated = localCheckpoint.updatedCount
+            }
+
+            var processedCount = committedChunkSet.sumOf { idx -> chunks.getOrNull(idx)?.size ?: 0 }
+            if (committedChunkSet.isNotEmpty()) {
+                onProgress(processedCount.coerceAtMost(totalToWrite.coerceAtLeast(1)), totalToWrite.coerceAtLeast(1))
+            }
 
             var finalSyncVersion = 0L
             var finalTotalProducts = 0
-            http.requireBackendCapability(
-                check = { it.supportsCatalogDeltaKeyset && it.supportsFullIdempotency },
-                featureName = "Importación transaccional de catálogo v2",
-            )
+            var lastImportStatus = if (serverAlreadyCompleted) "COMPLETED" else "IN_PROGRESS"
 
-            if (remainingRows.isEmpty()) {
-                val params13 = JSONObject().apply {
-                    put("p_batch", JSONArray())
-                    put("p_file_name", workbook.fileName.take(180))
-                    put("p_file_format", workbook.format.name)
-                    put("p_sheet_name", sheetName?.take(80) ?: JSONObject.NULL)
-                    put("p_total_rows", summary.rowsProcessed.toLong())
-                    put("p_valid_rows", summary.validProducts.toLong())
-                    put("p_duplicate_count", summary.duplicateRows.toLong())
-                    put("p_conflict_count", summary.conflictRows.toLong())
-                    put("p_incomplete_count", summary.incompleteRows.toLong())
-                    put("p_needs_review_count", summary.needsReviewRows.toLong())
-                    put("p_content_sha256", contentSha256)
-                    put("p_client_batch_id", "${batchId}_meta")
-                    put("p_import_session_id", batchId)
-                }
-                val res = http.rpc("fn_upsert_products_batch_v2", params13)
-                val obj = JSONObject(res)
-                obj.optString("batch_id", "").takeIf { it.isNotBlank() }?.let { batchId = it }
-                val newVer = obj.optLong("sync_version", obj.optLong("catalog_version", 0L))
-                if (newVer > finalSyncVersion) finalSyncVersion = newVer
-                val totalProd = obj.optInt("total_products", 0)
-                if (totalProd > 0) finalTotalProducts = totalProd
-                onProgress(1, 1)
-            } else {
-                val chunkOffsetBase = processedCount / 400
-                val chunks = remainingRows.chunked(400)
-                chunks.forEachIndexed { chunkIdx, chunk ->
-                    val isLastChunk = chunkIdx == chunks.lastIndex
+            if (!serverAlreadyCompleted) {
+                for (chunkIdx in 0 until totalChunks) {
+                    if (chunkIdx in committedChunkSet) continue
+                    val chunk = chunks[chunkIdx]
+                    val isFinalChunk = (chunkIdx == totalChunks - 1)
                     val chunkUpserts = ArrayList<MasterProduct>(chunk.size)
                     val batchJson = JSONArray()
+
                     chunk.forEach { row ->
                         val existing = row.matchedProductId?.let { existingProductsById[it] }
-                        val prodId = existing?.internalProductId
-                            ?: "prod_${UUID.randomUUID().toString().replace("-", "").take(14)}"
+                        val prodId = existing?.internalProductId ?: run {
+                            val detKey = "${row.sourceRowNumber}|${row.originalCode1}|${row.originalCode2}|${row.productName}"
+                            "prod_${CatalogChunkEngine.sha256Hex(detKey).take(14)}"
+                        }
                         val interp = row.interpretation
                         val mergedEquiv = existing?.additionalEquivalences.orEmpty()
                         val allNormCodes = (
@@ -2161,6 +2296,7 @@ class ProductCatalogRepository(
                             id = prodId,
                             internalProductId = prodId,
                             productName = row.productName.take(300),
+                            // Preserva estrictamente los ceros iniciales como texto (e.g. "00123")
                             originalCode1 = row.originalCode1.take(80),
                             originalCode2 = row.originalCode2.take(80),
                             normalizedCode1 = interp.code1.normalizedValue,
@@ -2177,74 +2313,95 @@ class ProductCatalogRepository(
                             supplierName = existing?.supplierName,
                             active = existing?.active ?: true,
                             hasCorruptedCode = false,
-                            importBatchId = batchId,
+                            importBatchId = importSessionId,
                             modificationCount = (existing?.modificationCount ?: 0L) + if (existing != null) 1L else 0L,
                             organizationId = MATHERRAM_ORG_ID,
                             updatedAt = Timestamp.now(),
                         )
                         chunkUpserts.add(prodObj)
                         batchJson.put(prodObj.toSupabaseJson())
-                        processedCount++
                     }
 
+                    val chunkContentSha256 = CatalogChunkEngine.sha256Hex(batchJson.toString())
                     val rpcParams = JSONObject().apply {
                         put("p_batch", batchJson)
-                        put("p_content_sha256", contentSha256)
-                        put("p_client_batch_id", "${batchId}_c${chunkOffsetBase + chunkIdx}")
-                        put("p_import_session_id", batchId)
-                        if (isLastChunk) {
-                            put("p_file_name", workbook.fileName.take(180))
-                            put("p_file_format", workbook.format.name)
-                            put("p_sheet_name", sheetName?.take(80) ?: JSONObject.NULL)
-                            put("p_total_rows", summary.rowsProcessed.toLong())
-                            put("p_valid_rows", summary.validProducts.toLong())
-                            put("p_duplicate_count", summary.duplicateRows.toLong())
-                            put("p_conflict_count", summary.conflictRows.toLong())
-                            put("p_incomplete_count", summary.incompleteRows.toLong())
-                            put("p_needs_review_count", summary.needsReviewRows.toLong())
-                        } else {
-                            put("p_file_name", workbook.fileName.take(180))
-                            put("p_file_format", workbook.format.name)
-                            put("p_sheet_name", JSONObject.NULL)
-                            put("p_total_rows", 0L)
-                            put("p_valid_rows", 0L)
-                            put("p_duplicate_count", 0L)
-                            put("p_conflict_count", 0L)
-                            put("p_incomplete_count", 0L)
-                            put("p_needs_review_count", 0L)
-                        }
+                        // Encabezados consistentes e inmutables en todos los bloques de la sesión
+                        put("p_file_name", cleanFileName)
+                        put("p_file_format", cleanFileFormat)
+                        put("p_sheet_name", sheetName ?: JSONObject.NULL)
+                        put("p_total_rows", summary.rowsProcessed.toLong())
+                        put("p_valid_rows", summary.validProducts.toLong())
+                        put("p_duplicate_count", summary.duplicateRows.toLong())
+                        put("p_conflict_count", summary.conflictRows.toLong())
+                        put("p_incomplete_count", summary.incompleteRows.toLong())
+                        put("p_needs_review_count", summary.needsReviewRows.toLong())
+                        put("p_content_sha256", chunkContentSha256)
+                        put("p_client_batch_id", "${importSessionId}_c$chunkIdx")
+                        put("p_import_session_id", importSessionId)
+                        put("p_chunk_index", chunkIdx)
+                        put("p_total_chunks", totalChunks)
+                        put("p_is_final_chunk", isFinalChunk)
+                        put("p_file_sha256", fileSha256)
                     }
+
                     val rpcRaw = http.rpc("fn_upsert_products_batch_v2", rpcParams)
                     val obj = JSONObject(rpcRaw)
-                    val srvBatch = obj.optString("batch_id", "")
-                    if (srvBatch.isNotBlank()) batchId = srvBatch
                     val newVer = obj.optLong("sync_version", obj.optLong("catalog_version", 0L))
                     if (newVer > finalSyncVersion) finalSyncVersion = newVer
                     val totalProd = obj.optInt("total_products", 0)
                     if (totalProd > 0) finalTotalProducts = totalProd
+                    lastImportStatus = obj.optString("import_status", if (isFinalChunk) "COMPLETED" else "IN_PROGRESS")
 
-                    val persistedArr = obj.optJSONArray("persisted_products")
-                    val productsToCache = if (persistedArr != null && persistedArr.length() > 0) {
-                        List(persistedArr.length()) { idx -> persistedArr.getJSONObject(idx).toMasterProduct() }
+                    val isReplay = obj.optBoolean("idempotent_replay", false)
+                    if (!isReplay) {
+                        accumInserted += obj.optLong("inserted_count", 0L)
+                        accumUpdated += obj.optLong("updated_count", 0L)
+                    }
+                    committedChunkSet.add(chunkIdx)
+                    processedCount += chunk.size
+
+                    val versionedProducts = if (newVer > 0L) {
+                        chunkUpserts.map { it.copy(syncVersion = newVer) }
                     } else {
                         chunkUpserts
                     }
-                    if (productsToCache.isNotEmpty()) {
-                        withContext(Dispatchers.IO) {
-                            localCache?.upsertProducts(productsToCache)
-                            localCache?.saveSyncCheckpoint(
-                                BULK_IMPORT_CHECKPOINT_KEY,
-                                JSONObject().apply {
-                                    put("fingerprint", importFingerprint)
-                                    put("batchId", batchId)
-                                    put("committedCount", processedCount)
-                                }.toString(),
-                            )
+                    val nextCheckpoint = BulkImportResumeCheckpoint(
+                        importSessionId = importSessionId,
+                        fileName = cleanFileName,
+                        sheetName = sheetName,
+                        fileFormat = cleanFileFormat,
+                        fileSha256 = fileSha256,
+                        totalRows = summary.rowsProcessed.toLong(),
+                        validRows = summary.validProducts.toLong(),
+                        totalChunks = totalChunks,
+                        committedChunks = committedChunkSet.size,
+                        committedChunkIndices = committedChunkSet.sorted(),
+                        insertedCount = accumInserted,
+                        updatedCount = accumUpdated,
+                        duplicateCount = summary.duplicateRows.toLong(),
+                        conflictCount = summary.conflictRows.toLong(),
+                        incompleteCount = summary.incompleteRows.toLong(),
+                        needsReviewCount = summary.needsReviewRows.toLong(),
+                    )
+                    withContext(Dispatchers.IO) {
+                        if (versionedProducts.isNotEmpty()) {
+                            localCache?.upsertProducts(versionedProducts)
                         }
+                        localCache?.saveSyncCheckpoint(BULK_IMPORT_CHECKPOINT_KEY, nextCheckpoint.toCheckpointJson())
                     }
-                    onProgress(processedCount, totalToWrite.coerceAtLeast(1))
+                    _pendingImportCheckpoint.value = nextCheckpoint
+                    onProgress(
+                        if (totalToWrite == 0) 1 else processedCount.coerceAtMost(totalToWrite),
+                        totalToWrite.coerceAtLeast(1),
+                    )
                     yield()
                 }
+            }
+
+            if (lastImportStatus != "COMPLETED" && committedChunkSet.size < totalChunks) {
+                throw IllegalStateException(
+                    "La importación quedó pausada en el bloque ${committedChunkSet.size} de $totalChunks. Selecciona \"Continuar importación\" para terminarla.",
+                )
             }
 
             val problemRows = summary.items.filter {
@@ -2268,8 +2425,8 @@ class ProductCatalogRepository(
                 http.rpc(
                     "fn_record_catalog_import_review_findings",
                     JSONObject().apply {
-                        put("p_batch_id", batchId)
-                        put("p_file_name", workbook.fileName.take(180))
+                        put("p_batch_id", importSessionId)
+                        put("p_file_name", cleanFileName)
                         put("p_findings", incArray)
                         put("p_conflict_count", summary.conflictRows.toLong())
                         put("p_needs_review_count", summary.needsReviewRows.toLong())
@@ -2293,6 +2450,7 @@ class ProductCatalogRepository(
                 }
                 localCache?.clearSyncCheckpoint(BULK_IMPORT_CHECKPOINT_KEY)
             }
+            _pendingImportCheckpoint.value = null
             val updatedCount = withContext(Dispatchers.IO) { localCache?.getProductCount() ?: 0 }
             val st = withContext(Dispatchers.IO) { localCache?.getManifestSyncState() }
             _syncStatus.value = _syncStatus.value.copy(
@@ -2304,14 +2462,14 @@ class ProductCatalogRepository(
 
             Result.success(
                 InventoryImportBatch(
-                    id = batchId,
+                    id = importSessionId,
                     fileName = workbook.fileName,
                     sheetName = sheetName,
-                    fileFormat = workbook.format.name,
+                    fileFormat = cleanFileFormat,
                     totalRowsRead = summary.rowsProcessed.toLong(),
                     validRows = summary.validProducts.toLong(),
-                    insertedCount = summary.newProducts.toLong(),
-                    updatedCount = summary.existingProducts.toLong(),
+                    insertedCount = accumInserted.coerceAtLeast(0L),
+                    updatedCount = accumUpdated.coerceAtLeast(0L),
                     duplicateCount = summary.duplicateRows.toLong(),
                     conflictCount = summary.conflictRows.toLong(),
                     incompleteCount = summary.incompleteRows.toLong(),
@@ -2323,6 +2481,7 @@ class ProductCatalogRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            loadPendingImportCheckpoint()
             Result.failure(e)
         }
     }

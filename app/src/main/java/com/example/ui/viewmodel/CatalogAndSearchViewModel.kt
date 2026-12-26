@@ -15,6 +15,7 @@ import com.example.data.repository.MigrationProgress
 import com.example.data.repository.ProductCatalogRepository
 import com.example.data.repository.ReceptionOperationsRepository
 import com.example.domain.catalog.CodeInterpreter
+import com.example.domain.model.BulkImportResumeCheckpoint
 import com.example.domain.model.CatalogSyncPhase
 import com.example.domain.model.CatalogSyncStatus
 import com.example.domain.model.InventoryImportBatch
@@ -60,7 +61,7 @@ sealed interface BulkImportWizardState {
         val total: Int,
     ) : BulkImportWizardState
     data class Completed(val batch: InventoryImportBatch) : BulkImportWizardState
-    data class Error(val message: String) : BulkImportWizardState
+    data class Error(val message: String, val canResume: Boolean = false) : BulkImportWizardState
 }
 
 /**
@@ -93,6 +94,14 @@ class CatalogAndSearchViewModel(
 
     private val _bulkImportState = MutableStateFlow<BulkImportWizardState>(BulkImportWizardState.Idle)
     val bulkImportState: StateFlow<BulkImportWizardState> = _bulkImportState.asStateFlow()
+
+    val pendingImportCheckpoint: StateFlow<BulkImportResumeCheckpoint?> = if (isPreviewMode) {
+        MutableStateFlow(null)
+    } else {
+        catalogRepository.pendingImportCheckpoint
+    }
+
+    private var lastPreviewForResume: BulkImportWizardState.Preview? = null
 
     private val _locateQuery = MutableStateFlow("")
     val locateQuery: StateFlow<String> = _locateQuery.asStateFlow()
@@ -665,9 +674,16 @@ class CatalogAndSearchViewModel(
             )
             return
         }
+        lastPreviewForResume = preview
         viewModelScope.launch {
             val total = (preview.summary.newProducts + preview.summary.existingProducts).coerceAtLeast(1)
-            _bulkImportState.value = BulkImportWizardState.Importing(preview.workbook.fileName, 0, total)
+            val ckpt = pendingImportCheckpoint.value
+            val initialProcessed = if (ckpt != null && ckpt.fileName == preview.workbook.fileName) {
+                (ckpt.committedChunks * 400).coerceAtMost(total)
+            } else {
+                0
+            }
+            _bulkImportState.value = BulkImportWizardState.Importing(preview.workbook.fileName, initialProcessed, total)
             catalogRepository.executeBulkImport(
                 actor = actor,
                 workbook = preview.workbook,
@@ -679,6 +695,7 @@ class CatalogAndSearchViewModel(
                 },
             ).fold(
                 onSuccess = { batch ->
+                    lastPreviewForResume = null
                     _bulkImportState.value = BulkImportWizardState.Completed(batch)
                     refreshCatalogTotalCount()
                     searchCatalog("")
@@ -686,10 +703,30 @@ class CatalogAndSearchViewModel(
                 },
                 onFailure = { err ->
                     _bulkImportState.value = BulkImportWizardState.Error(
-                        toUserFacingErrorMessage(err, "La importación falló al guardar los lotes."),
+                        message = toUserFacingErrorMessage(
+                            err,
+                            "La importación se pausó antes de completarse. Puedes continuar desde el último bloque guardado.",
+                        ),
+                        canResume = true,
                     )
                 },
             )
+        }
+    }
+
+    fun canResumeInMemory(): Boolean = lastPreviewForResume != null
+
+    fun resumeBulkImportInMemory() {
+        val preview = lastPreviewForResume ?: return
+        _bulkImportState.value = preview
+        confirmBulkImport()
+    }
+
+    fun dismissPendingImportCheckpoint() {
+        lastPreviewForResume = null
+        if (isPreviewMode) return
+        viewModelScope.launch {
+            catalogRepository.dismissPendingImportCheckpoint()
         }
     }
 

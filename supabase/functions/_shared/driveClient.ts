@@ -748,6 +748,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
   requiresManualReview: boolean;
   reason?: string;
   resolvedPath?: string;
+  parentId?: string | null;
   activeChildCount: number;
   trashedChildCount: number;
   snapshotModifiedTime?: string;
@@ -762,6 +763,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       safeToDelete: false,
       requiresManualReview: false,
       reason: meta ? "La carpeta ya estaba en papelera" : "La carpeta ya no existe en Drive",
+      parentId: meta?.parents?.[0] ?? null,
       activeChildCount: 0,
       trashedChildCount: 0,
     };
@@ -861,8 +863,8 @@ export async function inspectDriveFolderForSafeDeletion(params: {
   );
   const canBypassEmptiedParentCooldown = Boolean(
     params.bypassRecentModifiedCheckForEmptiedParent &&
-    params.hasTrustedDbCacheMatch &&
-    ancestry.verifiedInMatherram &&
+    ownershipVerified &&
+    (params.hasTrustedDbCacheMatch || ancestry.verifiedInMatherram) &&
     ancestry.depth >= 2 &&
     !isProtectedMatherramFolderPath(pathToCheck),
   );
@@ -889,6 +891,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       requiresManualReview: false,
       reason: meta2 ? "La carpeta pasó a papelera en Drive durante la verificación" : "La carpeta dejó de existir en Drive",
       resolvedPath: pathToCheck,
+      parentId: meta.parents?.[0] ?? ancestry.parentIdsChain?.[0] ?? null,
       activeChildCount: 0,
       trashedChildCount: 0,
     };
@@ -901,6 +904,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       requiresManualReview: true,
       reason: `Se detectaron archivos agregados concurrentemente antes de eliminar (${children2.activeCount} activos, ${children2.trashedCount} en papelera); pendiente de revisión`,
       resolvedPath: pathToCheck,
+      parentId: meta2.parents?.[0] ?? meta.parents?.[0] ?? ancestry.parentIdsChain?.[0] ?? null,
       activeChildCount: children2.activeCount,
       trashedChildCount: children2.trashedCount,
     };
@@ -916,6 +920,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
       requiresManualReview: true,
       reason: "Cambio concurrente de versión/fecha detectado en Drive entre verificación y borrado; pendiente de revisión",
       resolvedPath: pathToCheck,
+      parentId: meta2.parents?.[0] ?? meta.parents?.[0] ?? ancestry.parentIdsChain?.[0] ?? null,
       activeChildCount: 0,
       trashedChildCount: 0,
     };
@@ -926,6 +931,7 @@ export async function inspectDriveFolderForSafeDeletion(params: {
     safeToDelete: true,
     requiresManualReview: false,
     resolvedPath: pathToCheck,
+    parentId: meta2.parents?.[0] ?? meta.parents?.[0] ?? ancestry.parentIdsChain?.[0] ?? null,
     activeChildCount: 0,
     trashedChildCount: 0,
     snapshotModifiedTime: meta2.modifiedTime,

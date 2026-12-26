@@ -140,7 +140,7 @@ fun toUserFacingErrorMessage(error: Throwable, fallback: String): String {
             code == "BACKEND_CAPABILITY_MISSING" ||
             raw.contains("BACKEND_CAPABILITY_MISSING", ignoreCase = true)
         ) {
-            return "El servidor aún requiere aplicar las migraciones pendientes para ejecutar esta operación de forma segura."
+            return "El servicio requiere una actualización de mantenimiento para ejecutar esta operación de forma segura."
         }
         if (code == "SESSION_LOCK_CONFLICT" || raw.contains("SESSION_LOCK_CONFLICT", ignoreCase = true)) {
             return "La partida está reservada en otra sesión o por otro empleado. Libera la reserva o resuelve el conflicto antes de reintentar."
@@ -152,10 +152,19 @@ fun toUserFacingErrorMessage(error: Throwable, fallback: String): String {
             return "No es posible continuar con productos incompatibles o sin asociar en la factura."
         }
         if (code == "EVIDENCE_DRIVE_FILE_REQUIRED" || raw.contains("EVIDENCE_DRIVE_FILE_REQUIRED", ignoreCase = true)) {
-            return "Falta el comprobante real en Google Drive para vincular la evidencia o documento."
+            return "Falta una fotografía válida en Google Drive para vincular esta evidencia."
+        }
+        if (code == "EVIDENCE_ROW_CONFLICT" || raw.contains("EVIDENCE_ROW_CONFLICT", ignoreCase = true)) {
+            return "Esta fotografía ya corresponde a otro movimiento registrado anteriormente."
         }
         if (code == "MULTI_DEVICE_SYNC_PENDING" || raw.contains("MULTI_DEVICE_SYNC_PENDING", ignoreCase = true)) {
-            return "Otro dispositivo activo aún tiene movimientos pendientes por sincronizar en esta factura."
+            return "No se puede cerrar todavía: otro dispositivo aún tiene mercancía pendiente de sincronizar en esta factura."
+        }
+        if (code == "DEVICE_SESSION_OWNERSHIP_CONFLICT" || raw.contains("DEVICE_SESSION_OWNERSHIP_CONFLICT", ignoreCase = true)) {
+            return "Este dispositivo está vinculado a la sesión de otro empleado. Cierra sesión e ingresa con tu cuenta."
+        }
+        if (code == "IMPORT_SESSION_CONFLICT" || raw.contains("IMPORT_SESSION_CONFLICT", ignoreCase = true)) {
+            return "Esta importación pertenece a otro archivo o configuración. Selecciona el archivo original para continuar o inicia una nueva."
         }
         if (supabaseError.isServerPaused) {
             return "El servicio estuvo en reposo unos segundos. Intenta nuevamente en un momento."
@@ -167,7 +176,7 @@ fun toUserFacingErrorMessage(error: Throwable, fallback: String): String {
             return "Tu sesión venció. Inicia sesión de nuevo para continuar."
         }
         if (supabaseError.isSchemaMissing) {
-            return "El servidor requiere actualizar su esquema de base de datos para completar esta operación de forma segura."
+            return "El servicio requiere una actualización de mantenimiento para completar esta operación de forma segura."
         }
         return sanitizeTechnicalErrorText(supabaseError.message, fallback)
     }

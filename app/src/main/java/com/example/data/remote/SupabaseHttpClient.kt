@@ -381,6 +381,11 @@ class SupabaseHttpClient private constructor(
                     supportsFullIdempotency = obj.optBoolean("supports_full_idempotency", false),
                     supportsCanonicalAssociations = obj.optBoolean("supports_canonical_associations", false),
                     supportsCatalogDeltaKeyset = obj.optBoolean("supports_catalog_delta_keyset", false),
+                    supportsChunkManifestImport = obj.optBoolean("supports_chunk_manifest_import", false),
+                    supportsCompactBatchResponse = obj.optBoolean("supports_compact_batch_response", false),
+                    supportsServerCompatibilityCheck = obj.optBoolean("supports_server_compatibility_check", false),
+                    supportsAdminUnrecoverableDevice = obj.optBoolean("supports_admin_unrecoverable_device", false),
+                    supportsStrictEvidenceCategory = obj.optBoolean("supports_strict_evidence_category", false),
                     checkedAtEpochMs = System.currentTimeMillis(),
                 )
                 _backendCapabilities.value = caps
@@ -398,7 +403,7 @@ class SupabaseHttpClient private constructor(
                     Result.failure(
                         SupabaseException(
                             httpStatus = e.httpStatus,
-                            message = "El servidor Supabase aún no tiene aplicadas las funciones obligatorias de auditoría (migración 202612250001). Aplícalas antes de continuar.",
+                            message = "El servidor requiere una actualización de mantenimiento antes de continuar.",
                             isSchemaMissing = true,
                             category = SupabaseErrorCategory.BACKEND_CAPABILITY_MISSING,
                             errorCode = "BACKEND_CAPABILITY_MISSING",
@@ -737,6 +742,7 @@ class SupabaseHttpClient private constructor(
                 "INCOMPATIBLE_ASSOCIATION_BLOCKED",
                 "EVIDENCE_DRIVE_FILE_REQUIRED",
                 "MULTI_DEVICE_SYNC_PENDING",
+                "DEVICE_SESSION_OWNERSHIP_CONFLICT",
                 "BACKEND_CAPABILITY_MISSING",
                 "DUPLICATE_INVOICE",
                 "IMPORT_SESSION_CONFLICT",
@@ -744,6 +750,7 @@ class SupabaseHttpClient private constructor(
                 "ZERO_CONFIRMATION_REQUIRED",
                 "TOMBSTONE_DELETED",
                 "EVIDENCE_PHOTO_REQUIRED",
+                "EVIDENCE_ROW_CONFLICT",
             ).firstOrNull { code ->
                 extractedMsg.contains(code, ignoreCase = true) || rawBody.contains(code, ignoreCase = true)
             }

@@ -823,7 +823,7 @@ fun AccountTeamScreen(
                             )
                             if (backendCapabilities != null && backendCapabilities?.isAudit20261225Ready == false) {
                                 Text(
-                                    text = "Compatibilidad servidor: falta aplicar la migración 202612250001 en Supabase.",
+                                    text = "Compatibilidad del servicio: el servidor requiere una actualización de mantenimiento.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = ext.statusIncident,
                                     modifier = Modifier.testTag("admin_backend_capability_warning"),

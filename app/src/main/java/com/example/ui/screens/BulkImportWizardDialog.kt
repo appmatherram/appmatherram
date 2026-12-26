@@ -60,6 +60,7 @@ fun BulkImportWizardDialog(
     isOnline: Boolean,
     onEvaluateMapping: (SpreadsheetParser.ColumnMapping) -> Unit,
     onConfirmImport: () -> Unit,
+    onResumeImport: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     if (state is BulkImportWizardState.Idle) return
@@ -394,19 +395,32 @@ fun BulkImportWizardDialog(
                     )
                 }
                 is BulkImportWizardState.Error -> {
-                    MatherramPrimaryButton(
-                        text = "Cerrar",
-                        onClick = onDismiss,
-                        accentStyle = true,
-                    )
+                    if (state.canResume) {
+                        MatherramPrimaryButton(
+                            text = "Continuar importación",
+                            enabled = isOnline,
+                            onClick = onResumeImport,
+                            accentStyle = true,
+                            modifier = Modifier.testTag("bulk_import_resume_button"),
+                        )
+                    } else {
+                        MatherramPrimaryButton(
+                            text = "Cerrar",
+                            onClick = onDismiss,
+                            accentStyle = true,
+                        )
+                    }
                 }
                 else -> Unit
             }
         },
         dismissButton = {
-            if (state is BulkImportWizardState.Mapping || state is BulkImportWizardState.Preview) {
+            if (state is BulkImportWizardState.Mapping ||
+                state is BulkImportWizardState.Preview ||
+                (state is BulkImportWizardState.Error && state.canResume)
+            ) {
                 MatherramSecondaryButton(
-                    text = "Cancelar",
+                    text = if (state is BulkImportWizardState.Error) "Cerrar" else "Cancelar",
                     onClick = onDismiss,
                 )
             }
