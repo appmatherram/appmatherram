@@ -3143,4 +3143,55 @@ test("MATHERRAM third independent audit fixes: chunk manifest import, compact ac
   assert.ok(deployDoc.includes("202612250002_third_audit_fixes.sql"));
 });
 
+test("Migration 202612260001 drops legacy fn_has_active_or_recent_folder_write overloads, fixes SQLSTATE 42725, and leaves zero duplicate overloads across migrations", () => {
+  const mig0022 = fs.readFileSync("supabase/migrations/202612260001_fix_folder_write_overload.sql", "utf8");
+  const auditSql = fs.readFileSync("supabase/tests/audit_verification.sql", "utf8");
+  const errKt = fs.readFileSync("app/src/main/java/com/example/security/FirestoreErrorHandler.kt", "utf8");
+  const deployDoc = fs.readFileSync("docs/DEPLOYMENT_AND_RECOVERY.md", "utf8");
+
+  assert.ok(mig0022.includes("DROP FUNCTION IF EXISTS public.fn_has_active_or_recent_folder_write(TEXT, TEXT, TEXT, TEXT, INT);"));
+  assert.ok(mig0022.includes("DROP FUNCTION IF EXISTS public.fn_has_active_or_recent_folder_write(TEXT, TEXT, TEXT, TEXT, INT, TEXT);"));
+  assert.ok(mig0022.includes("GRANT EXECUTE ON FUNCTION public.fn_has_active_or_recent_folder_write("));
+  assert.ok(mig0022.includes("NOTIFY pgrst, 'reload schema';"));
+
+  const migrationFiles = fs.readdirSync("supabase/migrations").filter((f) => f.endsWith(".sql")).sort();
+  const active = new Map();
+  for (const fname of migrationFiles) {
+    const txt = fs.readFileSync(`supabase/migrations/${fname}`, "utf8");
+    const events = [];
+    for (const m of txt.matchAll(/DROP\s+FUNCTION\s+(?:IF\s+EXISTS\s+)?public\.([a-zA-Z0-9_]+)\s*\(([^)]*)\)/gi)) {
+      const name = m[1].toLowerCase();
+      const types = m[2].split(",").map((p) => p.trim().replace(/\s+/g, " ").toUpperCase()).filter(Boolean);
+      events.push({ pos: m.index, kind: "DROP", name, key: JSON.stringify(types), fname });
+    }
+    for (const m of txt.matchAll(/CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+public\.([a-zA-Z0-9_]+)\s*\(([^)]*)\)/gi)) {
+      const name = m[1].toLowerCase();
+      const rawParams = m[2].split(",").map((p) => p.trim()).filter(Boolean);
+      const types = rawParams.map((p) => {
+        const noDef = p.split(/\s+DEFAULT\s+|\s*:?=\s*/i)[0].trim();
+        const toks = noDef.split(/\s+/);
+        return (toks[toks.length - 1] ?? "").toUpperCase();
+      });
+      events.push({ pos: m.index, kind: "CREATE", name, key: JSON.stringify(types), fname });
+    }
+    events.sort((a, b) => a.pos - b.pos);
+    for (const ev of events) {
+      if (ev.kind === "DROP") {
+        active.get(ev.name)?.delete(ev.key);
+      } else {
+        if (!active.has(ev.name)) active.set(ev.name, new Map());
+        active.get(ev.name).set(ev.key, ev.fname);
+      }
+    }
+  }
+  const duplicates = [...active.entries()].filter(([, map]) => map.size > 1);
+  assert.equal(duplicates.length, 0, `Unexpected duplicate overloads: ${duplicates.map(([n]) => n).join(", ")}`);
+
+  assert.ok(auditSql.includes("HAVING COUNT(*) > 1"));
+  assert.ok(auditSql.includes("fn_classify_empty_drive_folders("));
+  assert.ok(errKt.includes('"is not unique"') && errKt.includes('"42725"'));
+  assert.ok(deployDoc.includes("202612260001_fix_folder_write_overload.sql"));
+});
+
+
 

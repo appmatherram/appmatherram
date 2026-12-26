@@ -251,6 +251,10 @@ fun sanitizeTechnicalErrorText(rawMessage: String?, fallback: String): String {
         "sqlite",
         "exception:",
         "error del servidor (5",
+        "is not unique",
+        "public.fn_",
+        "function public.",
+        "42725",
     ).any { lower.contains(it) }
 
     if (containsTechnicalLeaks) {

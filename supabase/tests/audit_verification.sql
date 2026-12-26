@@ -1,7 +1,7 @@
 -- =============================================================================
 -- MATHERRAM — Reproducible SQL Verification Suite (Isolated / Transactional)
 -- Run ONLY on a local or staging PostgreSQL/Supabase instance where migrations
--- 202612190001 .. 202612250002 have been applied.
+-- 202612190001 .. 202612260001 have been applied.
 -- Wrapped in BEGIN ... ROLLBACK so zero synthetic rows persist and the
 -- production catalog (~16,074 public.products) is strictly untouched.
 -- Usage:
@@ -52,6 +52,20 @@ BEGIN
     ) INTO v_upsert_17_ok;
     IF NOT v_upsert_17_ok THEN
         RAISE EXCEPTION 'SCHEMA ASSERTION FAILED: fn_upsert_products_batch_v2 must have 17 parameters';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        LEFT JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e'
+        WHERE n.nspname = 'public'
+          AND p.prokind IN ('f', 'p')
+          AND d.objid IS NULL
+        GROUP BY p.proname
+        HAVING COUNT(*) > 1
+    ) THEN
+        RAISE EXCEPTION 'SCHEMA ASSERTION FAILED: duplicate function overload(s) detected in public schema';
     END IF;
 
     IF NOT EXISTS (
@@ -810,6 +824,43 @@ BEGIN
     IF COALESCE((v_cleanup_check->>'blocked')::boolean, TRUE) THEN
         RAISE EXCEPTION 'DRIVE PARENT CLEANUP ASSERTION FAILED: emptied hierarchy folder unexpectedly blocked: %', v_cleanup_check;
     END IF;
+
+    -- 6-arg overload regression check: fn_classify_empty_drive_folders calls 6-arg (text, text, text, unknown, int, unknown)
+    PERFORM public.fn_has_active_or_recent_folder_write(
+        v_main_org_id,
+        'fold_parent_6arg',
+        'MATHERRAM/Evidencias/2026/Diciembre',
+        NULL,
+        120,
+        NULL
+    );
+
+    -- Verify fn_classify_empty_drive_folders succeeds unambiguously under service_role for active ADMIN
+    PERFORM set_config('request.jwt.claim.role', 'service_role', TRUE);
+    v_cleanup_check := public.fn_classify_empty_drive_folders(
+        v_main_org_id,
+        jsonb_build_array(
+            jsonb_build_object(
+                'drive_folder_id', 'fold_prev_1',
+                'folder_path', 'MATHERRAM/Evidencias/2026/Diciembre',
+                'folder_name', 'Diciembre',
+                'parent_drive_id', 'fold_prev_parent',
+                'depth', 3,
+                'shared', FALSE,
+                'owned_by_me', TRUE,
+                'matherram_folder_verified', TRUE,
+                'app_properties', jsonb_build_object('app', 'MATHERRAM', 'organization_id', v_main_org_id)
+            )
+        ),
+        v_admin_id,
+        TRUE,
+        FALSE,
+        'Verificación preview sin ambigüedad'
+    );
+    IF (v_cleanup_check->>'empty_folders_found')::int <> 1 THEN
+        RAISE EXCEPTION 'ADMIN PREVIEW EMPTY FOLDERS ASSERTION FAILED: %', v_cleanup_check;
+    END IF;
+    PERFORM set_config('request.jwt.claim.role', 'authenticated', TRUE);
 
     -- Protected root folder must NEVER be marked deletable
     v_protected_check := public.fn_is_protected_matherram_folder_path('MATHERRAM/Evidencias');

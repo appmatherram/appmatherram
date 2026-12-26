@@ -48,6 +48,8 @@ No editar ni re-ejecutar migraciones previas (`202612190001` a `202612220004`). 
    - Validador determinístico en servidor `fn_evaluate_product_compatibility_sql` aplicado en `fn_create_invoice_with_items`, `fn_update_invoice_item_association` y `fn_approve_pending_invoice`.
    - Parámetro `p_emptied_in_current_run` en `fn_has_active_or_recent_folder_write`, `fn_reverify_drive_folder_before_delete` y `fn_confirm_drive_folder_lock_for_delete` para evitar falsos `MANUAL_REVIEW` al vaciar subcarpetas en la misma ejecución de limpieza.
    - Capacidades del backend actualizadas (`schema_version = '202612250002'`) y recarga de esquema PostgREST (`NOTIFY pgrst, 'reload schema'`).
+9. `supabase/migrations/202612260001_fix_folder_write_overload.sql`
+   - Elimina las sobrecargas heredadas de 5 y 6 parámetros de `public.fn_has_active_or_recent_folder_write` para evitar el error `42725` (`is not unique`) al ejecutar *Revisar carpetas vacías* (`fn_classify_empty_drive_folders`) u otros llamadores de 6 argumentos.
 
 > Nota sobre duplicados históricos: Si `invoice_duplicate_audit_notes` registra conflictos preexistentes durante `202612230003`, revisa manualmente esas facturas antes de habilitar el índice único correspondiente; la protección concurrente sigue operando mediante `pg_advisory_xact_lock` en `fn_create_invoice_with_items` y `fn_attach_invoice_document`.
 
@@ -75,10 +77,10 @@ Nunca incluir `SUPABASE_SERVICE_ROLE_KEY` ni credenciales OAuth de Google Drive 
 ## 4. Orden recomendado de despliegue (requiere autorización del Administrador)
 
 1. Generar un respaldo preventivo en producción con `backup-export` antes de aplicar cambios.
-2. Verificar en `supabase_migrations.schema_migrations` qué migraciones faltan y probar la secuencia completa (`202612220003`..`202612250002`) en un proyecto/rama de pruebas aislado (`supabase db reset` o instancia staging).
+2. Verificar en `supabase_migrations.schema_migrations` qué migraciones faltan y probar la secuencia completa (`202612220003`..`202612260001`) en un proyecto/rama de pruebas aislado (`supabase db reset` o instancia staging).
 3. Ejecutar verificación SQL transaccional (`supabase/tests/audit_verification.sql`, envuelta en `BEGIN; ... ROLLBACK;`) y verificación HTTP/RLS (`scripts/verify_backend.mjs`) contra la instancia aislada usando distintos roles (`anon`, pendiente, suspendido, `EMPLOYEE`, `SUPERVISOR`, `ADMIN`, otra organización).
-4. Con autorización del administrador, aplicar las **10 migraciones pendientes en orden secuencial exacto** al proyecto Supabase productivo:
-   `202612220003` -> `202612220004` -> `202612230001` -> `202612230002` -> `202612230003` -> `202612230004` -> `202612230005` -> `202612240001` -> `202612250001` -> `202612250002`
+4. Con autorización del administrador, aplicar las **11 migraciones pendientes en orden secuencial exacto** al proyecto Supabase productivo:
+   `202612220003` -> `202612220004` -> `202612230001` -> `202612230002` -> `202612230003` -> `202612230004` -> `202612230005` -> `202612240001` -> `202612250001` -> `202612250002` -> `202612260001`
 5. Desplegar las Edge Functions en este orden:
    - `supabase functions deploy drive-proxy`
    - `supabase functions deploy admin-users`
