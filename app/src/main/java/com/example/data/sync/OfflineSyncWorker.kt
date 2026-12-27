@@ -74,7 +74,7 @@ class OfflineSyncWorker(
             deviceSessionId: String,
         ): Result {
             val driveClient = GoogleDriveEdgeClient(httpClient)
-            val initialOps = cache.getAllPendingSyncOpsForUser(ownerUid, MATHERRAM_ORG_ID)
+            val initialOps = cache.getAllPendingSyncOpsForOwner(ownerUid)
             reportUserSyncStatus(httpClient, cache, ownerUid, deviceSessionId, initialOps)
             if (initialOps.isEmpty()) {
                 return Result.success()
@@ -88,7 +88,7 @@ class OfflineSyncWorker(
             while (pass < MAX_WORKER_PASSES && !stopWorkerForAuthOrPause) {
                 pass++
                 val nowMs = System.currentTimeMillis()
-                val pendingBatch = cache.getAllPendingSyncOpsForUser(ownerUid, MATHERRAM_ORG_ID)
+                val pendingBatch = cache.getAllPendingSyncOpsForOwner(ownerUid)
                     .filter { it.operationId !in executedOrTerminalIds }
                 if (pendingBatch.isEmpty()) break
 
@@ -277,7 +277,7 @@ class OfflineSyncWorker(
                                             lastError = firstErr ?: "$totalPending elemento(s) pendientes por limpiar en Google Drive",
                                             nextRetryAtMs = System.currentTimeMillis() + computeBackoffMs(0),
                                             ownerUid = ownerUid,
-                                            organizationId = MATHERRAM_ORG_ID,
+                                            organizationId = op.organizationId.ifBlank { MATHERRAM_ORG_ID },
                                         ),
                                     )
                                     shouldRetry = true
@@ -311,7 +311,7 @@ class OfflineSyncWorker(
                                             lastError = firstErr ?: "$totalPending elemento(s) pendientes por limpiar en Google Drive",
                                             nextRetryAtMs = System.currentTimeMillis() + computeBackoffMs(0),
                                             ownerUid = ownerUid,
-                                            organizationId = MATHERRAM_ORG_ID,
+                                            organizationId = op.organizationId.ifBlank { MATHERRAM_ORG_ID },
                                         ),
                                     )
                                     shouldRetry = true
@@ -513,7 +513,7 @@ class OfflineSyncWorker(
                 if (!madeProgress) break
             }
 
-            val finalRemaining = cache.getAllPendingSyncOpsForUser(ownerUid, MATHERRAM_ORG_ID)
+            val finalRemaining = cache.getAllPendingSyncOpsForOwner(ownerUid)
             reportUserSyncStatus(httpClient, cache, ownerUid, deviceSessionId, finalRemaining)
 
             return if (shouldRetry) Result.retry() else Result.success()
@@ -528,7 +528,7 @@ class OfflineSyncWorker(
         ) {
             runCatching {
                 val activeRemaining = userOps.filter { it.status != SyncOpStatus.CONFLICT && it.failureReasonCode.isNullOrBlank() }
-                val conflictsRemaining = cache.getConflictSyncOps(ownerUid, MATHERRAM_ORG_ID)
+                val conflictsRemaining = cache.getConflictSyncOps(ownerUid, null)
                 httpClient.reportDeviceSyncStatus(
                     sessionId = deviceSessionId,
                     pendingOpsCount = activeRemaining.size,

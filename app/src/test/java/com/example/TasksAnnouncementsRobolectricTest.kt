@@ -195,7 +195,7 @@ class TasksAnnouncementsRobolectricTest {
         )
         seedTasksAndAnnouncements(cache)
 
-        // Encola inicio offline de tsa_emp1 y lectura offline de ann_unread_1
+        // Encola inicio offline de tsa_emp1 y lectura offline de ann_unread_1 con propietario explícito
         cache.enqueuePendingSyncOp(
             PendingSyncOp(
                 operationId = "op_start_1",
@@ -204,6 +204,8 @@ class TasksAnnouncementsRobolectricTest {
                 opType = SyncOpType.TASK_START,
                 payloadJson = JSONObject().put("comment", "Iniciando conteo").toString(),
                 status = SyncOpStatus.PENDING,
+                ownerUid = emp1.uid,
+                organizationId = MATHERRAM_ORG_ID,
             ),
         )
         cache.enqueuePendingSyncOp(
@@ -214,17 +216,19 @@ class TasksAnnouncementsRobolectricTest {
                 opType = SyncOpType.ANNOUNCEMENT_READ,
                 payloadJson = JSONObject().put("confirm", true).toString(),
                 status = SyncOpStatus.PENDING,
+                ownerUid = emp1.uid,
+                organizationId = MATHERRAM_ORG_ID,
             ),
         )
 
-        val tasks = cache.getCachedTasks(MATHERRAM_ORG_ID)
+        val tasks = cache.getCachedTasks(MATHERRAM_ORG_ID, userId = emp1.uid)
         assertEquals(1, tasks.size)
         val emp1Asg = tasks.first().assignmentForUser(emp1.uid)!!
         assertEquals(TaskAssignmentStatus.IN_PROGRESS, emp1Asg.status)
         assertEquals("Iniciando conteo", emp1Asg.employeeComment)
         assertEquals("PENDING", emp1Asg.localSyncBadge.name)
 
-        val anns = cache.getCachedAnnouncements(MATHERRAM_ORG_ID)
+        val anns = cache.getCachedAnnouncements(MATHERRAM_ORG_ID, userId = emp1.uid)
         assertEquals(2, anns.size)
         val unreadAnn = anns.first { it.id == "ann_unread_1" }
         assertTrue(unreadAnn.isReadByCurrentUser)

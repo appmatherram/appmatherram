@@ -340,6 +340,7 @@ class GoogleDriveEdgeClient(
         val cleanScope = if (scope.equals("FULL", ignoreCase = true)) "FULL" else "OPERATIONAL"
         val payload = JSONObject().apply {
             put("scope", cleanScope)
+            put("backupScope", cleanScope)
             put("verify", verifyRoundtrip)
         }.toString()
         val raw = httpClient.callEdgeFunctionRaw(
@@ -348,7 +349,7 @@ class GoogleDriveEdgeClient(
             body = payload.toRequestBody(JSON_MEDIA),
         ).decodeToString()
         val json = JSONObject(raw)
-        val countsObj = json.optJSONObject("tableCounts")
+        val countsObj = json.optJSONObject("tableCounts") ?: json.optJSONObject("rowCounts")
         val countsMap = buildMap<String, Int> {
             countsObj?.keys()?.forEach { key ->
                 put(key, countsObj.optInt(key, 0))

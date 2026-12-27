@@ -73,6 +73,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.catch
@@ -163,7 +164,7 @@ class ReceptionRepository(
     internal fun <T> observeViaRealtimeAndPoll(
         tables: Set<String>,
         invoiceId: String? = null,
-        @Suppress("UNUSED_PARAMETER") pollIntervalMs: Long = 20_000L,
+        pollIntervalMs: Long = 20_000L,
         fetcher: suspend () -> T,
     ): Flow<T> = flow {
         requireUserId()
@@ -179,9 +180,32 @@ class ReceptionRepository(
                     }
                 }
             }
+            realtimeClient?.resyncSignals?.let { resyncs ->
+                launch {
+                    resyncs.collect { targetId ->
+                        if (targetId == "*" || invoiceId == null || targetId == invoiceId) {
+                            triggerChannel.trySend(Unit)
+                        }
+                    }
+                }
+            }
             launch {
                 localMutationSignal.collect { tbl ->
                     if (tbl == "*" || tbl in tables) {
+                        triggerChannel.trySend(Unit)
+                    }
+                }
+            }
+            if (pollIntervalMs > 0L) {
+                launch {
+                    while (isActive) {
+                        val activeWsCount = realtimeClient?.activeConnectionCount?.value ?: 0
+                        val waitMs = if (invoiceId != null && activeWsCount > 0) {
+                            maxOf(pollIntervalMs, 45_000L)
+                        } else {
+                            pollIntervalMs.coerceAtLeast(5_000L)
+                        }
+                        delay(waitMs)
                         triggerChannel.trySend(Unit)
                     }
                 }

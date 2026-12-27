@@ -1652,6 +1652,20 @@ class CatalogLocalCache(
         return list
     }
 
+    fun getAllPendingSyncOpsForOwner(ownerUid: String): List<PendingSyncOp> {
+        if (ownerUid.isBlank()) return emptyList()
+        val list = mutableListOf<PendingSyncOp>()
+        readableDatabase.rawQuery(
+            "SELECT * FROM pending_sync_ops WHERE owner_uid = ? ORDER BY created_at_ms ASC",
+            arrayOf(ownerUid.trim()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(c.toPendingSyncOp())
+            }
+        }
+        return list
+    }
+
     fun getPermanentFailedSyncOps(
         ownerUid: String? = activeOwnerUidScope,
         organizationId: String? = if (ownerUid != null) activeOrgIdScope else null,
@@ -2255,7 +2269,7 @@ class CatalogLocalCache(
         val scopedOps = if (!userId.isNullOrBlank()) {
             getAllPendingSyncOpsForUser(userId, organizationId)
         } else {
-            getPendingSyncOps(limit = 100)
+            emptyList()
         }
         val pendingOps = scopedOps.filter { it.opType.isTaskOrAnnouncementOp }
         if (pendingOps.isEmpty()) return rawItems
@@ -2401,7 +2415,7 @@ class CatalogLocalCache(
         val scopedOps = if (!userId.isNullOrBlank()) {
             getAllPendingSyncOpsForUser(userId, organizationId)
         } else {
-            getPendingSyncOps(limit = 100)
+            emptyList()
         }
         val pendingReads = scopedOps
             .filter { it.opType == SyncOpType.ANNOUNCEMENT_READ }
@@ -2562,7 +2576,7 @@ class CatalogLocalCache(
                 SyncOpType.TASK_SUBMIT.name,
             ),
         )
-        pathsToClean.forEach { path -> runCatching { File(path).delete() } }
+        pathsToClean.forEach { path -> deleteLocalFileIfUnreferenced(db, path) }
         refreshPendingSyncFlows()
     }
 

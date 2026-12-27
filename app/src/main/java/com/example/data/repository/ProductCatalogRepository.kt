@@ -217,6 +217,9 @@ class ProductCatalogRepository(
             val canonicalContent = buildString {
                 append(workbook.fileName).append('|')
                 append(workbook.format.name).append('|')
+                if (workbook.rawFileSha256.isNotBlank()) {
+                    append(workbook.rawFileSha256).append('|')
+                }
                 append(sheetName.orEmpty()).append('|')
                 append(summary.rowsProcessed).append('|')
                 append(summary.validProducts)
@@ -709,14 +712,23 @@ class ProductCatalogRepository(
                 withContext(Dispatchers.IO) { cache.getLastSyncMs("supplierParsingRules") == 0L }
             val aux = if (needAux) syncSmallAuxiliaryTablesSupabase(cache) else Triple(0, 0, 0)
 
-            val effectiveVersion = currentVersion.coerceAtLeast(if (totalProducts > 0) 1L else 0L)
+            val fetchedVersion = currentVersion.coerceAtLeast(if (totalProducts > 0) 1L else 0L)
+            val effectiveVersion = if (!forceFull && localCount > 0 && fetchedVersion < localState.manifestVersion) {
+                localState.manifestVersion
+            } else {
+                fetchedVersion
+            }
             withContext(Dispatchers.IO) {
                 cache.finalizeChunkedManifestSync(
                     manifestVersion = effectiveVersion,
                     manifestHash = "supabase_v$effectiveVersion",
-                    totalProducts = totalProducts,
-                    supplierDataVersion = supplierDataVer,
-                    barcodeMappingsVersion = barcodeMappingsVer,
+                    totalProducts = if (!forceFull && localCount > 0 && fetchedVersion < localState.manifestVersion) {
+                        maxOf(totalProducts, localCount)
+                    } else {
+                        totalProducts
+                    },
+                    supplierDataVersion = maxOf(supplierDataVer, if (!forceFull) localState.supplierDataVersion else 0L),
+                    barcodeMappingsVersion = maxOf(barcodeMappingsVer, if (!forceFull) localState.barcodeMappingsVersion else 0L),
                     obsoleteChunkIds = emptyList(),
                     activeChunkIds = emptySet(),
                     syncedAtMs = System.currentTimeMillis(),
@@ -2180,7 +2192,7 @@ class ProductCatalogRepository(
             val sheetName = workbook.sheets.getOrNull(mapping.sheetIndex)?.name?.take(80)?.ifBlank { null }
             val fileSha256 = computeImportFileSha256(workbook, sheetName, summary, actionRows)
             val importFingerprint = fileSha256.take(16)
-            val importSessionId = "imp_$importFingerprint"
+            val deterministicSessionId = "imp_$importFingerprint"
 
             val chunks = if (actionRows.isEmpty()) {
                 listOf(emptyList())
@@ -2201,10 +2213,16 @@ class ProductCatalogRepository(
                 featureName = "Importación transaccional por bloques de catálogo",
             )
 
-            // Revisa sesión previa en servidor y checkpoint local para reanudar exactamente desde los bloques faltantes.
+            // Revisa sesión previa en servidor y checkpoint local para reanudar exactamente desde los bloques faltantes,
+            // o abrir nueva sesión si la anterior ya estaba COMPLETED y el usuario re-importa intencionalmente.
             val localCheckpoint = withContext(Dispatchers.IO) {
                 localCache?.loadSyncCheckpoint(BULK_IMPORT_CHECKPOINT_KEY)?.let { parseBulkImportCheckpoint(it) }
             }
+            val matchingCheckpoint = localCheckpoint?.takeIf {
+                it.fileSha256 == fileSha256 && it.totalChunks == totalChunks
+            }
+            var importSessionId = matchingCheckpoint?.importSessionId ?: deterministicSessionId
+
             val remoteSessionRaw = runCatching {
                 http.rpc(
                     "fn_get_import_session_status",
@@ -2212,7 +2230,16 @@ class ProductCatalogRepository(
                     suppressMissingSchemaErrorLog = true,
                 )
             }.getOrNull()
-            val remoteSessionObj = remoteSessionRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
+            var remoteSessionObj = remoteSessionRaw?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+            if (remoteSessionObj != null &&
+                remoteSessionObj.optBoolean("found", false) &&
+                remoteSessionObj.optString("import_status", "") == "COMPLETED" &&
+                matchingCheckpoint == null
+            ) {
+                importSessionId = "imp_${importFingerprint.take(10)}_${UUID.randomUUID().toString().replace("-", "").take(6)}"
+                remoteSessionObj = null
+            }
 
             val committedChunkSet = linkedSetOf<Int>()
             var accumInserted = 0L
@@ -2246,14 +2273,10 @@ class ProductCatalogRepository(
                 accumInserted = remoteSessionObj.optLong("inserted_count", 0L)
                 accumUpdated = remoteSessionObj.optLong("updated_count", 0L)
                 serverAlreadyCompleted = remoteSessionObj.optString("import_status", "") == "COMPLETED"
-            } else if (localCheckpoint != null &&
-                localCheckpoint.importSessionId == importSessionId &&
-                localCheckpoint.fileSha256 == fileSha256 &&
-                localCheckpoint.totalChunks == totalChunks
-            ) {
-                committedChunkSet.addAll(localCheckpoint.committedChunkIndices.filter { it in 0 until totalChunks })
-                accumInserted = localCheckpoint.insertedCount
-                accumUpdated = localCheckpoint.updatedCount
+            } else if (matchingCheckpoint != null) {
+                committedChunkSet.addAll(matchingCheckpoint.committedChunkIndices.filter { it in 0 until totalChunks })
+                accumInserted = matchingCheckpoint.insertedCount
+                accumUpdated = matchingCheckpoint.updatedCount
             }
 
             var processedCount = committedChunkSet.sumOf { idx -> chunks.getOrNull(idx)?.size ?: 0 }

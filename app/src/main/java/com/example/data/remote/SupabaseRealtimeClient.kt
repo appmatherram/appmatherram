@@ -49,8 +49,10 @@ class SupabaseRealtimeClient(
 
     private var webSocket: WebSocket? = null
     private var heartbeatJob: Job? = null
+    private var joinTimeoutJob: Job? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
+    private var lastSocketAccessToken: String? = null
 
     @Volatile
     private var desiredInvoiceId: String? = null
@@ -82,9 +84,12 @@ class SupabaseRealtimeClient(
                     closeSocketLocked(reason = "app_backgrounded")
                 }
             }
-        } else if (!target.isNullOrBlank()) {
-            reconnectAttempt = 0
-            connectInternal(target)
+        } else {
+            _resyncSignals.tryEmit(target ?: "*")
+            if (!target.isNullOrBlank()) {
+                reconnectAttempt = 0
+                connectInternal(target)
+            }
         }
     }
 
@@ -127,6 +132,7 @@ class SupabaseRealtimeClient(
                     object : WebSocketListener() {
                         override fun onOpen(ws: WebSocket, response: Response) {
                             _activeConnectionCount.value = 1
+                            lastSocketAccessToken = token
                             val postgresChanges = JSONArray().apply {
                                 listOf(
                                     "invoices" to "id=eq.$invoiceId",
@@ -163,7 +169,15 @@ class SupabaseRealtimeClient(
                                 put("ref", ref)
                             }
                             ws.send(joinFrame.toString())
-                            startHeartbeat(ws, invoiceId)
+                            joinTimeoutJob?.cancel()
+                            joinTimeoutJob = scope.launch {
+                                delay(10_000L)
+                                if (!subscriptionConfirmed && webSocket === ws && desiredInvoiceId == invoiceId && appInForeground) {
+                                    Log.w(TAG, "Realtime join reply timed out for $invoiceId, reconnecting")
+                                    handleUnexpectedDisconnect(ws, invoiceId)
+                                }
+                            }
+                            startHeartbeat(ws, invoiceId, topic)
                         }
 
                         override fun onMessage(ws: WebSocket, text: String) {
@@ -175,6 +189,8 @@ class SupabaseRealtimeClient(
                                     "phx_reply" -> {
                                         val status = frame.optJSONObject("payload")?.optString("status", "")
                                         if (ref.isNotBlank() && ref == joinRef) {
+                                            joinTimeoutJob?.cancel()
+                                            joinTimeoutJob = null
                                             if (status == "ok") {
                                                 subscriptionConfirmed = true
                                                 reconnectAttempt = 0
@@ -228,8 +244,11 @@ class SupabaseRealtimeClient(
                 if (webSocket === ws) {
                     webSocket = null
                     activeInvoiceId = null
+                    lastSocketAccessToken = null
                     subscriptionConfirmed = false
                     _activeConnectionCount.value = 0
+                    joinTimeoutJob?.cancel()
+                    joinTimeoutJob = null
                     heartbeatJob?.cancel()
                     heartbeatJob = null
                     if (desiredInvoiceId == invoiceId && appInForeground) {
@@ -254,11 +273,26 @@ class SupabaseRealtimeClient(
         }
     }
 
-    private fun startHeartbeat(ws: WebSocket, invoiceId: String) {
+    private fun startHeartbeat(ws: WebSocket, invoiceId: String, topic: String) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive) {
                 delay(25_000L)
+                val freshToken = runCatching { httpClient.requireValidAccessToken() }.getOrNull()
+                if (!freshToken.isNullOrBlank() && freshToken != lastSocketAccessToken) {
+                    val authFrame = JSONObject().apply {
+                        put("topic", topic)
+                        put("event", "access_token")
+                        put("payload", JSONObject().put("access_token", freshToken))
+                        put("ref", refCounter.getAndIncrement().toString())
+                    }
+                    if (runCatching { ws.send(authFrame.toString()) }.getOrDefault(false)) {
+                        lastSocketAccessToken = freshToken
+                    } else {
+                        handleUnexpectedDisconnect(ws, invoiceId)
+                        break
+                    }
+                }
                 val hb = JSONObject().apply {
                     put("topic", "phoenix")
                     put("event", "heartbeat")
@@ -277,7 +311,10 @@ class SupabaseRealtimeClient(
     private fun closeSocketLocked(reason: String = "screen_left") {
         activeInvoiceId = null
         joinRef = null
+        lastSocketAccessToken = null
         subscriptionConfirmed = false
+        joinTimeoutJob?.cancel()
+        joinTimeoutJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
         webSocket?.close(1000, reason)

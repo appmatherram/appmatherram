@@ -2253,6 +2253,7 @@ class ReceptionOperationsRepository(
                     ),
                 )
             }
+            val uid = core.requireUserId()
             val res = GoogleDriveEdgeClient(core.supabaseHttp())
                 .retryDriveDeletions(force = force)
                 .getOrThrow()
@@ -2260,6 +2261,7 @@ class ReceptionOperationsRepository(
                 res.pendingFolderCount == 0 && res.folderErrors.isEmpty()
             ) {
                 effectiveLocalCache()?.markPendingSyncSuccess("retry_drive_deletions")
+                effectiveLocalCache()?.markPendingSyncSuccess("retry_drive_deletions_$uid")
             }
             Result.success(res)
         } catch (e: CancellationException) {

@@ -167,7 +167,7 @@ Deno.serve(async (req: Request) => {
     let requestedScopeRaw = "";
     try {
       const body = (await req.json()) as Record<string, unknown>;
-      requestedScopeRaw = String(body?.backupScope ?? body?.backup_scope ?? "").trim().toUpperCase();
+      requestedScopeRaw = String(body?.backupScope ?? body?.backup_scope ?? body?.scope ?? "").trim().toUpperCase();
     } catch {
       requestedScopeRaw = "";
     }
@@ -450,7 +450,9 @@ Deno.serve(async (req: Request) => {
       uncompressedByteSize,
       sha256: digestHex,
       byteSize: uploaded.byteSize,
+      compressedBytes: uploaded.byteSize,
       rowCounts,
+      tableCounts: rowCounts,
     }, 201);
   } catch (err) {
     const rawMessage = err instanceof Error ? err.message : "Error generando respaldo.";

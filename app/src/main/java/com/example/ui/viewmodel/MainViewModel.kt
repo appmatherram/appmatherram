@@ -1062,10 +1062,15 @@ class MainViewModel(
                         val manualPart = if (res.manualReviewCount > 0) {
                             " · ${res.manualReviewCount} requieren revisión"
                         } else ""
-                        val msg = if (res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty()) {
-                            "Eliminados: ${res.driveFilesDeleted} archivo(s) · Pendientes: ${res.pendingQueueCount}$manualPart."
-                        } else {
-                            "Limpieza completada · ${res.driveFilesDeleted} archivo(s) eliminado(s)$manualPart."
+                        val msg = when {
+                            res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty() ->
+                                "Eliminados: ${res.driveFilesDeleted} archivo(s) · Pendientes: ${res.pendingQueueCount}$manualPart."
+                            res.driveFilesDeleted == 0 && res.manualReviewCount > 0 ->
+                                "No se eliminaron archivos · ${res.manualReviewCount} requieren revisión administrativa."
+                            res.driveFilesDeleted == 0 ->
+                                "No se encontraron archivos sin factura para eliminar."
+                            else ->
+                                "Limpieza completada · ${res.driveFilesDeleted} archivo(s) eliminado(s)$manualPart."
                         }
                         showMessage(msg)
                         refreshPendingServerDriveDeletions()
@@ -1159,10 +1164,16 @@ class MainViewModel(
                         val manualPart = if (res.manualReviewCount > 0) {
                             " · ${res.manualReviewCount} requieren revisión"
                         } else ""
-                        val pendingPart = if (res.pendingFolderCount > 0) {
-                            " · ${res.pendingFolderCount} pendiente(s)"
-                        } else ""
-                        val msg = "Limpieza completada · ${res.foldersDeleted} carpeta(s) eliminada(s)$pendingPart$manualPart."
+                        val msg = when {
+                            res.pendingFolderCount > 0 || res.folderErrors.isNotEmpty() ->
+                                "Eliminadas: ${res.foldersDeleted} carpeta(s) · Pendientes: ${res.pendingFolderCount}$manualPart."
+                            res.foldersDeleted == 0 && res.manualReviewCount > 0 ->
+                                "No se eliminaron carpetas · ${res.manualReviewCount} requieren revisión administrativa."
+                            res.foldersDeleted == 0 ->
+                                "No se encontraron carpetas vacías para eliminar."
+                            else ->
+                                "Limpieza completada · ${res.foldersDeleted} carpeta(s) eliminada(s)$manualPart."
+                        }
                         showMessage(msg)
                         refreshPendingServerDriveDeletions()
                         loadSystemHealthMetrics(force = true)

@@ -2362,7 +2362,7 @@ BEGIN
           OR EXISTS (
               SELECT 1 FROM public.reception_participants rp
               WHERE rp.invoice_id = i.id
-                AND LOWER(COALESCE(rp.user_name, '')) LIKE ('%' || v_search || '%')
+                AND LOWER(COALESCE(rp.display_name, '')) LIKE ('%' || v_search || '%')
           )
       );
 
@@ -2389,7 +2389,7 @@ BEGIN
               OR EXISTS (
                   SELECT 1 FROM public.reception_participants rp
                   WHERE rp.invoice_id = i.id
-                    AND LOWER(COALESCE(rp.user_name, '')) LIKE ('%' || v_search || '%')
+                    AND LOWER(COALESCE(rp.display_name, '')) LIKE ('%' || v_search || '%')
               )
           )
         ORDER BY i.created_at DESC, i.id DESC

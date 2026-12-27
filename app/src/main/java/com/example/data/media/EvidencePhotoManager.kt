@@ -83,6 +83,7 @@ object EvidencePhotoManager {
         val storagePath: String,
         val thumbnailStoragePath: String? = null,
         val driveFileId: String? = null,
+        val googleDriveFileId: String? = null,
         val sha256Hex: String? = null,
         val deduplicated: Boolean = false,
     )
@@ -342,11 +343,12 @@ object EvidencePhotoManager {
         taskAssignmentId: String,
         taskLabel: String,
         result: CompressedEvidenceResult,
+        httpClientOverride: SupabaseHttpClient? = null,
     ): Result<UploadedEvidencePaths> = withContext(Dispatchers.IO) {
         try {
             val rawBytes = result.compressedFile.readBytes()
             val sha = result.sha256Hex.ifBlank { computeSha256Hex(rawBytes) }
-            val httpClient = SupabaseHttpClient.getInstance(context)
+            val httpClient = httpClientOverride ?: SupabaseHttpClient.getInstance(context)
             val driveClient = GoogleDriveEdgeClient(httpClient)
             val uploadRes = driveClient.uploadPrivateFile(
                 bytes = rawBytes,
@@ -372,6 +374,7 @@ object EvidencePhotoManager {
                     storagePath = uploadRes.storagePath,
                     thumbnailStoragePath = null,
                     driveFileId = uploadRes.fileId,
+                    googleDriveFileId = uploadRes.driveFileId,
                     sha256Hex = uploadRes.sha256.ifBlank { sha },
                     deduplicated = uploadRes.deduplicated,
                 ),
@@ -418,6 +421,7 @@ object EvidencePhotoManager {
                         storagePath = uploadRes.storagePath,
                         thumbnailStoragePath = null,
                         driveFileId = uploadRes.fileId,
+                        googleDriveFileId = uploadRes.driveFileId,
                         sha256Hex = uploadRes.sha256.ifBlank { sha },
                         deduplicated = uploadRes.deduplicated,
                     ),

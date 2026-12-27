@@ -88,8 +88,8 @@ class TasksAnnouncementsRepository(
 
     suspend fun loadLocalSnapshot(account: UserAccount) = withContext(Dispatchers.IO) {
         val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
-        val cachedTasks = localCache.getCachedTasks(orgId)
-        val cachedAnn = localCache.getCachedAnnouncements(orgId)
+        val cachedTasks = localCache.getCachedTasks(orgId, userId = account.uid)
+        val cachedAnn = localCache.getCachedAnnouncements(orgId, userId = account.uid)
         val cachedBadges = localCache.getCachedInboxBadges(account.uid)
         _tasks.value = cachedTasks
         _announcements.value = cachedAnn
@@ -434,7 +434,12 @@ class TasksAnnouncementsRepository(
             Result.success(TaskActionOutcome.Synced(label))
         } catch (e: SupabaseException) {
             if (isMissingSchemaError(e)) _backendMigrationPending.value = true
-            if (isTransientNetworkOrPause(e) || isMissingSchemaError(e)) {
+            if (isTombstonedTaskError(e)) {
+                localCache.removeTaskFromCache(task.id)
+                _tasks.value = localCache.getCachedTasks(orgId, userId = actor.uid)
+                runCatching { refreshInboxBadges(actor) }
+                Result.failure(IllegalStateException("Esta tarea ya fue eliminada por administración."))
+            } else if (isTransientNetworkOrPause(e) || isMissingSchemaError(e)) {
                 localCache.enqueuePendingSyncOp(
                     PendingSyncOp(
                         operationId = opId,
@@ -449,7 +454,7 @@ class TasksAnnouncementsRepository(
                         dependsOnOpId = blockingDepOpId,
                     ),
                 )
-                _tasks.value = localCache.getCachedTasks(orgId)
+                _tasks.value = localCache.getCachedTasks(orgId, userId = actor.uid)
                 OfflineSyncWorker.schedule(appContext)
                 Result.success(
                     TaskActionOutcome.QueuedOffline("Sin conexión estable: cambio guardado en cola local pendiente."),
@@ -460,25 +465,29 @@ class TasksAnnouncementsRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            localCache.enqueuePendingSyncOp(
-                PendingSyncOp(
-                    operationId = opId,
-                    invoiceId = task.id,
-                    itemId = assignmentId,
-                    opType = opType,
-                    payloadJson = params.toString(),
-                    status = SyncOpStatus.PENDING,
-                    lastError = e.message,
-                    ownerUid = actor.uid,
-                    organizationId = orgId,
-                    dependsOnOpId = blockingDepOpId,
-                ),
-            )
-            _tasks.value = localCache.getCachedTasks(orgId)
-            OfflineSyncWorker.schedule(appContext)
-            Result.success(
-                TaskActionOutcome.QueuedOffline("Guardado localmente como pendiente de sincronización."),
-            )
+            if (isTransientIoException(e)) {
+                localCache.enqueuePendingSyncOp(
+                    PendingSyncOp(
+                        operationId = opId,
+                        invoiceId = task.id,
+                        itemId = assignmentId,
+                        opType = opType,
+                        payloadJson = params.toString(),
+                        status = SyncOpStatus.PENDING,
+                        lastError = e.message,
+                        ownerUid = actor.uid,
+                        organizationId = orgId,
+                        dependsOnOpId = blockingDepOpId,
+                    ),
+                )
+                _tasks.value = localCache.getCachedTasks(orgId, userId = actor.uid)
+                OfflineSyncWorker.schedule(appContext)
+                Result.success(
+                    TaskActionOutcome.QueuedOffline("Guardado localmente como pendiente de sincronización."),
+                )
+            } else {
+                Result.failure(e)
+            }
         }
     }
 
@@ -537,7 +546,7 @@ class TasksAnnouncementsRepository(
                     dependsOnOpId = pendingTaskStartDep,
                 ),
             )
-            _tasks.value = localCache.getCachedTasks(orgId)
+            _tasks.value = localCache.getCachedTasks(orgId, userId = actor.uid)
             if (!_backendMigrationPending.value) {
                 OfflineSyncWorker.schedule(appContext, immediate = false)
             }
@@ -555,12 +564,16 @@ class TasksAnnouncementsRepository(
                 taskAssignmentId = assignmentId,
                 taskLabel = taskLabel,
                 result = compressed,
+                httpClientOverride = http(),
             ).getOrThrow()
+
+            val googleDriveId = uploaded.googleDriveFileId?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Google Drive no devolvió el identificador del archivo subido.")
 
             val rpcParams = JSONObject().apply {
                 put("p_assignment_id", assignmentId)
                 put("p_drive_row_id", uploaded.driveFileId ?: "")
-                put("p_drive_file_id", uploaded.storagePath.removePrefix("drive://").substringBefore("/"))
+                put("p_drive_file_id", googleDriveId)
                 put("p_storage_path", uploaded.storagePath)
                 put("p_sha256_hash", uploaded.sha256Hex ?: compressed.sha256Hex)
                 put("p_compressed_bytes", compressed.compressedBytes)
@@ -581,28 +594,67 @@ class TasksAnnouncementsRepository(
             )
         } catch (e: CancellationException) {
             throw e
+        } catch (e: SupabaseException) {
+            if (isMissingSchemaError(e)) _backendMigrationPending.value = true
+            if (isTombstonedTaskError(e)) {
+                EvidencePhotoManager.cleanupLocalFiles(compressed.compressedFile)
+                localCache.removeTaskFromCache(task.id)
+                _tasks.value = localCache.getCachedTasks(orgId, userId = actor.uid)
+                runCatching { refreshInboxBadges(actor) }
+                Result.failure(IllegalStateException("Esta tarea ya fue eliminada por administración."))
+            } else if (isTransientNetworkOrPause(e) || isMissingSchemaError(e)) {
+                localCache.enqueuePendingSyncOp(
+                    PendingSyncOp(
+                        operationId = opId,
+                        invoiceId = task.id,
+                        itemId = assignmentId,
+                        opType = SyncOpType.TASK_UPLOAD_EVIDENCE,
+                        payloadJson = queuePayload.toString(),
+                        status = SyncOpStatus.PENDING,
+                        lastError = e.message,
+                        ownerUid = actor.uid,
+                        organizationId = orgId,
+                        dependsOnOpId = pendingTaskStartDep,
+                    ),
+                )
+                _tasks.value = localCache.getCachedTasks(orgId, userId = actor.uid)
+                OfflineSyncWorker.schedule(appContext)
+                Result.success(
+                    TaskActionOutcome.QueuedOffline(
+                        "Foto comprimida (${compressed.compressedBytes / 1024} KB) guardada offline para subir al reconectar.",
+                    ),
+                )
+            } else {
+                EvidencePhotoManager.cleanupLocalFiles(compressed.compressedFile)
+                Result.failure(e)
+            }
         } catch (e: Exception) {
-            localCache.enqueuePendingSyncOp(
-                PendingSyncOp(
-                    operationId = opId,
-                    invoiceId = task.id,
-                    itemId = assignmentId,
-                    opType = SyncOpType.TASK_UPLOAD_EVIDENCE,
-                    payloadJson = queuePayload.toString(),
-                    status = SyncOpStatus.PENDING,
-                    lastError = e.message,
-                    ownerUid = actor.uid,
-                    organizationId = orgId,
-                    dependsOnOpId = pendingTaskStartDep,
-                ),
-            )
-            _tasks.value = localCache.getCachedTasks(orgId)
-            OfflineSyncWorker.schedule(appContext)
-            Result.success(
-                TaskActionOutcome.QueuedOffline(
-                    "Foto comprimida (${compressed.compressedBytes / 1024} KB) guardada offline para subir al reconectar.",
-                ),
-            )
+            if (isTransientIoException(e)) {
+                localCache.enqueuePendingSyncOp(
+                    PendingSyncOp(
+                        operationId = opId,
+                        invoiceId = task.id,
+                        itemId = assignmentId,
+                        opType = SyncOpType.TASK_UPLOAD_EVIDENCE,
+                        payloadJson = queuePayload.toString(),
+                        status = SyncOpStatus.PENDING,
+                        lastError = e.message,
+                        ownerUid = actor.uid,
+                        organizationId = orgId,
+                        dependsOnOpId = pendingTaskStartDep,
+                    ),
+                )
+                _tasks.value = localCache.getCachedTasks(orgId, userId = actor.uid)
+                OfflineSyncWorker.schedule(appContext)
+                Result.success(
+                    TaskActionOutcome.QueuedOffline(
+                        "Foto comprimida (${compressed.compressedBytes / 1024} KB) guardada offline para subir al reconectar.",
+                    ),
+                )
+            } else {
+                EvidencePhotoManager.cleanupLocalFiles(compressed.compressedFile)
+                Result.failure(e)
+            }
         }
     }
 
@@ -961,4 +1013,20 @@ class TasksAnnouncementsRepository(
 
     private fun isTransientNetworkOrPause(e: SupabaseException): Boolean =
         e.httpStatus == 0 || e.isServerPaused || e.isRateLimited || e.httpStatus >= 500
+
+    private fun isTombstonedTaskError(e: SupabaseException): Boolean =
+        !e.isSchemaMissing && (
+            e.message.contains("TOMBSTONE_DELETED", ignoreCase = true) ||
+                e.httpStatus == 404 ||
+                e.httpStatus == 410 ||
+                (e.httpStatus in setOf(400, 409) && (
+                    e.message.contains("eliminada", ignoreCase = true) ||
+                        e.message.contains("eliminado", ignoreCase = true) ||
+                        e.message.contains("no encontrada", ignoreCase = true) ||
+                        e.message.contains("no encontrado", ignoreCase = true)
+                    ))
+            )
+
+    private fun isTransientIoException(e: Throwable): Boolean =
+        generateSequence(e) { it.cause }.any { it is java.io.IOException }
 }
