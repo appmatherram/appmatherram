@@ -908,7 +908,10 @@ class UserRepository(
 
     fun observeOperationalSettings(): Flow<OperationalSettings> = flow {
         if (useSupabase) {
-            emit(fetchOperationalSettingsOnce())
+            requireUserId()
+            settingsRefreshTrigger.collectLatest {
+                emit(fetchOperationalSettingsOnce())
+            }
             return@flow
         }
         val uid = requireUserId()
@@ -1311,6 +1314,7 @@ class UserRepository(
                         put("p_allow_admin_duplicate_override", allowAdminDuplicateOverride)
                     },
                 )
+                settingsRefreshTrigger.value += 1L
                 Unit
             }
         }
@@ -1441,11 +1445,14 @@ class UserRepository(
         )
     }
 
-    suspend fun triggerBackupToDrive(): Result<BackupExportResult> {
+    suspend fun triggerBackupToDrive(
+        scope: String = "OPERATIONAL",
+        verifyRoundtrip: Boolean = true,
+    ): Result<BackupExportResult> {
         if (!useSupabase) {
             return Result.failure(IllegalStateException("Configura el servicio en la nube y Google Drive para crear respaldos automáticos."))
         }
-        return edgeClient.triggerBackupToDrive()
+        return edgeClient.triggerBackupToDrive(scope = scope, verifyRoundtrip = verifyRoundtrip)
     }
 
     suspend fun pruneDatabaseStorage(): Result<String> {
@@ -1501,9 +1508,11 @@ class UserRepository(
 
     private val profileRefreshTrigger = MutableStateFlow(0L)
     private val notificationsRefreshTrigger = MutableStateFlow(0L)
+    private val settingsRefreshTrigger = MutableStateFlow(0L)
 
     fun refreshObservedUserAndNotifications() {
         profileRefreshTrigger.value += 1L
         notificationsRefreshTrigger.value += 1L
+        settingsRefreshTrigger.value += 1L
     }
 }

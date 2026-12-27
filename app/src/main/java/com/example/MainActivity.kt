@@ -53,6 +53,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -497,6 +500,7 @@ internal fun OperationalWorkspaceScaffold(
     val notifications by viewModel.notifications.collectAsStateWithLifecycle()
     val unreadNotificationCount by viewModel.unreadNotificationCount.collectAsStateWithLifecycle()
     val pendingDrafts by viewModel.pendingDrafts.collectAsStateWithLifecycle()
+    val pendingSyncOpsCount by viewModel.pendingSyncOpsCount.collectAsStateWithLifecycle()
     val pdfImportState by viewModel.pdfImportState.collectAsStateWithLifecycle()
     val settings by viewModel.operationalSettings.collectAsStateWithLifecycle()
     val supplierRules by catalogViewModel.supplierParsingRules.collectAsStateWithLifecycle()
@@ -506,12 +510,31 @@ internal fun OperationalWorkspaceScaffold(
     val deletingInvoiceIds by viewModel.deletingInvoiceIds.collectAsStateWithLifecycle()
     val isRetryingDeletions by viewModel.isRetryingDeletions.collectAsStateWithLifecycle()
     val lastDeletionSummary by viewModel.lastDeletionSummary.collectAsStateWithLifecycle()
+    val hasMoreInvoices by viewModel.hasMoreInvoices.collectAsStateWithLifecycle()
+    val isLoadingMoreInvoices by viewModel.isLoadingMoreInvoices.collectAsStateWithLifecycle()
     val staffMembers by viewModel.allUsers.collectAsStateWithLifecycle()
     val inboxBadges by resolvedTasksViewModel.badges.collectAsStateWithLifecycle()
     val tasksFeedback by resolvedTasksViewModel.feedbackMessage.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     LaunchedEffect(account.uid) {
         resolvedTasksViewModel.syncOnLoginOrManualRefresh(account)
+    }
+
+    DisposableEffect(lifecycleOwner, account.uid) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.onAppForegrounded()
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.onAppForegrounded()
+                    resolvedTasksViewModel.syncOnLoginOrManualRefresh(account)
+                }
+                Lifecycle.Event.ON_STOP -> viewModel.onAppBackgrounded()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(snackbarMessage) {
@@ -764,6 +787,8 @@ internal fun OperationalWorkspaceScaffold(
                             onOpenTasks = { navController.navigate(Routes.TASKS) },
                             onOpenAnnouncements = { navController.navigate(Routes.ANNOUNCEMENTS) },
                             onRefreshInbox = { resolvedTasksViewModel.syncOnLoginOrManualRefresh(account, userInitiated = true) },
+                            pendingSyncOpsCount = pendingSyncOpsCount,
+                            onTriggerSyncNow = { viewModel.triggerManualSyncNow() },
                         )
                     }
 
@@ -796,6 +821,9 @@ internal fun OperationalWorkspaceScaffold(
                             onRetryPendingDeletions = { viewModel.retryPendingDeletionsNow(context) },
                             lastDeletionSummary = lastDeletionSummary,
                             onDismissDeletionSummary = { viewModel.dismissDeletionSummary() },
+                            hasMoreInvoices = hasMoreInvoices,
+                            isLoadingMoreInvoices = isLoadingMoreInvoices,
+                            onLoadMoreInvoices = { viewModel.loadMoreInvoices() },
                         )
                     }
 
@@ -818,6 +846,9 @@ internal fun OperationalWorkspaceScaffold(
                                 viewModel.selectActiveInvoice(invoiceId)
                                 navController.navigate(Routes.invoiceDetail(invoiceId))
                             },
+                            hasMoreInvoices = hasMoreInvoices,
+                            isLoadingMoreInvoices = isLoadingMoreInvoices,
+                            onLoadMoreInvoices = { viewModel.loadMoreInvoices() },
                         )
                     }
 
@@ -946,6 +977,9 @@ internal fun OperationalWorkspaceScaffold(
                                 }
                             },
                             onReset = { viewModel.resetPdfImport() },
+                            onIncompleteOcrConfirmedChange = { confirmed ->
+                                viewModel.setIncompleteOcrReviewedConfirmed(confirmed)
+                            },
                         )
                     }
 

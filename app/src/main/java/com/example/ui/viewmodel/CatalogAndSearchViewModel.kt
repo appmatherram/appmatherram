@@ -583,13 +583,17 @@ class CatalogAndSearchViewModel(
                         _bulkImportState.value = BulkImportWizardState.Mapping(workbook, suggested)
                     },
                     onFailure = { err ->
-                        _bulkImportState.value = BulkImportWizardState.Error(err.message ?: "Formato no compatible.")
+                        _bulkImportState.value = BulkImportWizardState.Error(
+                            com.example.security.sanitizeTechnicalErrorText(err.message, "Formato de archivo no compatible."),
+                        )
                     },
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _bulkImportState.value = BulkImportWizardState.Error(e.message ?: "Error al abrir el archivo.")
+                _bulkImportState.value = BulkImportWizardState.Error(
+                    com.example.security.sanitizeTechnicalErrorText(e.message, "No se pudo abrir el archivo seleccionado."),
+                )
             }
         }
     }

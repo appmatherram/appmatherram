@@ -315,10 +315,10 @@ object PdfOptimizer {
                     candidateChars += rawText.replace(Regex("\\s+"), "").length
                     candidateCodeTokens += CODE_OR_QTY_TOKEN_REGEX.findAll(rawText).count()
                 }
-                if (originalTextChars > 0 && candidateChars < (originalTextChars * 0.95).toInt()) {
+                if (originalTextChars > 0 && candidateChars != originalTextChars) {
                     return false
                 }
-                if (originalCodeTokens > 0 && candidateCodeTokens < (originalCodeTokens * 0.98).toInt()) {
+                if (originalCodeTokens > 0 && candidateCodeTokens != originalCodeTokens) {
                     return false
                 }
             }

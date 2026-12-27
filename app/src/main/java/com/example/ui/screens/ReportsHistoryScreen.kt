@@ -76,6 +76,9 @@ fun ReportsHistoryScreen(
     account: UserAccount,
     viewModel: MainViewModel,
     onOpenInvoice: (String) -> Unit,
+    hasMoreInvoices: Boolean = false,
+    isLoadingMoreInvoices: Boolean = false,
+    onLoadMoreInvoices: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val ext = MatherramTheme.colors
@@ -206,6 +209,9 @@ fun ReportsHistoryScreen(
                     )
                 },
                 onLoadMoreMovements = { viewModel.loadMoreReportsTab("REPORTS") },
+                hasMoreInvoices = hasMoreInvoices,
+                isLoadingMoreInvoices = isLoadingMoreInvoices,
+                onLoadMoreInvoices = onLoadMoreInvoices,
                 onOpenInvoice = onOpenInvoice,
             )
             "MY_MOVEMENTS" -> EmployeeMovementsTab(
@@ -451,6 +457,9 @@ private fun ConsolidatedReportsTab(
     isOnline: Boolean,
     onApplyFilters: (dateFrom: String, dateTo: String, supplier: String, status: String?) -> Unit,
     onLoadMoreMovements: () -> Unit,
+    hasMoreInvoices: Boolean = false,
+    isLoadingMoreInvoices: Boolean = false,
+    onLoadMoreInvoices: () -> Unit = {},
     onOpenInvoice: (String) -> Unit,
 ) {
     val ext = MatherramTheme.colors
@@ -481,7 +490,9 @@ private fun ConsolidatedReportsTab(
     val fmt = remember { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.forLanguageTag("es-MX")) }
 
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("reports_general_lazy_column"),
         contentPadding = PaddingValues(top = MatherramSpacing.xs, bottom = MatherramSpacing.xl),
         verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
     ) {
@@ -699,6 +710,17 @@ private fun ConsolidatedReportsTab(
                     invoice = inv,
                     onClick = { onOpenInvoice(inv.id) },
                 )
+            }
+            if (hasMoreInvoices || isLoadingMoreInvoices) {
+                item(key = "reports_invoices_load_more") {
+                    PaginationFooterRow(
+                        hasMore = hasMoreInvoices,
+                        isLoading = isLoadingMoreInvoices,
+                        isOnline = isOnline,
+                        onLoadMore = onLoadMoreInvoices,
+                        testTag = "reports_invoices_load_more_button",
+                    )
+                }
             }
         }
     }

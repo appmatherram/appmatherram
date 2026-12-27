@@ -34,6 +34,7 @@ object SpreadsheetParser {
         val fileName: String,
         val format: ImportSourceFormat,
         val sheets: List<ParsedSheet>,
+        val rawFileSha256: String = "",
     )
 
     data class ColumnMapping(
@@ -81,6 +82,11 @@ object SpreadsheetParser {
         val items: List<InterpretedImportRow>,
     )
 
+    private fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
+
     fun parseBytes(fileName: String, bytes: ByteArray): Result<ParsedWorkbook> {
         return try {
             val lower = fileName.lowercase(Locale.ROOT)
@@ -91,28 +97,44 @@ object SpreadsheetParser {
                 bytes[0] == 0xD0.toByte() && bytes[1] == 0xCF.toByte() &&
                 bytes[2] == 0x11.toByte() && bytes[3] == 0xE0.toByte()
 
+            val zipEntries = if (isZip) readBoundedZipEntries(bytes) else null
+            val isOds = isZip && (lower.endsWith(".ods") || (zipEntries?.containsKey("content.xml") == true && zipEntries?.containsKey("xl/workbook.xml") != true))
+
             val format = when {
                 isHtml -> ImportSourceFormat.CSV
+                isOds -> ImportSourceFormat.ODS
                 isZip || lower.endsWith(".xlsx") -> ImportSourceFormat.XLSX
-                isOle2 -> ImportSourceFormat.XLS
+                isOle2 || lower.endsWith(".xls") -> ImportSourceFormat.XLS
                 else -> ImportSourceFormat.CSV
             }
 
+            if (format == ImportSourceFormat.XLSX && !isZip) {
+                throw IllegalArgumentException("El archivo no es un Excel XLSX válido o está dañado.")
+            }
+            if (format == ImportSourceFormat.ODS && !isZip) {
+                throw IllegalArgumentException("El archivo no es un documento OpenDocument (.ods) válido.")
+            }
+            if (format == ImportSourceFormat.XLS && !isOle2) {
+                throw IllegalArgumentException("El archivo no es un Excel 97-2003 (.xls) válido o está dañado.")
+            }
+
             val sheets = when (format) {
-                ImportSourceFormat.XLSX -> parseXlsx(bytes)
-                ImportSourceFormat.XLS -> {
-                    try {
-                        parseXlsOle2(bytes)
-                    } catch (e: Exception) {
-                        listOf(parseCsv(bytes))
-                    }
-                }
+                ImportSourceFormat.XLSX -> parseXlsxFromEntries(zipEntries.orEmpty())
+                ImportSourceFormat.ODS -> parseOdsFromEntries(zipEntries.orEmpty())
+                ImportSourceFormat.XLS -> parseXlsOle2(bytes)
                 ImportSourceFormat.CSV -> {
                     if (isHtml) parseHtmlTable(bytes) else listOf(parseCsv(bytes))
                 }
             }
             require(sheets.isNotEmpty()) { "El archivo no contiene hojas de datos legibles." }
-            Result.success(ParsedWorkbook(fileName = fileName, format = format, sheets = sheets))
+            Result.success(
+                ParsedWorkbook(
+                    fileName = fileName,
+                    format = format,
+                    sheets = sheets,
+                    rawFileSha256 = sha256Hex(bytes),
+                ),
+            )
         } catch (e: Exception) {
             Result.failure(IllegalArgumentException("No se pudo leer el archivo ($fileName): ${e.message ?: "formato inválido"}"))
         }
@@ -469,26 +491,43 @@ object SpreadsheetParser {
         }
     }
 
-    // --- XLSX PARSER (ZipInputStream + XmlPullParser endurecido) ---
+    // --- ZIP BOUNDED READER + XLSX + ODS PARSERS ---
 
-    private fun parseXlsx(bytes: ByteArray): List<ParsedSheet> {
+    private fun readBoundedZipEntries(bytes: ByteArray): Map<String, ByteArray> {
         val entries = mutableMapOf<String, ByteArray>()
+        var cumulativeBytes = 0L
+        var entryCount = 0
+        val maxEntries = 500
+        val maxPerEntry = 20L * 1024L * 1024L
+        val maxCumulative = 64L * 1024L * 1024L
+
         ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
+                entryCount++
+                if (entryCount > maxEntries) {
+                    throw IllegalStateException("El archivo comprimido excede el máximo de entradas permitidas.")
+                }
                 if (!entry.isDirectory) {
                     val safeName = entry.name.replace('\\', '/').trimStart('/')
-                    // Protege contra Zip Slip y bombas ZIP > 20 MB por entrada
                     if (!safeName.contains("..")) {
-                        entries[safeName] = readBoundedEntry(zis, 20 * 1024 * 1024)
+                        val remainingAllowed = (maxCumulative - cumulativeBytes).coerceAtLeast(0L)
+                        val cap = minOf(maxPerEntry, remainingAllowed).toInt()
+                        val data = readBoundedEntry(zis, cap)
+                        cumulativeBytes += data.size.toLong()
+                        entries[safeName] = data
                     }
                 }
                 zis.closeEntry()
                 entry = zis.nextEntry
             }
         }
+        return entries
+    }
 
+    private fun parseXlsxFromEntries(entries: Map<String, ByteArray>): List<ParsedSheet> {
         val sharedStrings = entries["xl/sharedStrings.xml"]?.let(::parseXlsxSharedStrings).orEmpty()
+        val zeroPadByStyleIdx = entries["xl/styles.xml"]?.let(::parseXlsxZeroPadStyleMap).orEmpty()
         val relsMap = entries["xl/_rels/workbook.xml.rels"]?.let(::parseWorkbookRels).orEmpty()
         val sheetInfos = entries["xl/workbook.xml"]?.let { parseWorkbookSheetInfos(it, relsMap) }
             ?: entries.keys.filter { it.startsWith("xl/worksheets/sheet") && it.endsWith(".xml") }
@@ -497,9 +536,125 @@ object SpreadsheetParser {
 
         return sheetInfos.mapNotNull { (sheetName, path) ->
             val xmlBytes = entries[path] ?: return@mapNotNull null
-            val rawRows = parseXlsxSheetXml(xmlBytes, sharedStrings)
+            val rawRows = parseXlsxSheetXml(xmlBytes, sharedStrings, zeroPadByStyleIdx)
             buildSheetWithDetectedHeaders(sheetName, rawRows)
         }
+    }
+
+    private fun parseOdsFromEntries(entries: Map<String, ByteArray>): List<ParsedSheet> {
+        val contentXml = entries["content.xml"]
+            ?: throw IllegalArgumentException("El archivo .ods no contiene content.xml.")
+        val parser = newHardenedPullParser(contentXml)
+        val parsedSheets = mutableListOf<ParsedSheet>()
+        var currentSheetName: String? = null
+        var currentSheetRows = mutableListOf<List<String>>()
+        var currentRow = mutableListOf<String>()
+        var insideCell = false
+        var cellRepeat = 1
+        var cellTextBuilder = StringBuilder()
+        var currentValueType: String? = null
+        var currentOfficeValue: String? = null
+
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> when (parser.name) {
+                    "table" -> {
+                        currentSheetName = parser.getAttributeValue(null, "name") ?: "Hoja ${parsedSheets.size + 1}"
+                        currentSheetRows = mutableListOf()
+                    }
+                    "table-row" -> currentRow = mutableListOf()
+                    "table-cell", "covered-table-cell" -> {
+                        insideCell = true
+                        cellTextBuilder = StringBuilder()
+                        cellRepeat = parser.getAttributeValue(null, "number-columns-repeated")?.toIntOrNull()?.coerceIn(1, 256) ?: 1
+                        currentValueType = parser.getAttributeValue(null, "value-type")
+                        currentOfficeValue = parser.getAttributeValue(null, "value")
+                    }
+                }
+                XmlPullParser.TEXT -> if (insideCell) {
+                    cellTextBuilder.append(parser.text.orEmpty())
+                }
+                XmlPullParser.END_TAG -> when (parser.name) {
+                    "table-cell", "covered-table-cell" -> {
+                        val displayText = cellTextBuilder.toString().trim()
+                        val effectiveVal = when {
+                            displayText.isNotEmpty() -> displayText
+                            currentValueType == "float" && !currentOfficeValue.isNullOrBlank() ->
+                                normalizeRawNumericCellText(currentOfficeValue.orEmpty())
+                            else -> ""
+                        }
+                        if (effectiveVal.isNotEmpty()) {
+                            repeat(minOf(cellRepeat, 16)) { currentRow.add(effectiveVal) }
+                        } else if (cellRepeat <= 32) {
+                            repeat(cellRepeat) { currentRow.add("") }
+                        }
+                        insideCell = false
+                        currentValueType = null
+                        currentOfficeValue = null
+                    }
+                    "table-row" -> {
+                        val trimmed = currentRow.dropLastWhile { it.isBlank() }
+                        if (trimmed.any { it.isNotBlank() }) currentSheetRows.add(trimmed)
+                    }
+                    "table" -> {
+                        val name = currentSheetName ?: "Hoja ${parsedSheets.size + 1}"
+                        if (currentSheetRows.isNotEmpty()) {
+                            parsedSheets.add(buildSheetWithDetectedHeaders(name, currentSheetRows))
+                        }
+                        currentSheetName = null
+                    }
+                }
+            }
+            event = parser.next()
+        }
+        return parsedSheets
+    }
+
+    private fun extractZeroPadWidthFromFormat(formatCode: String?): Int? {
+        if (formatCode.isNullOrBlank()) return null
+        val firstSection = formatCode.substringBefore(';').replace(Regex("\"[^\"]*\""), "").trim()
+        // Acepta formatos tipo "00000" o "\\00000" sin decimales ni texto distinto
+        if (firstSection.length >= 2 && firstSection.all { it == '0' }) {
+            return firstSection.length.coerceAtMost(32)
+        }
+        return null
+    }
+
+    private fun parseXlsxZeroPadStyleMap(bytes: ByteArray): Map<Int, Int> {
+        val customFmtWidthById = mutableMapOf<Int, Int>()
+        val zeroPadByStyleIdx = mutableMapOf<Int, Int>()
+        val parser = newHardenedPullParser(bytes)
+        var insideCellXfs = false
+        var xfIndex = 0
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> when (parser.name) {
+                    "numFmt" -> {
+                        val id = parser.getAttributeValue(null, "numFmtId")?.toIntOrNull()
+                        val code = parser.getAttributeValue(null, "formatCode")
+                        val width = extractZeroPadWidthFromFormat(code)
+                        if (id != null && width != null) customFmtWidthById[id] = width
+                    }
+                    "cellXfs" -> {
+                        insideCellXfs = true
+                        xfIndex = 0
+                    }
+                    "xf" -> if (insideCellXfs) {
+                        val fmtId = parser.getAttributeValue(null, "numFmtId")?.toIntOrNull()
+                        val padWidth = fmtId?.let { customFmtWidthById[it] }
+                        if (padWidth != null) zeroPadByStyleIdx[xfIndex] = padWidth
+                        xfIndex++
+                    }
+                }
+                XmlPullParser.END_TAG -> if (parser.name == "cellXfs") {
+                    insideCellXfs = false
+                }
+            }
+            event = parser.next()
+        }
+        return zeroPadByStyleIdx
     }
 
     private fun readBoundedEntry(input: InputStream, maxBytes: Int): ByteArray {
@@ -510,7 +665,7 @@ object SpreadsheetParser {
             val read = input.read(buffer)
             if (read <= 0) break
             total += read
-            if (total > maxBytes) throw IllegalStateException("Archivo XLSX demasiado grande.")
+            if (total > maxBytes) throw IllegalStateException("Archivo excede el límite seguro de descompresión.")
             out.write(buffer, 0, read)
         }
         return out.toByteArray()
@@ -602,12 +757,17 @@ object SpreadsheetParser {
         return list
     }
 
-    private fun parseXlsxSheetXml(bytes: ByteArray, sharedStrings: List<String>): List<List<String>> {
+    private fun parseXlsxSheetXml(
+        bytes: ByteArray,
+        sharedStrings: List<String>,
+        zeroPadByStyleIdx: Map<Int, Int> = emptyMap(),
+    ): List<List<String>> {
         val rows = mutableListOf<List<String>>()
         val parser = newHardenedPullParser(bytes)
         var currentRow = mutableMapOf<Int, String>()
         var currentColIdx = -1
         var currentType: String? = null
+        var currentStyleIdx: Int? = null
         var insideV = false
         var insideT = false
         val valueBuilder = StringBuilder()
@@ -621,6 +781,7 @@ object SpreadsheetParser {
                         val ref = parser.getAttributeValue(null, "r")
                         currentColIdx = if (!ref.isNullOrBlank()) columnRefToIndex(ref) else (currentRow.keys.maxOrNull() ?: -1) + 1
                         currentType = parser.getAttributeValue(null, "t")
+                        currentStyleIdx = parser.getAttributeValue(null, "s")?.toIntOrNull()
                         valueBuilder.setLength(0)
                     }
                     "v" -> insideV = true
@@ -634,15 +795,17 @@ object SpreadsheetParser {
                     "t" -> insideT = false
                     "c" -> {
                         val rawVal = valueBuilder.toString()
+                        val zeroPad = currentStyleIdx?.let { zeroPadByStyleIdx[it] }
                         val resolved = when (currentType) {
                             "s" -> rawVal.toIntOrNull()?.let { sharedStrings.getOrNull(it) }.orEmpty()
                             "inlineStr", "str", "b", "e" -> rawVal
-                            else -> normalizeRawNumericCellText(rawVal)
+                            else -> normalizeRawNumericCellText(rawVal, zeroPad)
                         }
                         if (currentColIdx >= 0 && resolved.isNotBlank()) {
                             currentRow[currentColIdx] = resolved.trim()
                         }
                         currentType = null
+                        currentStyleIdx = null
                     }
                     "row" -> if (currentRow.isNotEmpty()) {
                         val maxCol = currentRow.keys.maxOrNull() ?: 0
@@ -670,17 +833,22 @@ object SpreadsheetParser {
         return (col - 1).coerceAtLeast(0)
     }
 
-    private fun normalizeRawNumericCellText(raw: String): String {
+    private fun normalizeRawNumericCellText(raw: String, zeroPadWidth: Int? = null): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
         // Conserva notación científica intacta para que CodeInterpreter la detecte y marque en revisión
         if (trimmed.contains('E', ignoreCase = true)) return trimmed
         // Si Excel guardó entero con .0 exacto (ej. "1219.0"), quita solo ".0" pero conserva ceros si era string
-        if (trimmed.endsWith(".0") && trimmed.indexOf('.') == trimmed.length - 2) {
+        val clean = if (trimmed.endsWith(".0") && trimmed.indexOf('.') == trimmed.length - 2) {
             val prefix = trimmed.dropLast(2)
-            if (prefix.all { it.isDigit() }) return prefix
+            if (prefix.all { it.isDigit() }) prefix else trimmed
+        } else {
+            trimmed
         }
-        return trimmed
+        if (zeroPadWidth != null && zeroPadWidth > clean.length && clean.all { it.isDigit() }) {
+            return clean.padStart(zeroPadWidth, '0')
+        }
+        return clean
     }
 
     // --- XLS BIFF8 / OLE2 PARSER ---
@@ -691,9 +859,11 @@ object SpreadsheetParser {
 
         val sheetsMeta = mutableListOf<Pair<String, Int>>() // (name, bofOffset)
         val sstStrings = mutableListOf<String>()
+        val biffFormatsById = mutableMapOf<Int, Int>() // numFmtId -> zeroPadWidth
+        val biffXfFormatIds = mutableListOf<Int>() // xfIndex -> numFmtId
         val buf = ByteBuffer.wrap(workbookStream).order(ByteOrder.LITTLE_ENDIAN)
 
-        // Primera pasada: Workbook Globals (BOUNDSHEET + SST)
+        // Primera pasada: Workbook Globals (BOUNDSHEET + SST + FORMAT + XF)
         var pos = 0
         while (pos + 4 <= workbookStream.size) {
             val recType = buf.getShort(pos).toInt() and 0xFFFF
@@ -712,6 +882,21 @@ object SpreadsheetParser {
                         sheetsMeta.add(name to bofOffset)
                     }
                 }
+                0x041E -> { // FORMAT (BIFF8)
+                    if (recLen >= 5) {
+                        val fmtId = buf.getShort(dataStart).toInt() and 0xFFFF
+                        val cch = buf.getShort(dataStart + 2).toInt() and 0xFFFF
+                        val isUtf16 = (workbookStream[dataStart + 4].toInt() and 0x01) != 0
+                        val fmtStr = readBiffStringData(workbookStream, dataStart + 5, cch, isUtf16)
+                        extractZeroPadWidthFromFormat(fmtStr)?.let { biffFormatsById[fmtId] = it }
+                    }
+                }
+                0x00E0 -> { // XF (BIFF8)
+                    if (recLen >= 4) {
+                        val fmtId = buf.getShort(dataStart + 2).toInt() and 0xFFFF
+                        biffXfFormatIds.add(fmtId)
+                    }
+                }
                 0x00FC -> { // SST
                     sstStrings.addAll(parseBiffSst(workbookStream, pos))
                 }
@@ -722,14 +907,20 @@ object SpreadsheetParser {
             pos = dataStart + recLen
         }
 
+        val zeroPadByXfIndex = buildMap<Int, Int> {
+            biffXfFormatIds.forEachIndexed { xfIdx, fmtId ->
+                biffFormatsById[fmtId]?.let { put(xfIdx, it) }
+            }
+        }
+
         if (sheetsMeta.isEmpty()) {
             // Intenta leer como hoja única si no hay BOUNDSHEET
-            val rows = parseBiffSheetStream(workbookStream, 0, sstStrings)
+            val rows = parseBiffSheetStream(workbookStream, 0, sstStrings, zeroPadByXfIndex)
             return listOf(buildSheetWithDetectedHeaders("Hoja 1", rows))
         }
 
         return sheetsMeta.map { (name, bofOffset) ->
-            val rows = parseBiffSheetStream(workbookStream, bofOffset, sstStrings)
+            val rows = parseBiffSheetStream(workbookStream, bofOffset, sstStrings, zeroPadByXfIndex)
             buildSheetWithDetectedHeaders(name, rows)
         }
     }
@@ -943,6 +1134,7 @@ object SpreadsheetParser {
         stream: ByteArray,
         startOffset: Int,
         sst: List<String>,
+        zeroPadByXfIndex: Map<Int, Int> = emptyMap(),
     ): List<List<String>> {
         val buf = ByteBuffer.wrap(stream).order(ByteOrder.LITTLE_ENDIAN)
         val rowsMap = sortedMapOf<Int, MutableMap<Int, String>>()
@@ -976,15 +1168,17 @@ object SpreadsheetParser {
                 0x0203 -> if (recLen >= 14) { // NUMBER
                     val r = buf.getShort(d).toInt() and 0xFFFF
                     val c = buf.getShort(d + 2).toInt() and 0xFFFF
+                    val xfIdx = buf.getShort(d + 4).toInt() and 0xFFFF
                     val dbl = buf.getDouble(d + 6)
-                    val formatted = formatBiffDouble(dbl)
+                    val formatted = formatBiffDouble(dbl, zeroPadByXfIndex[xfIdx])
                     if (formatted.isNotEmpty()) rowsMap.getOrPut(r) { mutableMapOf() }[c] = formatted
                 }
                 0x027E -> if (recLen >= 10) { // RK
                     val r = buf.getShort(d).toInt() and 0xFFFF
                     val c = buf.getShort(d + 2).toInt() and 0xFFFF
+                    val xfIdx = buf.getShort(d + 4).toInt() and 0xFFFF
                     val rk = buf.getInt(d + 6)
-                    val formatted = formatBiffDouble(decodeRk(rk))
+                    val formatted = formatBiffDouble(decodeRk(rk), zeroPadByXfIndex[xfIdx])
                     if (formatted.isNotEmpty()) rowsMap.getOrPut(r) { mutableMapOf() }[c] = formatted
                 }
                 0x00BD -> if (recLen >= 6) { // MULRK
@@ -993,8 +1187,9 @@ object SpreadsheetParser {
                     val count = (recLen - 6) / 6
                     val rowCells = rowsMap.getOrPut(r) { mutableMapOf() }
                     for (i in 0 until count) {
+                        val xfIdx = buf.getShort(d + 4 + i * 6).toInt() and 0xFFFF
                         val rk = buf.getInt(d + 4 + i * 6 + 2)
-                        val formatted = formatBiffDouble(decodeRk(rk))
+                        val formatted = formatBiffDouble(decodeRk(rk), zeroPadByXfIndex[xfIdx])
                         if (formatted.isNotEmpty()) rowCells[firstCol + i] = formatted
                     }
                 }
@@ -1021,12 +1216,17 @@ object SpreadsheetParser {
         return if (div100) raw / 100.0 else raw
     }
 
-    private fun formatBiffDouble(value: Double): String {
+    private fun formatBiffDouble(value: Double, zeroPadWidth: Int? = null): String {
         if (value.isNaN() || value.isInfinite()) return ""
-        return if (abs(value - floor(value)) < 1e-9 && abs(value) <= 999_999_999_999.0) {
+        val base = if (abs(value - floor(value)) < 1e-9 && abs(value) <= 999_999_999_999.0) {
             value.toLong().toString()
         } else {
             value.toString()
+        }
+        return if (zeroPadWidth != null && zeroPadWidth > base.length && base.all { it.isDigit() }) {
+            base.padStart(zeroPadWidth, '0')
+        } else {
+            base
         }
     }
 

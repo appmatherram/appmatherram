@@ -115,9 +115,12 @@ fun AccountTeamScreen(
     val firestoreUsage by viewModel.firestoreUsageSnapshot.collectAsStateWithLifecycle()
     val systemHealth by viewModel.systemHealthState.collectAsStateWithLifecycle()
     val isBackingUpToDrive by viewModel.isBackingUpToDrive.collectAsStateWithLifecycle()
+    val lastBackupResult by viewModel.lastBackupResult.collectAsStateWithLifecycle()
     val isPruningStorage by viewModel.isPruningStorage.collectAsStateWithLifecycle()
     val pendingSyncOpsCount by viewModel.pendingSyncOpsCount.collectAsStateWithLifecycle()
+    val pendingDrafts by viewModel.pendingDrafts.collectAsStateWithLifecycle()
     val conflictSyncOps by viewModel.conflictSyncOps.collectAsStateWithLifecycle()
+    val legacyUnownedSyncOps by viewModel.legacyUnownedSyncOps.collectAsStateWithLifecycle()
     val backendCapabilities by viewModel.backendCapabilities.collectAsStateWithLifecycle()
     val pendingDeletionOps by viewModel.pendingDeletionOps.collectAsStateWithLifecycle()
     val serverPendingDriveDeletions by viewModel.serverPendingDriveDeletions.collectAsStateWithLifecycle()
@@ -159,6 +162,7 @@ fun AccountTeamScreen(
     var adminSectionTab by remember { mutableStateOf("ACCOUNT") }
     var teamTab by remember { mutableStateOf("SOLICITUDES") }
     var showSignOutConfirm by remember { mutableStateOf(false) }
+    var backupScope by remember { mutableStateOf("OPERATIONAL") }
 
     val pendingRequests = remember(accessRequests) {
         accessRequests.filter { it.statusEnum == UserStatus.PENDING_AUTHORIZATION }
@@ -888,6 +892,63 @@ fun AccountTeamScreen(
                                     }
                                 }
                             }
+                            if (legacyUnownedSyncOps.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(ext.statusReviewSurface)
+                                        .border(1.dp, ext.statusReview, MaterialTheme.shapes.small)
+                                        .padding(MatherramSpacing.sm),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = "Registros locales sin usuario asignado (${legacyUnownedSyncOps.size})",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = ext.statusReview,
+                                        modifier = Modifier.testTag("admin_legacy_unowned_ops_header"),
+                                    )
+                                    Text(
+                                        text = "Estos registros quedaron sin cuenta propietaria tras una versión anterior. Revísalos antes de asignarlos o descartarlos.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ext.textSecondary,
+                                    )
+                                    legacyUnownedSyncOps.take(5).forEach { op ->
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(MaterialTheme.shapes.extraSmall)
+                                                .background(MaterialTheme.colorScheme.surface)
+                                                .padding(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text(
+                                                text = "${op.opType.name} · Folio/ID ${op.invoiceId.ifBlank { op.operationId }}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                TextButton(
+                                                    onClick = { viewModel.claimLegacySyncOpToSelf(op.operationId) },
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("claim_legacy_op_${op.operationId}"),
+                                                ) {
+                                                    Text("Asignar a mi cuenta", color = ext.brandRedText)
+                                                }
+                                                TextButton(
+                                                    onClick = { viewModel.discardLegacySyncOp(op.operationId) },
+                                                    modifier = Modifier
+                                                        .heightIn(min = 48.dp)
+                                                        .testTag("discard_legacy_op_${op.operationId}"),
+                                                ) {
+                                                    Text("Descartar", color = ext.statusIncident)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             val totalPendingDeletions = pendingDeletionOps.size + serverPendingDriveDeletions.size
                             if (totalPendingDeletions > 0 || !lastDeletionError.isNullOrBlank()) {
                                 Text(
@@ -916,6 +977,59 @@ fun AccountTeamScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ext.textSecondary,
                             )
+                            lastBackupResult?.let { bkp ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(if (bkp.verifiedRestoreReady) ext.statusCorrectSurface else ext.statusReviewSurface)
+                                        .padding(MatherramSpacing.xs),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = if (bkp.verifiedRestoreReady) {
+                                            "Respaldo ${if (bkp.backupScope == "FULL") "completo" else "operativo"} verificado"
+                                        } else {
+                                            "Respaldo guardado (verifica integridad antes de restaurar)"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (bkp.verifiedRestoreReady) ext.statusCorrect else ext.statusReview,
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            if (bkp.byteSize > 0L) append("${formatBytesAdmin(bkp.byteSize)} · ")
+                                            if (bkp.sha256.isNotBlank()) append("SHA-256 ${bkp.sha256.take(12)}…")
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ext.textSecondary,
+                                    )
+                                    if (bkp.warnings.isNotEmpty()) {
+                                        Text(
+                                            text = bkp.warnings.joinToString(" · "),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ext.statusReview,
+                                        )
+                                    }
+                                }
+                            }
+
+                            MatherramSegmentedControl(
+                                options = listOf(
+                                    "OPERATIONAL" to "Operativo",
+                                    "FULL" to "Completo",
+                                ),
+                                selectedKey = backupScope,
+                                onSelect = { backupScope = it },
+                            )
+                            Text(
+                                text = if (backupScope == "FULL") {
+                                    "Incluye catálogo, recepciones, usuarios y manifiesto completo de archivos."
+                                } else {
+                                    "Incluye catálogo, recepciones, conteos, incidencias y tareas."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ext.textSecondary,
+                            )
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -927,7 +1041,7 @@ fun AccountTeamScreen(
                                     accentStyle = true,
                                     loading = isBackingUpToDrive,
                                     enabled = isOnline && !isBackingUpToDrive && SupabaseConfig.isConfigured,
-                                    onClick = { viewModel.createBackupInDrive() },
+                                    onClick = { viewModel.createBackupInDrive(backupScope) },
                                     modifier = Modifier.weight(1f),
                                     testTag = "admin_backup_drive_button",
                                 )
@@ -1713,9 +1827,15 @@ fun AccountTeamScreen(
     }
 
     if (showSignOutConfirm) {
+        val pendingCount = pendingSyncOpsCount + pendingDrafts.size
+        val signOutBody = if (pendingCount > 0) {
+            "Tienes $pendingCount registro(s) pendiente(s) por enviar en este teléfono. No se borrarán: quedarán resguardados en este dispositivo para subirse automáticamente cuando vuelvas a iniciar sesión con tu cuenta."
+        } else {
+            "¿Seguro que quieres salir de tu cuenta?"
+        }
         MatherramConfirmDialog(
             title = "Cerrar sesión",
-            body = "¿Seguro que quieres salir de tu cuenta?",
+            body = signOutBody,
             confirmLabel = "Salir",
             destructive = true,
             onDismiss = { showSignOutConfirm = false },

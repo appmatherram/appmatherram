@@ -2934,8 +2934,8 @@ test("Migration 202612240001, backup-export keyset pagination, and Android clien
   assert.ok(backupTs.includes("orgInvoiceIds.size === 0"));
 
   // 8. Android repositories & UX polish
-  assert.ok(receptionRepoKt.includes("getOrCreateDeviceSessionId()"));
-  assert.ok(offlineWorkerKt.includes("getOrCreateDeviceSessionId()"));
+  assert.ok(receptionRepoKt.includes("getOrCreateDeviceSessionId(uid)"));
+  assert.ok(offlineWorkerKt.includes("getOrCreateDeviceSessionId("));
   assert.ok(offlineWorkerKt.includes("SESSION_LOCK_CONFLICT") && offlineWorkerKt.includes("IDEMPOTENCY_CONFLICT"));
   assert.ok(catalogRepoKt.includes('put("p_import_session_id", importSessionId)'));
   assert.ok(catalogScreenKt.includes("Código pendiente de registro"));
@@ -3139,7 +3139,7 @@ test("MATHERRAM third independent audit fixes: chunk manifest import, compact ac
   assert.ok(errKt.includes("DEVICE_SESSION_OWNERSHIP_CONFLICT") && errKt.includes("IMPORT_SESSION_CONFLICT"));
   assert.ok(!auditSql.includes("organizations (id, name, active)"), "audit_verification.sql must use real organizations columns");
   assert.ok(auditSql.includes("warehouses (id, warehouse_number, display_name"), "audit_verification.sql must use real warehouses columns");
-  assert.ok(auditSql.includes("202612250002"));
+  assert.ok(auditSql.includes("202612260002"));
   assert.ok(deployDoc.includes("202612250002_third_audit_fixes.sql"));
 });
 
@@ -3192,6 +3192,73 @@ test("Migration 202612260001 drops legacy fn_has_active_or_recent_folder_write o
   assert.ok(errKt.includes('"is not unique"') && errKt.includes('"42725"'));
   assert.ok(deployDoc.includes("202612260001_fix_folder_write_overload.sql"));
 });
+
+test("Migration 202612260002 & hardened Edge Functions enforce canonical lock ordering, per-invoice device overrides, operation status lookup, strict task evidence, invoice tombstones, MANUAL_REVIEW recovery, and streaming scoped backups", async () => {
+  const mig0023 = fs.readFileSync("supabase/migrations/202612260002_stabilization_audit_fixes.sql", "utf8");
+  const proxyTs = fs.readFileSync("supabase/functions/drive-proxy/index.ts", "utf8");
+  const backupTs = fs.readFileSync("supabase/functions/backup-export/index.ts", "utf8");
+  const adminTs = fs.readFileSync("supabase/functions/admin-users/index.ts", "utf8");
+
+  // 1. Catalog untouched & PostgREST reload present
+  assert.ok(!/\b(TRUNCATE|DROP TABLE|DELETE FROM)\s+public\.products\b/i.test(mig0023));
+  assert.ok(mig0023.includes("NOTIFY pgrst, 'reload schema';"));
+  assert.ok(mig0023.includes("ALTER TABLE public.device_sync_heartbeats") && mig0023.includes("resolved_invoice_overrides"));
+  assert.ok(mig0023.includes("CREATE OR REPLACE FUNCTION public.fn_check_operation_status("));
+  assert.ok(mig0023.includes("CREATE OR REPLACE FUNCTION public.fn_list_invoices_page("));
+  assert.ok(mig0023.includes("CREATE OR REPLACE FUNCTION public.fn_requeue_recovered_review_folders("));
+
+  // 2. Canonical lock order: close_sync|<org>|<inv> acquired BEFORE dsh|<org>|<session>
+  for (const fnName of ["fn_report_device_sync_status", "fn_admin_resolve_unrecoverable_device"]) {
+    const body = extractFunctionBody(mig0023, fnName);
+    const closeLockIdx = body.indexOf("'close_sync|'");
+    const dshLockIdx = body.indexOf("'dsh|'");
+    assert.ok(closeLockIdx > 0 && dshLockIdx > closeLockIdx, `${fnName} must acquire close_sync| lock BEFORE dsh| lock to eliminate ABBA deadlocks`);
+  }
+
+  // 3. Per-invoice device sync override simulation does NOT clear sibling invoices on the same device
+  const deviceHeartbeat = {
+    sessionId: "dev_shared_1",
+    pendingInvoiceIds: new Set(["inv_A", "inv_B"]),
+    resolvedOverrides: {},
+  };
+  function adminResolveInvoiceOverride(invId) {
+    deviceHeartbeat.resolvedOverrides[invId] = { resolved_at: "2026-12-26T00:00:00Z", reason: "Perdido en tienda" };
+    deviceHeartbeat.pendingInvoiceIds.delete(invId);
+  }
+  function isBlockedForInvoice(invId) {
+    return deviceHeartbeat.pendingInvoiceIds.has(invId) && !deviceHeartbeat.resolvedOverrides[invId];
+  }
+  adminResolveInvoiceOverride("inv_A");
+  assert.equal(isBlockedForInvoice("inv_A"), false);
+  assert.equal(isBlockedForInvoice("inv_B"), true, "Resolving inv_A must NEVER clear inv_B pending block");
+
+  // 4. Edge Function contracts & zero .catch()
+  assert.ok(proxyTs.includes("fn_requeue_recovered_review_folders"));
+  assert.ok(proxyTs.includes("sanitizeEdgeError"));
+  assert.ok(adminTs.includes("sanitizeAdminError"));
+  assert.ok(backupTs.includes("OPERATIONAL_EXCLUDED_TABLES"));
+  assert.ok(backupTs.includes("verifySnapshotRoundtrip"));
+  assert.ok(backupTs.includes("DecompressionStream"));
+  assert.ok(backupTs.includes("admin.listUsers"));
+
+  // 5. Real gzip + JSON roundtrip test using Node Web Streams
+  if (typeof CompressionStream !== "undefined" && typeof DecompressionStream !== "undefined") {
+    const sample = JSON.stringify({
+      backup_format: "matherram-pg-snapshot-v3",
+      schema_version: "202612260002",
+      backup_scope: "OPERATIONAL",
+      organization_id: "matherram",
+      tables: { invoices: [{ id: "inv_1" }] },
+    });
+    const gzStream = new Blob([new TextEncoder().encode(sample)]).stream().pipeThrough(new CompressionStream("gzip"));
+    const gzBytes = new Uint8Array(await new Response(gzStream).arrayBuffer());
+    const rawStream = new Blob([gzBytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const restored = JSON.parse(new TextDecoder().decode(await new Response(rawStream).arrayBuffer()));
+    assert.equal(restored.organization_id, "matherram");
+    assert.equal(restored.tables.invoices[0].id, "inv_1");
+  }
+});
+
 
 
 

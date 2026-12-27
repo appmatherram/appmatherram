@@ -444,6 +444,7 @@ private fun ColumnSelectorDropdown(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clip(MaterialTheme.shapes.small)
                     .border(1.dp, ext.borderStrong, MaterialTheme.shapes.small)
                     .clickable { expanded = true }

@@ -618,9 +618,14 @@ class SafeDeletionQueueRobolectricTest {
 
         val res = edgeClient.deleteReceptionAndDriveFiles("inv_test", "Prueba error SQL")
         assertTrue(res.isFailure)
-        val msg = res.exceptionOrNull()?.message.orEmpty()
-        assertTrue(msg.contains("202612200002_orphan_drive_recovery_and_strict_linking.sql"))
-        assertTrue(msg.contains("drive-proxy"))
+        val ex = res.exceptionOrNull() as? com.example.data.remote.SupabaseException
+        val msg = ex?.message.orEmpty()
+        assertTrue(ex?.isSchemaMissing == true)
+        assertEquals(com.example.data.remote.SupabaseErrorCategory.SCHEMA_MISSING, ex?.category)
+        assertTrue(msg.contains("actualización del servidor", ignoreCase = true))
+        assertFalse(msg.contains(".sql"))
+        assertFalse(msg.contains("evidence_storage_path"))
+        assertFalse(msg.contains("drive-proxy"))
     }
 
     @Test

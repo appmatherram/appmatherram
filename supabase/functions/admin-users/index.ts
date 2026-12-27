@@ -12,6 +12,26 @@ function isStrongPassword(pwd: string): boolean {
   return pwd.length >= 8 && /[a-zA-Z]/.test(pwd) && /[0-9]/.test(pwd);
 }
 
+function sanitizeAdminError(raw: unknown, fallback: string): string {
+  const msg = String(raw ?? "").trim();
+  if (!msg) return fallback;
+  const lower = msg.toLowerCase();
+  if (lower.includes("al menos un administrador") || lower.includes("propia cuenta") || lower.includes("no encontrado")) {
+    return msg;
+  }
+  if (
+    lower.includes("sqlstate") ||
+    lower.includes("pgrst") ||
+    lower.includes("relation \"") ||
+    lower.includes("column \"") ||
+    lower.includes("constraint \"") ||
+    lower.includes("fn_")
+  ) {
+    return fallback;
+  }
+  return msg.length > 240 ? `${msg.slice(0, 237)}...` : msg;
+}
+
 Deno.serve(async (req: Request) => {
   try {
     const authResult = await requireStaffUser(req, ["ADMIN"]);
@@ -86,7 +106,7 @@ Deno.serve(async (req: Request) => {
 
       if (profErr) {
         await adminClient.auth.admin.deleteUser(userId);
-        return jsonResponse({ error: `Error al registrar perfil: ${profErr.message}` }, 500);
+        return jsonResponse({ error: sanitizeAdminError(profErr.message, "No se pudo registrar el perfil del empleado.") }, 500);
       }
 
       const { error: auditErr } = await adminClient.from("audit_logs").insert({
@@ -121,7 +141,7 @@ Deno.serve(async (req: Request) => {
         .eq("organization_id", staff.organizationId)
         .maybeSingle();
       if (targetErr) {
-        return jsonResponse({ error: targetErr.message }, 500);
+        return jsonResponse({ error: sanitizeAdminError(targetErr.message, "No se pudo consultar la cuenta.") }, 500);
       }
       if (!targetProfile || targetProfile.status === "DELETED") {
         return jsonResponse({ error: "Empleado no encontrado en esta organización." }, 404);
@@ -131,7 +151,7 @@ Deno.serve(async (req: Request) => {
         password: newTemporaryPassword,
       });
       if (updAuthErr) {
-        return jsonResponse({ error: updAuthErr.message }, 400);
+        return jsonResponse({ error: sanitizeAdminError(updAuthErr.message, "No se pudo actualizar la contraseña.") }, 400);
       }
 
       const { error: updProfileErr } = await adminClient
@@ -140,7 +160,7 @@ Deno.serve(async (req: Request) => {
         .eq("id", targetUserId)
         .eq("organization_id", staff.organizationId);
       if (updProfileErr) {
-        return jsonResponse({ error: updProfileErr.message }, 500);
+        return jsonResponse({ error: sanitizeAdminError(updProfileErr.message, "No se pudo actualizar el estado de contraseña.") }, 500);
       }
 
       const { error: signOutErr } = await adminClient.auth.admin.signOut(targetUserId, "global");
@@ -188,7 +208,7 @@ Deno.serve(async (req: Request) => {
       });
 
       if (updErr) {
-        const msg = updErr.message ?? "No se pudo actualizar la cuenta.";
+        const msg = sanitizeAdminError(updErr.message, "No se pudo actualizar la cuenta.");
         const status = msg.includes("no encontrado")
           ? 404
           : msg.includes("al menos un Administrador")
@@ -225,7 +245,7 @@ Deno.serve(async (req: Request) => {
         p_reason: reason || "Baja definitiva de usuario desde Panel Administrativo",
       });
       if (delErr) {
-        const msg = delErr.message ?? "No se pudo eliminar al usuario.";
+        const msg = sanitizeAdminError(delErr.message, "No se pudo eliminar al usuario.");
         const status = msg.includes("no encontrado")
           ? 404
           : (msg.includes("al menos un Administrador") || msg.includes("propia cuenta"))
@@ -269,7 +289,7 @@ Deno.serve(async (req: Request) => {
         p_org_id: staff.organizationId,
       });
       if (rpcErr) {
-        return jsonResponse({ error: rpcErr.message }, 500);
+        return jsonResponse({ error: sanitizeAdminError(rpcErr.message, "No se pudieron consultar las métricas del sistema.") }, 500);
       }
       let driveQuota: Record<string, unknown>;
       try {
@@ -295,7 +315,7 @@ Deno.serve(async (req: Request) => {
         p_actor_uid: staff.userId,
       });
       if (pruneErr) {
-        return jsonResponse({ error: pruneErr.message }, 500);
+        return jsonResponse({ error: sanitizeAdminError(pruneErr.message, "No se pudo ejecutar la depuración de registros.") }, 500);
       }
       const { data: dbMetrics } = await adminClient.rpc("fn_get_org_system_health_metrics", {
         p_org_id: staff.organizationId,
@@ -305,8 +325,8 @@ Deno.serve(async (req: Request) => {
 
     return jsonResponse({ error: "Acción administrativa no reconocida." }, 400);
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Error interno en admin-users.";
-    console.error("[admin-users]", message);
-    return jsonResponse({ error: message }, 500);
+    const raw = err instanceof Error ? err.message : "Error interno en admin-users.";
+    console.error("[admin-users]", raw);
+    return jsonResponse({ error: sanitizeAdminError(raw, "No se pudo completar la acción administrativa.") }, 500);
   }
 });

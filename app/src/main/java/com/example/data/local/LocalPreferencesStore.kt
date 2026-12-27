@@ -11,6 +11,7 @@ import com.example.domain.catalog.CodeInterpreter
 import com.example.domain.catalog.WarehouseCatalog
 import com.example.domain.model.LocalCountDraft
 import com.example.domain.model.LocalStorageAllocationDraft
+import com.example.domain.model.MATHERRAM_ORG_ID
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -61,7 +62,9 @@ class LocalPreferencesStore(private val context: Context) {
         val RECENT_WAREHOUSES = stringPreferencesKey("recent_warehouse_ids")
         val CUSTOM_SYNONYMS = stringPreferencesKey("custom_ferreteria_synonyms_json")
         val DEVICE_SESSION_ID = stringPreferencesKey("device_session_id")
+        val DEVICE_SESSION_USER_PREFIX = "device_session_uid_"
         val DRAFT_PREFIX = "count_draft_"
+        val SCOPED_DRAFT_PREFIX = "count_draft_v2_"
     }
 
     val preferences: Flow<UserLocalPreferences> = context.matherramDataStore.data.map { prefs ->
@@ -96,15 +99,31 @@ class LocalPreferencesStore(private val context: Context) {
 
     suspend fun getLoginThrottle(): LoginThrottleState = loginThrottle.first()
 
-    suspend fun getOrCreateDeviceSessionId(): String {
+    /**
+     * Genera y conserva un identificador de sesión de dispositivo distinto por cuenta de usuario.
+     * Si varios empleados usan el mismo teléfono, cada cuenta conserva su propio ID de sesión
+     * para evitar colisiones de `count_locks` o `device_sync_heartbeats`.
+     */
+    suspend fun getOrCreateDeviceSessionId(userId: String = ""): String {
+        val cleanUid = userId.trim()
+        val key = if (cleanUid.isNotBlank()) {
+            stringPreferencesKey("${Keys.DEVICE_SESSION_USER_PREFIX}${cleanUid}")
+        } else {
+            Keys.DEVICE_SESSION_ID
+        }
         var resolved = ""
         context.matherramDataStore.edit { prefs ->
-            val existing = prefs[Keys.DEVICE_SESSION_ID]?.trim().orEmpty()
+            val existing = prefs[key]?.trim().orEmpty()
             if (existing.isNotBlank()) {
                 resolved = existing
             } else {
-                val created = "dev_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-                prefs[Keys.DEVICE_SESSION_ID] = created
+                val suffix = UUID.randomUUID().toString().replace("-", "").take(16)
+                val created = if (cleanUid.isNotBlank()) {
+                    "dev_${cleanUid.take(8)}_$suffix"
+                } else {
+                    "dev_$suffix"
+                }
+                prefs[key] = created
                 resolved = created
             }
         }
@@ -195,12 +214,28 @@ class LocalPreferencesStore(private val context: Context) {
         }
     }
 
-    private fun draftKey(invoiceId: String, itemId: String) =
+    private fun legacyDraftKey(invoiceId: String, itemId: String) =
         stringPreferencesKey("${Keys.DRAFT_PREFIX}${invoiceId}_$itemId")
 
-    suspend fun saveCountDraft(draft: LocalCountDraft) {
+    private fun scopedDraftKey(
+        organizationId: String,
+        ownerUid: String,
+        invoiceId: String,
+        itemId: String,
+    ) = stringPreferencesKey(
+        "${Keys.SCOPED_DRAFT_PREFIX}${organizationId.ifBlank { MATHERRAM_ORG_ID }}_${ownerUid.trim()}_${invoiceId}_$itemId",
+    )
+
+    suspend fun saveCountDraft(
+        draft: LocalCountDraft,
+        ownerUid: String = draft.ownerUid,
+        organizationId: String = draft.organizationId,
+    ) {
+        val effectiveUid = ownerUid.trim()
+        val effectiveOrg = organizationId.ifBlank { MATHERRAM_ORG_ID }
+        val normalized = draft.copy(ownerUid = effectiveUid, organizationId = effectiveOrg)
         val allocArray = JSONArray().apply {
-            draft.allocations.forEach { alloc ->
+            normalized.allocations.forEach { alloc ->
                 put(
                     JSONObject().apply {
                         put("id", alloc.id)
@@ -220,50 +255,128 @@ class LocalPreferencesStore(private val context: Context) {
             }
         }
         val json = JSONObject().apply {
-            put("invoiceId", draft.invoiceId)
-            put("itemId", draft.itemId)
-            put("operationId", draft.operationId)
-            put("productCode", draft.productCode)
-            put("receivedQuantity", draft.receivedQuantity)
-            put("shelfQuantity", draft.shelfQuantity)
-            put("boxOrLotId", draft.boxOrLotId)
-            put("observations", draft.observations)
-            put("evidencePhotoUri", draft.evidencePhotoUri ?: "")
+            put("invoiceId", normalized.invoiceId)
+            put("itemId", normalized.itemId)
+            put("operationId", normalized.operationId)
+            put("productCode", normalized.productCode)
+            put("receivedQuantity", normalized.receivedQuantity)
+            put("shelfQuantity", normalized.shelfQuantity)
+            put("boxOrLotId", normalized.boxOrLotId)
+            put("observations", normalized.observations)
+            put("evidencePhotoUri", normalized.evidencePhotoUri ?: "")
             put("allocations", allocArray)
-            put("pendingUpload", draft.pendingUpload)
-            put("markComplete", draft.markComplete)
-            put("savedAtEpochMs", draft.savedAtEpochMs)
+            put("pendingUpload", normalized.pendingUpload)
+            put("markComplete", normalized.markComplete)
+            put("savedAtEpochMs", normalized.savedAtEpochMs)
+            put("ownerUid", normalized.ownerUid)
+            put("organizationId", normalized.organizationId)
         }.toString()
         context.matherramDataStore.edit { prefs ->
-            prefs[draftKey(draft.invoiceId, draft.itemId)] = json
+            if (effectiveUid.isNotBlank()) {
+                prefs[scopedDraftKey(effectiveOrg, effectiveUid, normalized.invoiceId, normalized.itemId)] = json
+            } else {
+                prefs[legacyDraftKey(normalized.invoiceId, normalized.itemId)] = json
+            }
         }
     }
 
-    fun observeCountDraft(invoiceId: String, itemId: String): Flow<LocalCountDraft?> =
+    fun observeCountDraft(
+        invoiceId: String,
+        itemId: String,
+        ownerUid: String? = null,
+        organizationId: String = MATHERRAM_ORG_ID,
+    ): Flow<LocalCountDraft?> =
         context.matherramDataStore.data.map { prefs ->
-            val raw = prefs[draftKey(invoiceId, itemId)] ?: return@map null
-            parseDraftJson(raw)
+            val cleanUid = ownerUid?.trim()
+            if (cleanUid != null) {
+                if (cleanUid.isBlank()) return@map null
+                val raw = prefs[scopedDraftKey(organizationId, cleanUid, invoiceId, itemId)]
+                    ?: return@map null
+                parseDraftJson(raw)?.takeIf {
+                    it.ownerUid == cleanUid &&
+                        it.organizationId.ifBlank { MATHERRAM_ORG_ID } == organizationId.ifBlank { MATHERRAM_ORG_ID }
+                }
+            } else {
+                val raw = prefs[legacyDraftKey(invoiceId, itemId)] ?: return@map null
+                parseDraftJson(raw)
+            }
         }
 
-    fun observeAllPendingDrafts(): Flow<List<LocalCountDraft>> =
+    fun observeAllPendingDrafts(
+        ownerUid: String? = null,
+        organizationId: String = MATHERRAM_ORG_ID,
+    ): Flow<List<LocalCountDraft>> =
         context.matherramDataStore.data.map { prefs ->
+            val cleanOrg = organizationId.ifBlank { MATHERRAM_ORG_ID }
+            val cleanUid = ownerUid?.trim()
             prefs.asMap().entries
-                .filter { (key, _) -> key.name.startsWith(Keys.DRAFT_PREFIX) }
+                .filter { (key, _) ->
+                    if (cleanUid != null) {
+                        key.name.startsWith(Keys.SCOPED_DRAFT_PREFIX)
+                    } else {
+                        key.name.startsWith(Keys.DRAFT_PREFIX)
+                    }
+                }
                 .mapNotNull { (_, value) -> (value as? String)?.let { parseDraftJson(it) } }
+                .filter { draft ->
+                    if (cleanUid == null) {
+                        true
+                    } else {
+                        cleanUid.isNotBlank() &&
+                            draft.ownerUid == cleanUid &&
+                            draft.organizationId.ifBlank { MATHERRAM_ORG_ID } == cleanOrg
+                    }
+                }
                 .sortedByDescending { it.savedAtEpochMs }
         }
 
-    suspend fun clearCountDraft(invoiceId: String, itemId: String) {
+    fun observeLegacyUnownedDrafts(): Flow<List<LocalCountDraft>> =
+        context.matherramDataStore.data.map { prefs ->
+            prefs.asMap().entries
+                .filter { (key, _) ->
+                    key.name.startsWith(Keys.DRAFT_PREFIX) && !key.name.startsWith(Keys.SCOPED_DRAFT_PREFIX)
+                }
+                .mapNotNull { (_, value) -> (value as? String)?.let { parseDraftJson(it) } }
+                .filter { it.ownerUid.isBlank() }
+                .sortedByDescending { it.savedAtEpochMs }
+        }
+
+    suspend fun clearCountDraft(
+        invoiceId: String,
+        itemId: String,
+        ownerUid: String? = null,
+        organizationId: String = MATHERRAM_ORG_ID,
+    ) {
+        val cleanUid = ownerUid?.trim()
         context.matherramDataStore.edit { prefs ->
-            prefs.remove(draftKey(invoiceId, itemId))
+            if (!cleanUid.isNullOrBlank()) {
+                prefs.remove(scopedDraftKey(organizationId, cleanUid, invoiceId, itemId))
+            } else {
+                prefs.remove(legacyDraftKey(invoiceId, itemId))
+            }
         }
     }
 
-    suspend fun clearCountDraftsForInvoice(invoiceId: String) {
+    suspend fun clearCountDraftsForInvoice(
+        invoiceId: String,
+        ownerUid: String? = null,
+        organizationId: String = MATHERRAM_ORG_ID,
+    ) {
         if (invoiceId.isBlank()) return
-        val prefix = "${Keys.DRAFT_PREFIX}${invoiceId}_"
+        val cleanUid = ownerUid?.trim()
+        val cleanOrg = organizationId.ifBlank { MATHERRAM_ORG_ID }
         context.matherramDataStore.edit { prefs ->
-            val keysToRemove = prefs.asMap().keys.filter { it.name.startsWith(prefix) }
+            val keysToRemove = if (!cleanUid.isNullOrBlank()) {
+                val scopedPrefix = "${Keys.SCOPED_DRAFT_PREFIX}${cleanOrg}_${cleanUid}_${invoiceId}_"
+                prefs.asMap().keys.filter { it.name.startsWith(scopedPrefix) }
+            } else {
+                val legacyPrefix = "${Keys.DRAFT_PREFIX}${invoiceId}_"
+                val anyScopedSuffix = "_${invoiceId}_"
+                prefs.asMap().keys.filter { k ->
+                    k.name.startsWith(legacyPrefix) ||
+                        (k.name.startsWith(Keys.SCOPED_DRAFT_PREFIX) && k.name.contains(anyScopedSuffix))
+                }
+            }
             keysToRemove.forEach { prefs.remove(it) }
         }
     }
@@ -328,6 +441,8 @@ class LocalPreferencesStore(private val context: Context) {
             pendingUpload = obj.optBoolean("pendingUpload", false),
             markComplete = obj.optBoolean("markComplete", false),
             savedAtEpochMs = obj.optLong("savedAtEpochMs", 0L),
+            ownerUid = obj.optString("ownerUid", ""),
+            organizationId = obj.optString("organizationId", MATHERRAM_ORG_ID).ifBlank { MATHERRAM_ORG_ID },
         )
     }.getOrNull()
 }

@@ -140,6 +140,7 @@ fun PdfImportScreen(
     onConfirmRegister: (savePendingValidation: Boolean, overrideReason: String?) -> Unit,
     onOpenExistingInvoice: (String) -> Unit,
     onReset: () -> Unit,
+    onIncompleteOcrConfirmedChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val ext = MatherramTheme.colors
@@ -511,12 +512,19 @@ fun PdfImportScreen(
                             it.associationStatus == ProductAssociationStatus.DOUBTFUL_MATCH ||
                             it.internalProductId.isNullOrBlank()
                     }
+                    val unreviewedFractionalCount = activeDraftItems.count {
+                        it.decimalQuantity != null &&
+                            kotlin.math.abs(it.decimalQuantity - kotlin.math.floor(it.decimalQuantity)) > 0.0001 &&
+                            it.doubtfulData
+                    }
+                    val ocrGateSatisfied = reviewState.failedOcrPages.isEmpty() || reviewState.incompleteOcrConfirmed
                     val canProceedDuplicate = duplicate == null ||
                         (account.roleEnum.canManageSettings() && settings.allowAdminDuplicateOverride && duplicateOverrideReason.trim().length >= 8)
                     val validHeader = folioInput.isNotBlank() && supplierInput.isNotBlank() && dateInput.isNotBlank() &&
                         activeDraftItems.isNotEmpty() && activeDraftItems.none { it.productCode.isBlank() }
                     val canOpenReceptionNow = isOnline && validHeader && canProceedDuplicate &&
-                        !reviewState.isSaving && incompatibleCount == 0 && unresolvedAssociationCount == 0
+                        !reviewState.isSaving && incompatibleCount == 0 && unresolvedAssociationCount == 0 &&
+                        unreviewedFractionalCount == 0 && ocrGateSatisfied
 
                     Column(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
@@ -714,6 +722,32 @@ fun PdfImportScreen(
                                         color = ext.statusReview,
                                     )
                                 }
+                                if (reviewState.failedOcrPages.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(MaterialTheme.shapes.small)
+                                            .background(ext.statusIncidentSurface)
+                                            .border(1.dp, ext.statusIncident.copy(alpha = 0.5f), MaterialTheme.shapes.small)
+                                            .clickable { onIncompleteOcrConfirmedChange(!reviewState.incompleteOcrConfirmed) }
+                                            .padding(horizontal = MatherramSpacing.sm, vertical = MatherramSpacing.xs)
+                                            .testTag("pdf_incomplete_ocr_confirm_row"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+                                    ) {
+                                        Checkbox(
+                                            checked = reviewState.incompleteOcrConfirmed,
+                                            onCheckedChange = onIncompleteOcrConfirmedChange,
+                                            modifier = Modifier.minimumInteractiveComponentSize(),
+                                        )
+                                        Text(
+                                            text = "Páginas sin lectura automática (${reviewState.failedOcrPages.joinToString(", ")}). Confirmo que las revisé manualmente.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = ext.statusIncident,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
@@ -858,8 +892,20 @@ fun PdfImportScreen(
                                 text = if (item.excludedNonInventory) {
                                     "Excluida (${item.exclusionReason ?: "No inventariable"})"
                                 } else {
-                                    "Facturado: ${item.expectedQuantity} ${item.unitOfMeasure}" +
-                                        if (item.conversionFactor > 1) " (orig. ${item.originalQuantity} ${item.originalUnitOfMeasure} × ${item.conversionFactor})" else ""
+                                    val origQtyTxt = item.originalQuantityText?.takeIf { it.isNotBlank() }
+                                    val baseLabel = if (origQtyTxt != null && item.conversionFactor == 1) {
+                                        "Facturado: $origQtyTxt ${item.originalUnitOfMeasure} (entero sugerido: ${item.expectedQuantity} ${item.unitOfMeasure})"
+                                    } else {
+                                        "Facturado: ${item.expectedQuantity} ${item.unitOfMeasure}" +
+                                            if (item.conversionFactor > 1) " (orig. ${origQtyTxt ?: item.originalQuantity.toString()} ${item.originalUnitOfMeasure} × ${item.conversionFactor})" else ""
+                                    }
+                                    val priceSuffix = listOfNotNull(
+                                        item.unitPrice?.let { "P.U. ${String.format(java.util.Locale.US, "%.2f", it)}" },
+                                        item.lineSubtotal?.let { "Imp. ${String.format(java.util.Locale.US, "%.2f", it)}" },
+                                        item.lineDiscount?.takeIf { it > 0.0 }?.let { "Desc. ${String.format(java.util.Locale.US, "%.2f", it)}" },
+                                        item.lineTax?.takeIf { it > 0.0 }?.let { "IVA ${String.format(java.util.Locale.US, "%.2f", it)}" },
+                                    ).joinToString(" · ")
+                                    if (priceSuffix.isNotBlank()) "$baseLabel\n$priceSuffix" else baseLabel
                                 },
                                 style = MatherramTheme.opTypography.tableNumber,
                                 color = if (item.excludedNonInventory) ext.textTertiary else MaterialTheme.colorScheme.onSurface,
@@ -943,19 +989,25 @@ fun PdfImportScreen(
                                 .padding(MatherramSpacing.md),
                             verticalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
                         ) {
-                            if (incompatibleCount > 0 || unresolvedAssociationCount > 0) {
+                            if (incompatibleCount > 0 || unresolvedAssociationCount > 0 || unreviewedFractionalCount > 0 || !ocrGateSatisfied) {
                                 Text(
                                     text = buildString {
+                                        if (!ocrGateSatisfied) {
+                                            append("Faltan páginas por revisar manualmente (${reviewState.failedOcrPages.joinToString(", ")}). ")
+                                        }
+                                        if (unreviewedFractionalCount > 0) {
+                                            append("$unreviewedFractionalCount partida(s) con cantidad decimal sin convertir o confirmar. ")
+                                        }
                                         if (incompatibleCount > 0) {
                                             append("$incompatibleCount partida(s) incompatibles bloquean el paso directo a recepción. ")
                                         }
                                         if (unresolvedAssociationCount > 0) {
                                             append("$unresolvedAssociationCount partida(s) sin asociación confirmada en catálogo. ")
                                         }
-                                        append("Asocia un producto compatible, marca No inventariable o guarda en espera de autorización.")
+                                        append("Resuelve las advertencias, asocia un producto compatible o guarda en espera de autorización.")
                                     },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (incompatibleCount > 0) ext.statusIncident else ext.statusReview,
+                                    color = if (incompatibleCount > 0 || !ocrGateSatisfied || unreviewedFractionalCount > 0) ext.statusIncident else ext.statusReview,
                                     modifier = Modifier.testTag("pdf_association_gate_banner"),
                                 )
                             }
@@ -982,7 +1034,8 @@ fun PdfImportScreen(
                                         if (duplicate != null) duplicateOverrideReason.trim() else null,
                                     )
                                 },
-                                enabled = isOnline && validHeader && canProceedDuplicate && !reviewState.isSaving,
+                                enabled = isOnline && validHeader && canProceedDuplicate && !reviewState.isSaving &&
+                                    unreviewedFractionalCount == 0 && ocrGateSatisfied,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }

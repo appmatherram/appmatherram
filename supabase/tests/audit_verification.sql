@@ -175,16 +175,20 @@ BEGIN
     PERFORM set_config('request.jwt.claim.sub', v_admin_id::text, TRUE);
     PERFORM set_config('request.jwt.claim.role', 'authenticated', TRUE);
 
-    -- 2A. Backend capabilities RPC must report schema 202612250002 & all flags
+    -- 2A. Backend capabilities RPC must report schema 202612260002 & all flags
     v_caps := public.fn_get_backend_capabilities();
-    IF v_caps->>'schema_version' <> '202612250002'
+    IF v_caps->>'schema_version' <> '202612260002'
        OR COALESCE((v_caps->>'supports_definitive_shortage')::boolean, FALSE) IS NOT TRUE
        OR COALESCE((v_caps->>'supports_dual_sha_duplicate_check')::boolean, FALSE) IS NOT TRUE
        OR COALESCE((v_caps->>'supports_chunk_manifest_import')::boolean, FALSE) IS NOT TRUE
        OR COALESCE((v_caps->>'supports_compact_batch_response')::boolean, FALSE) IS NOT TRUE
        OR COALESCE((v_caps->>'supports_server_compatibility_check')::boolean, FALSE) IS NOT TRUE
        OR COALESCE((v_caps->>'supports_admin_unrecoverable_device')::boolean, FALSE) IS NOT TRUE
-       OR COALESCE((v_caps->>'supports_strict_evidence_category')::boolean, FALSE) IS NOT TRUE THEN
+       OR COALESCE((v_caps->>'supports_strict_evidence_category')::boolean, FALSE) IS NOT TRUE
+       OR COALESCE((v_caps->>'supports_invoice_pagination')::boolean, FALSE) IS NOT TRUE
+       OR COALESCE((v_caps->>'supports_operation_status_check')::boolean, FALSE) IS NOT TRUE
+       OR COALESCE((v_caps->>'supports_per_invoice_device_override')::boolean, FALSE) IS NOT TRUE
+       OR COALESCE((v_caps->>'supports_scoped_backups')::boolean, FALSE) IS NOT TRUE THEN
         RAISE EXCEPTION 'CAPABILITY ASSERTION FAILED: %', v_caps;
     END IF;
 
@@ -738,13 +742,21 @@ BEGIN
 
     PERFORM public.fn_finish_my_participation(v_inv_id);
 
-    -- 2H. Multi-device sync >15 min (NO timeout bypass), session ownership conflict, SUPERVISOR denial, ADMIN resolution
+    -- Check fn_check_operation_status for lost HTTP recovery
+    IF NOT COALESCE((public.fn_check_operation_status('op_mov_95_' || v_inv_id, 'RECORD_MOVEMENT')->>'applied')::boolean, FALSE) THEN
+        RAISE EXCEPTION 'OP STATUS CHECK FAILED: applied op_mov_95 not reported as applied';
+    END IF;
+    IF COALESCE((public.fn_check_operation_status('op_never_ran_' || v_inv_id, 'RECORD_MOVEMENT')->>'applied')::boolean, TRUE) THEN
+        RAISE EXCEPTION 'OP STATUS CHECK FAILED: unknown op reported as applied';
+    END IF;
+
+    -- 2H. Multi-device sync >15 min (NO timeout bypass), session ownership conflict, SUPERVISOR denial, per-invoice ADMIN resolution
     PERFORM set_config('request.jwt.claim.sub', v_emp_id::text, TRUE);
     PERFORM public.fn_report_device_sync_status(
         'sess_emp_offline',
         2,
         0,
-        jsonb_build_array(v_inv_id),
+        jsonb_build_array(v_inv_id, 'inv_other_still_pending'),
         'Sin conexión temporal'
     );
 
@@ -800,18 +812,34 @@ BEGIN
         RAISE EXCEPTION 'ADMIN ROLE ASSERTION FAILED: SUPERVISOR was allowed to resolve unrecoverable device';
     END IF;
 
-    -- Admin resolves unrecoverable device with auditable reason -> closure now succeeds as CLOSED_WITH_INCIDENTS
+    -- Admin resolves unrecoverable device ONLY for v_inv_id -> v_inv_id closes, while inv_other_still_pending remains blocked!
     PERFORM set_config('request.jwt.claim.sub', v_admin_id::text, TRUE);
     PERFORM public.fn_admin_resolve_unrecoverable_device(
         'sess_emp_offline',
         v_inv_id,
         'Dispositivo dañado físicamente en andén sin respaldo local'
     );
+    IF jsonb_array_length(public.fn_list_blocking_device_heartbeats('inv_other_still_pending')) < 1 THEN
+        RAISE EXCEPTION 'PER_INVOICE OVERRIDE FAILED: resolving v_inv_id cleared unrelated pending invoice';
+    END IF;
     IF (public.fn_close_reception(v_inv_id, 'Cierre tras autorización administrativa de dispositivo irrecuperable'))->>'status' <> 'CLOSED_WITH_INCIDENTS' THEN
         RAISE EXCEPTION 'CLOSURE STATUS ASSERTION FAILED: expected CLOSED_WITH_INCIDENTS';
     END IF;
 
-    -- 2I. Safe Drive parent folder cleanup check (allows emptied MATHERRAM/Evidencias/<folder> in current run, protects root)
+    -- Verify fn_list_invoices_page pagination returns created invoice cleanly
+    IF jsonb_array_length(COALESCE((public.fn_list_invoices_page('ALL', 'F-AUD-100', NULL, NULL, 20, 0))->'items', '[]'::jsonb)) < 1 THEN
+        RAISE EXCEPTION 'INVOICE PAGINATION ASSERTION FAILED: fn_list_invoices_page missed F-AUD-100';
+    END IF;
+
+    -- 2I. Safe Drive parent folder cleanup check (canonical 7-arg signature ONLY; zero ambiguous overloads)
+    IF (
+        SELECT COUNT(*) FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proname = 'fn_has_active_or_recent_folder_write'
+    ) <> 1 THEN
+        RAISE EXCEPTION 'OVERLOAD ASSERTION FAILED: expected single fn_has_active_or_recent_folder_write function';
+    END IF;
+
     v_cleanup_check := public.fn_has_active_or_recent_folder_write(
         v_main_org_id,
         'fold_parent_test',
@@ -824,16 +852,6 @@ BEGIN
     IF COALESCE((v_cleanup_check->>'blocked')::boolean, TRUE) THEN
         RAISE EXCEPTION 'DRIVE PARENT CLEANUP ASSERTION FAILED: emptied hierarchy folder unexpectedly blocked: %', v_cleanup_check;
     END IF;
-
-    -- 6-arg overload regression check: fn_classify_empty_drive_folders calls 6-arg (text, text, text, unknown, int, unknown)
-    PERFORM public.fn_has_active_or_recent_folder_write(
-        v_main_org_id,
-        'fold_parent_6arg',
-        'MATHERRAM/Evidencias/2026/Diciembre',
-        NULL,
-        120,
-        NULL
-    );
 
     -- Verify fn_classify_empty_drive_folders succeeds unambiguously under service_role for active ADMIN
     PERFORM set_config('request.jwt.claim.role', 'service_role', TRUE);

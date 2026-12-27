@@ -198,7 +198,8 @@ class SupabaseDriveIntegrationTest {
 
         val expired = SupabaseHttpClient.mapHttpError(401, """{"error_description":"JWT expired"}""")
         assertTrue(expired.isAuthExpired)
-        assertTrue(expired.message.contains("JWT expired"))
+        assertTrue(expired.message.contains("sesión expiró", ignoreCase = true))
+        assertFalse(expired.message.contains("JWT", ignoreCase = true))
 
         val forbidden = SupabaseHttpClient.mapHttpError(403, "")
         assertFalse(forbidden.isServerPaused)
@@ -399,7 +400,9 @@ class SupabaseDriveIntegrationTest {
         )
         assertTrue(pgrst202Keyset.isSchemaMissing)
         assertEquals(com.example.data.remote.SupabaseErrorCategory.SCHEMA_MISSING, pgrst202Keyset.category)
-        assertTrue(pgrst202Keyset.message.contains("compatibilidad local", ignoreCase = true))
+        assertTrue(pgrst202Keyset.message.contains("actualización del servidor", ignoreCase = true))
+        assertFalse(pgrst202Keyset.message.contains("fn_get_catalog_delta_keyset"))
+        assertFalse(pgrst202Keyset.message.contains("PGRST202"))
 
         val pg42883 = SupabaseHttpClient.mapHttpError(
             400,

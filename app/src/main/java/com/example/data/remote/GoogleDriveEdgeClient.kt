@@ -32,6 +32,10 @@ data class BackupExportResult(
     val fileName: String,
     val sha256: String,
     val byteSize: Long,
+    val backupScope: String = "OPERATIONAL",
+    val verifiedRestoreReady: Boolean = false,
+    val tableCounts: Map<String, Int> = emptyMap(),
+    val warnings: List<String> = emptyList(),
 )
 
 data class FolderCleanupItem(
@@ -329,20 +333,42 @@ class GoogleDriveEdgeClient(
         )
     }
 
-    suspend fun triggerBackupToDrive(): Result<BackupExportResult> = runCatching {
+    suspend fun triggerBackupToDrive(
+        scope: String = "OPERATIONAL",
+        verifyRoundtrip: Boolean = true,
+    ): Result<BackupExportResult> = runCatching {
+        val cleanScope = if (scope.equals("FULL", ignoreCase = true)) "FULL" else "OPERATIONAL"
+        val payload = JSONObject().apply {
+            put("scope", cleanScope)
+            put("verify", verifyRoundtrip)
+        }.toString()
         val raw = httpClient.callEdgeFunctionRaw(
             functionName = "backup-export",
             method = "POST",
-            body = "{}".toRequestBody(JSON_MEDIA),
+            body = payload.toRequestBody(JSON_MEDIA),
         ).decodeToString()
         val json = JSONObject(raw)
+        val countsObj = json.optJSONObject("tableCounts")
+        val countsMap = buildMap<String, Int> {
+            countsObj?.keys()?.forEach { key ->
+                put(key, countsObj.optInt(key, 0))
+            }
+        }
+        val warningsArr = json.optJSONArray("warnings")
+        val warningsList = if (warningsArr != null) {
+            List(warningsArr.length()) { idx -> warningsArr.optString(idx, "") }.filter { it.isNotBlank() }
+        } else emptyList()
         BackupExportResult(
             manifestId = json.getString("manifestId"),
             driveFileId = json.getString("driveFileId"),
             folderPath = json.optString("folderPath", "MATHERRAM/Respaldos"),
             fileName = json.getString("fileName"),
             sha256 = json.optString("sha256", ""),
-            byteSize = json.optLong("byteSize", 0L),
+            byteSize = json.optLong("compressedBytes", json.optLong("byteSize", 0L)),
+            backupScope = json.optString("backupScope", cleanScope),
+            verifiedRestoreReady = json.optBoolean("verifiedRestoreReady", json.optBoolean("verified", false)),
+            tableCounts = countsMap,
+            warnings = warningsList,
         )
     }
 
@@ -439,16 +465,20 @@ class GoogleDriveEdgeClient(
         err: SupabaseException,
         unsupportedActionMsg: String,
     ): SupabaseException {
-        if (err.httpStatus == 400 && err.message.contains("evidence_storage_path", ignoreCase = true)) {
+        if (err.isSchemaMissing || (err.httpStatus == 400 && err.message.contains("evidence_storage_path", ignoreCase = true))) {
             return SupabaseException(
                 httpStatus = 400,
-                message = "Falta desplegar en Supabase la migración '202612200002_orphan_drive_recovery_and_strict_linking.sql' (corrige evidence_storage_path en reception_allocations) y la Edge Function 'drive-proxy'.",
+                message = "El servicio de almacenamiento requiere una actualización del servidor para completar esta operación.",
+                isSchemaMissing = true,
+                category = SupabaseErrorCategory.SCHEMA_MISSING,
+                errorCode = "BACKEND_CAPABILITY_MISSING",
             )
         }
         if (err.httpStatus == 400 && err.message.contains("Acción no soportada", ignoreCase = true)) {
             return SupabaseException(
                 httpStatus = 400,
                 message = unsupportedActionMsg,
+                category = SupabaseErrorCategory.VALIDATION_ERROR,
             )
         }
         return err

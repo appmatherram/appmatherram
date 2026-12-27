@@ -185,9 +185,13 @@ fun BarcodeScannerScreen(
         if (prefs.scannerBeepEnabled && toneGenerator == null) {
             toneGenerator = withContext(Dispatchers.IO) {
                 try {
-                    ToneGenerator(AudioManager.STREAM_NOTIFICATION, 85)
+                    ToneGenerator(AudioManager.STREAM_MUSIC, 100)
                 } catch (_: Exception) {
-                    null
+                    try {
+                        ToneGenerator(AudioManager.STREAM_NOTIFICATION, 100)
+                    } catch (_: Exception) {
+                        null
+                    }
                 }
             }
         }
@@ -209,8 +213,12 @@ fun BarcodeScannerScreen(
     fun triggerFeedback() {
         if (prefs.scannerBeepEnabled) {
             try {
-                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 110)
+                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP2, 150)
             } catch (_: Exception) {
+                try {
+                    toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+                } catch (_: Exception) {
+                }
             }
         }
         if (prefs.scannerHapticsEnabled) {

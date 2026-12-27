@@ -26,6 +26,7 @@ import com.example.data.sync.OfflineSyncWorker
 import com.example.data.sync.PendingSyncOp
 import com.example.data.sync.SyncOpType
 import com.example.domain.catalog.CodeInterpreter
+import com.example.domain.catalog.WarehouseCatalog
 import com.example.domain.model.AuditLog
 import com.example.domain.model.BarcodeMapping
 import com.example.domain.model.CountLock
@@ -39,6 +40,7 @@ import com.example.domain.model.InvoiceItem
 import com.example.domain.model.InvoiceSourceType
 import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.ItemCountStatus
+import com.example.domain.model.LocalStorageAllocationDraft
 import com.example.domain.model.MATHERRAM_ORG_ID
 import com.example.domain.model.NotificationType
 import com.example.domain.model.ParticipantStatus
@@ -124,6 +126,7 @@ class ReceptionRepository(
     internal val auth: FirebaseAuth = Firebase.auth,
     internal val appContext: Context? = null,
     internal val realtimeClient: SupabaseRealtimeClient? = null,
+    internal val httpClientOverride: SupabaseHttpClient? = null,
 ) {
     constructor(context: Context, realtimeClient: SupabaseRealtimeClient? = null) : this(
         FirebaseFirestore.getInstance(
@@ -134,10 +137,10 @@ class ReceptionRepository(
     )
 
     internal val useSupabase: Boolean
-        get() = SupabaseConfig.isConfigured && appContext != null
+        get() = httpClientOverride != null || (SupabaseConfig.isConfigured && appContext != null)
 
     internal fun supabaseHttp(): SupabaseHttpClient =
-        SupabaseHttpClient.getInstance(requireNotNull(appContext))
+        httpClientOverride ?: SupabaseHttpClient.getInstance(requireNotNull(appContext))
 
     internal fun localCache(): CatalogLocalCache? =
         appContext?.let { CatalogLocalCache.getInstance(it) }
@@ -234,6 +237,60 @@ class ReceptionRepository(
                     throw error
                 },
             )
+        }
+    }
+
+    suspend fun fetchInvoicesPage(
+        statusFilter: String = "ALL",
+        searchQuery: String = "",
+        dateFromIso: String? = null,
+        dateToIso: String? = null,
+        limit: Int = 60,
+        offset: Int = 0,
+    ): Result<Pair<List<Invoice>, Boolean>> {
+        val safeLimit = limit.coerceIn(1, 200)
+        val safeOffset = offset.coerceAtLeast(0)
+        if (!useSupabase) {
+            return Result.success(emptyList<Invoice>() to false)
+        }
+        return try {
+            requireUserId()
+            val http = supabaseHttp()
+            val raw = try {
+                http.rpc(
+                    "fn_list_invoices_page",
+                    JSONObject().apply {
+                        put("p_status", statusFilter.ifBlank { "ALL" })
+                        put("p_search", searchQuery.trim())
+                        if (!dateFromIso.isNullOrBlank()) put("p_date_from", dateFromIso)
+                        if (!dateToIso.isNullOrBlank()) put("p_date_to", dateToIso)
+                        put("p_limit", safeLimit)
+                        put("p_offset", safeOffset)
+                    },
+                )
+            } catch (err: SupabaseException) {
+                if (!err.isSchemaMissing) throw err
+                val arr = http.restGet(
+                    "invoices",
+                    mapOf(
+                        "organization_id" to "eq.$MATHERRAM_ORG_ID",
+                        "order" to "created_at.desc",
+                        "limit" to safeLimit.toString(),
+                        "offset" to safeOffset.toString(),
+                    ),
+                )
+                val fallbackList = List(arr.length()) { arr.optJSONObject(it).toInvoice() }
+                return Result.success(fallbackList to (fallbackList.size >= safeLimit))
+            }
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("items") ?: JSONArray()
+            val list = List(arr.length()) { arr.optJSONObject(it).toInvoice() }
+            val hasMore = if (obj.has("has_more")) obj.optBoolean("has_more", false) else list.size >= safeLimit
+            Result.success(list to hasMore)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -1330,6 +1387,9 @@ class ReceptionRepository(
         pdfFileName: String,
         localPdfPath: String,
         pageCount: Int,
+        extractedSupplierRfc: String? = null,
+        extractedFolio: String? = null,
+        extractedFiscalUuid: String? = null,
     ): Result<Unit> {
         val path = "invoices/$invoiceId"
         return try {
@@ -1342,6 +1402,39 @@ class ReceptionRepository(
                 val inv = arr.optJSONObject(0)?.toInvoice()
                     ?: return Result.failure(IllegalStateException("Factura no encontrada."))
                 require(!inv.statusEnum.isTerminal()) { "La factura ya está cerrada." }
+
+                val invRfc = inv.supplierRfc.orEmpty().trim().uppercase()
+                val pdfRfc = extractedSupplierRfc.orEmpty().trim().uppercase()
+                if (invRfc.isNotBlank() && pdfRfc.isNotBlank() && invRfc != pdfRfc) {
+                    return Result.failure(
+                        IllegalArgumentException(
+                            "El PDF seleccionado pertenece a otro RFC ($pdfRfc) distinto al de la factura XML ($invRfc).",
+                        ),
+                    )
+                }
+
+                val invUuid = inv.fiscalUuid.orEmpty().trim().uppercase()
+                val pdfUuid = extractedFiscalUuid.orEmpty().trim().uppercase()
+                if (invUuid.isNotBlank() && pdfUuid.isNotBlank() && invUuid != pdfUuid) {
+                    return Result.failure(
+                        IllegalArgumentException(
+                            "El folio fiscal del PDF no coincide con el XML de esta factura.",
+                        ),
+                    )
+                }
+
+                val invFolioNorm = inv.folio.uppercase().replace(Regex("[^A-Z0-9]"), "")
+                val pdfFolioNorm = extractedFolio.orEmpty().uppercase().replace(Regex("[^A-Z0-9]"), "")
+                if (invFolioNorm.isNotBlank() && pdfFolioNorm.isNotBlank() &&
+                    !invFolioNorm.contains(pdfFolioNorm) && !pdfFolioNorm.contains(invFolioNorm)
+                ) {
+                    return Result.failure(
+                        IllegalArgumentException(
+                            "El folio del PDF (${extractedFolio.orEmpty()}) no coincide con el de la factura (${inv.folio}).",
+                        ),
+                    )
+                }
+
                 var uploadedPdf: EvidencePhotoManager.UploadedInvoiceDocument? = null
                 if (localPdfPath.isNotBlank()) {
                     val pdfFile = File(localPdfPath)
@@ -2462,7 +2555,7 @@ class ReceptionRepository(
 
         val effectiveSessionId = sessionId.trim().ifBlank {
             appContext?.let { ctx ->
-                runCatching { LocalPreferencesStore(ctx).getOrCreateDeviceSessionId() }.getOrNull()
+                runCatching { LocalPreferencesStore(ctx).getOrCreateDeviceSessionId(uid) }.getOrNull()
             }.orEmpty().ifBlank { "dev_${cleanOpId.take(16)}" }
         }
 
@@ -2510,6 +2603,8 @@ class ReceptionRepository(
                             itemId = itemId,
                             opType = SyncOpType.RECORD_MOVEMENT,
                             payloadJson = rpcPayload.toString(),
+                            ownerUid = uid,
+                            organizationId = actor.organizationId.ifBlank { MATHERRAM_ORG_ID },
                         ),
                     )
                     OfflineSyncWorker.schedule(appContext, immediate = false)
@@ -2521,6 +2616,243 @@ class ReceptionRepository(
                 )
             }
             Result.failure(e)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun enqueueDurableMovementWithPhotos(
+        actor: UserAccount,
+        invoiceId: String,
+        itemId: String,
+        operationId: String,
+        receivedQuantity: Int,
+        shelfQuantity: Int,
+        allocations: List<LocalStorageAllocationDraft>,
+        existingInvoicePhotos: List<EvidencePhotoRecord>,
+        receptionLabel: String,
+        zeroConfirmed: Boolean,
+        observations: String,
+        boxOrLotId: String,
+        sessionId: String = "",
+        markComplete: Boolean = false,
+        scheduleWorker: Boolean = true,
+    ): Result<Unit> {
+        val cache = localCache()
+            ?: return Result.failure(IllegalStateException("Caché local no disponible."))
+        return try {
+            val uid = actor.userId.trim().ifBlank { requireUserId() }
+            val orgId = actor.organizationId.trim().ifBlank { MATHERRAM_ORG_ID }
+            val cleanOpId = operationId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120)
+            require(cleanOpId.length >= 6) { "Identificador de operación inválido." }
+
+            val activeAllocs = allocations.filter { it.quantity > 0 && it.warehouseId.isNotBlank() }
+            val warehouseQty = activeAllocs.sumOf { it.quantity }
+            require(shelfQuantity + warehouseQty == receivedQuantity) {
+                "La suma de anaquel ($shelfQuantity) y bodegas ($warehouseQty) debe coincidir con $receivedQuantity piezas."
+            }
+
+            val effectiveSessionId = sessionId.trim().ifBlank {
+                appContext?.let { ctx ->
+                    runCatching { LocalPreferencesStore(ctx).getOrCreateDeviceSessionId(uid) }.getOrNull()
+                }.orEmpty().ifBlank { "dev_${cleanOpId.take(16)}" }
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val photoOpsToQueue = mutableListOf<PendingSyncOp>()
+            val allocsJson = JSONArray()
+            val evidenceIdsJson = JSONArray()
+            val evidencePhotosJson = JSONArray()
+            var previousPhotoOpId: String? = null
+
+            for ((idx, alloc) in activeAllocs.withIndex()) {
+                val loc = WarehouseCatalog.findById(alloc.warehouseId) ?: continue
+                val effectiveBox = alloc.boxOrLotId.ifBlank { boxOrLotId }.trim().ifBlank { null }
+
+                if (!alloc.uploadedStoragePath.isNullOrBlank()) {
+                    val photoId = alloc.uploadedPhotoId?.takeIf { it.isNotBlank() }
+                        ?: "ev_${cleanOpId.take(12)}_$idx"
+                    evidenceIdsJson.put(photoId)
+                    allocsJson.put(
+                        JSONObject().apply {
+                            put("warehouseId", loc.id)
+                            put("warehouseName", loc.displayName)
+                            put("quantity", alloc.quantity.toLong())
+                            if (effectiveBox != null) put("boxOrLotId", effectiveBox)
+                            put("evidencePhotoId", photoId)
+                            put("evidenceStoragePath", alloc.uploadedStoragePath)
+                        },
+                    )
+                    evidencePhotosJson.put(
+                        JSONObject().apply {
+                            put("id", photoId)
+                            put("photo_id", photoId)
+                            put("invoice_id", invoiceId)
+                            put("item_id", itemId)
+                            put("movement_id", cleanOpId)
+                            put("warehouse_id", loc.id)
+                            if (effectiveBox != null) put("box_or_lot_id", effectiveBox)
+                            put("stored_quantity", alloc.quantity.toLong())
+                            put("employee_uid", uid)
+                            put("employee_name", actor.displayName.take(120))
+                            put("storage_path", alloc.uploadedStoragePath)
+                            put("compressed_bytes", alloc.compressedBytes)
+                            put("legibility_exception_used", alloc.legibilityExceptionUsed)
+                            if (!alloc.reusedFromPhotoId.isNullOrBlank()) put("reused_from_photo_id", alloc.reusedFromPhotoId)
+                            put("status", "CONFIRMED")
+                            put("organization_id", orgId)
+                        },
+                    )
+                } else if (!alloc.compressedPhotoPath.isNullOrBlank()) {
+                    val compFile = File(alloc.compressedPhotoPath)
+                    require(compFile.exists() && compFile.length() > 0L) {
+                        "Falta el archivo comprimido de la foto para ${loc.displayName}."
+                    }
+                    val derivedPhotoId = compFile.nameWithoutExtension
+                    val photoOpId = "evop_${cleanOpId.take(24)}_${idx}_$derivedPhotoId"
+                        .replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
+                        .take(120)
+
+                    photoOpsToQueue.add(
+                        PendingSyncOp(
+                            operationId = photoOpId,
+                            invoiceId = invoiceId,
+                            itemId = itemId,
+                            opType = SyncOpType.UPLOAD_EVIDENCE_PHOTO,
+                            payloadJson = JSONObject().apply {
+                                put("photoId", derivedPhotoId)
+                                put("localFilePath", compFile.absolutePath)
+                                put("fileName", "${derivedPhotoId}.jpg")
+                                put("mimeType", "image/jpeg")
+                                put("warehouseId", loc.id)
+                                put("storedQuantity", alloc.quantity.toLong())
+                                put("movementOperationId", cleanOpId)
+                                put("receptionLabel", receptionLabel)
+                            }.toString(),
+                            ownerUid = uid,
+                            organizationId = orgId,
+                            dependsOnOpId = previousPhotoOpId,
+                        ),
+                    )
+                    previousPhotoOpId = photoOpId
+                    evidenceIdsJson.put(derivedPhotoId)
+                    allocsJson.put(
+                        JSONObject().apply {
+                            put("warehouseId", loc.id)
+                            put("warehouseName", loc.displayName)
+                            put("quantity", alloc.quantity.toLong())
+                            if (effectiveBox != null) put("boxOrLotId", effectiveBox)
+                            put("evidencePhotoId", derivedPhotoId)
+                        },
+                    )
+                    evidencePhotosJson.put(
+                        JSONObject().apply {
+                            put("id", derivedPhotoId)
+                            put("photo_id", derivedPhotoId)
+                            put("invoice_id", invoiceId)
+                            put("item_id", itemId)
+                            put("movement_id", cleanOpId)
+                            put("warehouse_id", loc.id)
+                            if (effectiveBox != null) put("box_or_lot_id", effectiveBox)
+                            put("stored_quantity", alloc.quantity.toLong())
+                            put("employee_uid", uid)
+                            put("employee_name", actor.displayName.take(120))
+                            put("compressed_bytes", compFile.length())
+                            put("legibility_exception_used", alloc.legibilityExceptionUsed)
+                            put("status", "CONFIRMED")
+                            put("organization_id", orgId)
+                        },
+                    )
+                } else if (!alloc.reusedFromPhotoId.isNullOrBlank()) {
+                    val reusedSource = existingInvoicePhotos.firstOrNull {
+                        it.photoId == alloc.reusedFromPhotoId && it.invoiceId == invoiceId
+                    } ?: return Result.failure(
+                        IllegalStateException("No se encontró la fotografía reutilizada para ${loc.displayName}."),
+                    )
+                    val newPhotoId = "ev_${cleanOpId.take(10)}_${idx}_${UUID.randomUUID().toString().replace("-", "").take(6)}"
+                    evidenceIdsJson.put(newPhotoId)
+                    allocsJson.put(
+                        JSONObject().apply {
+                            put("warehouseId", loc.id)
+                            put("warehouseName", loc.displayName)
+                            put("quantity", alloc.quantity.toLong())
+                            if (effectiveBox != null) put("boxOrLotId", effectiveBox)
+                            put("evidencePhotoId", newPhotoId)
+                            put("evidenceStoragePath", reusedSource.storagePath)
+                        },
+                    )
+                    evidencePhotosJson.put(
+                        JSONObject().apply {
+                            put("id", newPhotoId)
+                            put("photo_id", newPhotoId)
+                            put("invoice_id", invoiceId)
+                            put("item_id", itemId)
+                            put("movement_id", cleanOpId)
+                            put("warehouse_id", loc.id)
+                            if (effectiveBox != null) put("box_or_lot_id", effectiveBox)
+                            put("stored_quantity", alloc.quantity.toLong())
+                            put("employee_uid", uid)
+                            put("employee_name", actor.displayName.take(120))
+                            put("storage_path", reusedSource.storagePath)
+                            if (!reusedSource.thumbnailStoragePath.isNullOrBlank()) {
+                                put("thumbnail_storage_path", reusedSource.thumbnailStoragePath)
+                            }
+                            if (!reusedSource.driveFileId.isNullOrBlank()) put("drive_file_id", reusedSource.driveFileId)
+                            if (!reusedSource.sha256Hash.isNullOrBlank()) put("sha256_hash", reusedSource.sha256Hash)
+                            put("compressed_bytes", reusedSource.compressedBytes)
+                            put("legibility_exception_used", alloc.legibilityExceptionUsed)
+                            put("reused_from_photo_id", alloc.reusedFromPhotoId)
+                            put("status", "CONFIRMED")
+                            put("organization_id", orgId)
+                        },
+                    )
+                } else {
+                    return Result.failure(
+                        IllegalStateException("Falta evidencia fotográfica válida para ${loc.displayName}."),
+                    )
+                }
+            }
+
+            val rpcPayload = JSONObject().apply {
+                put("p_operation_id", cleanOpId)
+                put("p_invoice_id", invoiceId)
+                put("p_item_id", itemId)
+                put("p_received_delta", receivedQuantity.toLong())
+                put("p_shelf_delta", shelfQuantity.toLong())
+                put("p_warehouse_delta", warehouseQty.toLong())
+                put("p_allocations", allocsJson)
+                put("p_evidence_photo_ids", evidenceIdsJson)
+                put("p_box_or_lot_id", boxOrLotId.trim().ifBlank { null } ?: JSONObject.NULL)
+                put("p_observations", observations.trim().take(1000).ifBlank { null } ?: JSONObject.NULL)
+                put("p_mark_complete", markComplete)
+                put("p_zero_confirmed", zeroConfirmed)
+                put("p_received_at_device_ms", nowMs)
+                put("p_accommodated_at_device_ms", nowMs)
+                put("p_session_id", effectiveSessionId)
+                put("p_evidence_photos_payload", evidencePhotosJson)
+            }
+
+            withContext(Dispatchers.IO) {
+                photoOpsToQueue.forEach { cache.enqueuePendingSyncOp(it) }
+                cache.enqueuePendingSyncOp(
+                    PendingSyncOp(
+                        operationId = cleanOpId,
+                        invoiceId = invoiceId,
+                        itemId = itemId,
+                        opType = SyncOpType.RECORD_MOVEMENT,
+                        payloadJson = rpcPayload.toString(),
+                        ownerUid = uid,
+                        organizationId = orgId,
+                        dependsOnOpId = previousPhotoOpId,
+                    ),
+                )
+            }
+            if (scheduleWorker && appContext != null) {
+                OfflineSyncWorker.schedule(appContext, immediate = false)
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -2543,7 +2875,7 @@ class ReceptionRepository(
         val cleanOpId = operationId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120)
         val effectiveSessionId = sessionId.trim().ifBlank {
             appContext?.let { ctx ->
-                runCatching { LocalPreferencesStore(ctx).getOrCreateDeviceSessionId() }.getOrNull()
+                runCatching { LocalPreferencesStore(ctx).getOrCreateDeviceSessionId(uid) }.getOrNull()
             }.orEmpty().ifBlank { "dev_${cleanOpId.take(16)}" }
         }
         if (!useSupabase) {

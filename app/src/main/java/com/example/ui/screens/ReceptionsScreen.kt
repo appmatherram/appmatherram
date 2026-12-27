@@ -86,6 +86,9 @@ fun ReceptionsScreen(
     onRetryPendingDeletions: (() -> Unit)? = null,
     lastDeletionSummary: DeletionFeedbackSummary? = null,
     onDismissDeletionSummary: (() -> Unit)? = null,
+    hasMoreInvoices: Boolean = false,
+    isLoadingMoreInvoices: Boolean = false,
+    onLoadMoreInvoices: (() -> Unit)? = null,
 ) {
     val ext = MatherramTheme.colors
     val reducedMotion = LocalReducedMotion.current
@@ -287,6 +290,8 @@ fun ReceptionsScreen(
                                 append(
                                     when {
                                         summary.queuedOffline -> "Guardado en este equipo"
+                                        summary.foldersPendingReview > 0 && summary.pendingQueueCount == 0 && summary.driveFilesDeleted == 0 ->
+                                            "Revisión administrativa pendiente"
                                         summary.physicalDeletionComplete -> "Eliminación completada"
                                         else -> "Eliminación con avisos"
                                     },
@@ -477,6 +482,19 @@ fun ReceptionsScreen(
                                     null
                                 },
                             )
+                        }
+                        if (hasMoreInvoices && onLoadMoreInvoices != null && isOnline) {
+                            item {
+                                com.example.ui.components.MatherramSecondaryButton(
+                                    text = if (isLoadingMoreInvoices) "Cargando más facturas…" else "Cargar más facturas",
+                                    onClick = onLoadMoreInvoices,
+                                    enabled = !isLoadingMoreInvoices,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.sm),
+                                    testTag = "receptions_load_more_button",
+                                )
+                            }
                         }
                     }
                 }

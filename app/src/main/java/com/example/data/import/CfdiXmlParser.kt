@@ -72,9 +72,20 @@ object CfdiXmlParser {
             }
 
             val items = conceptoNodes.mapIndexed { idx, el ->
-                val cantidadRaw = attrIgnoreCase(el, "Cantidad")
+                val cantidadRaw = attrIgnoreCase(el, "Cantidad").trim()
                 val qtyDouble = cantidadRaw.replace(",", "").toDoubleOrNull() ?: 0.0
-                val expectedQty = qtyDouble.roundToInt().coerceAtLeast(1)
+                val roundedQty = qtyDouble.roundToInt().coerceAtLeast(1)
+                val isFractional = kotlin.math.abs(qtyDouble - kotlin.math.floor(qtyDouble)) > 0.0001 || qtyDouble <= 0.0
+                val expectedQty = if (isFractional) roundedQty else qtyDouble.toInt().coerceAtLeast(1)
+
+                val unitPrice = attrIgnoreCase(el, "ValorUnitario").replace(",", "").toDoubleOrNull()
+                val lineSubtotal = attrIgnoreCase(el, "Importe").replace(",", "").toDoubleOrNull()
+                val lineDiscount = attrIgnoreCase(el, "Descuento").replace(",", "").toDoubleOrNull()
+                val lineTax = findAllElementsByLocalName(el, "Traslado")
+                    .mapNotNull { t -> attrIgnoreCase(t, "Importe").replace(",", "").toDoubleOrNull() }
+                    .takeIf { it.isNotEmpty() }
+                    ?.sum()
+
                 val description = attrIgnoreCase(el, "Descripcion").trim().ifBlank { "Concepto sin descripción" }
                 val noIdentificacion = attrIgnoreCase(el, "NoIdentificacion").trim()
                 val claveProdServ = attrIgnoreCase(el, "ClaveProdServ").trim().ifBlank { null }
@@ -82,7 +93,6 @@ object CfdiXmlParser {
                 val unidad = attrIgnoreCase(el, "Unidad").trim().ifBlank { claveUnidad ?: "PZA" }
 
                 val missingCode = noIdentificacion.isBlank()
-                val fractionalQty = kotlin.math.abs(qtyDouble - expectedQty.toDouble()) > 0.001 || qtyDouble <= 0.0
                 val descCandidates = extractCandidateCodesFromDescription(description, excludeCode = claveProdServ)
                 val reason = buildList {
                     if (missingCode && descCandidates.isNotEmpty()) {
@@ -90,7 +100,9 @@ object CfdiXmlParser {
                     } else if (missingCode) {
                         add("CFDI sin NoIdentificacion; relacionar con el catálogo maestro o descripción.")
                     }
-                    if (fractionalQty) add("Cantidad original XML: $cantidadRaw")
+                    if (isFractional) {
+                        add("Cantidad fraccionaria en CFDI ($cantidadRaw $unidad): convierte a piezas o valida manualmente antes de confirmar.")
+                    }
                 }.joinToString(" ").ifBlank { null }
 
                 ExtractedLineItemDraft(
@@ -104,9 +116,15 @@ object CfdiXmlParser {
                     description = description,
                     expectedQuantity = expectedQty,
                     originalQuantity = expectedQty,
+                    decimalQuantity = if (qtyDouble > 0.0) qtyDouble else null,
+                    originalQuantityText = cantidadRaw.ifBlank { null },
+                    unitPrice = unitPrice,
+                    lineSubtotal = lineSubtotal,
+                    lineDiscount = lineDiscount,
+                    lineTax = lineTax,
                     unitOfMeasure = unidad,
                     originalUnitOfMeasure = unidad,
-                    doubtfulData = missingCode || fractionalQty,
+                    doubtfulData = missingCode || isFractional,
                     doubtfulReason = reason,
                 )
             }

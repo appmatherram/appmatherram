@@ -116,6 +116,8 @@ fun HomeScreen(
     onOpenTasks: () -> Unit = {},
     onOpenAnnouncements: () -> Unit = {},
     onRefreshInbox: (() -> Unit)? = null,
+    pendingSyncOpsCount: Int = 0,
+    onTriggerSyncNow: () -> Unit = {},
 ) {
     val ext = MatherramTheme.colors
     val reducedMotion = LocalReducedMotion.current
@@ -214,42 +216,45 @@ fun HomeScreen(
             }
         }
 
+        val totalPendingUploads = pendingSyncOpsCount + pendingDrafts.size
         AnimatedVisibility(
-            visible = pendingDrafts.isNotEmpty(),
+            visible = totalPendingUploads > 0,
             enter = expandVertically(MatherramMotion.tweenSpec(MatherramMotion.StandardMs, reducedMotion, MatherramMotion.EaseEnter)) +
                 fadeIn(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
             exit = shrinkVertically(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion, MatherramMotion.EaseExit)) +
                 fadeOut(MatherramMotion.tweenSpec(MatherramMotion.FastMs, reducedMotion)),
         ) {
             val firstDraft = pendingDrafts.firstOrNull()
-            if (firstDraft != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(ext.statusReviewSurface)
-                        .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
-                ) {
-                    Icon(
-                        imageVector = MatherramIcons.CloudUpload,
-                        contentDescription = null,
-                        tint = ext.statusReview,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = "${pendingDrafts.size} conteo(s) pendiente(s) de subir",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = ext.statusReview,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (isOnline) {
-                        TextButton(onClick = {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ext.statusReviewSurface)
+                    .padding(horizontal = MatherramSpacing.md, vertical = MatherramSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MatherramSpacing.xs),
+            ) {
+                Icon(
+                    imageVector = MatherramIcons.CloudUpload,
+                    contentDescription = null,
+                    tint = ext.statusReview,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "$totalPendingUploads registro(s) pendiente(s) de sincronizar",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = ext.statusReview,
+                    modifier = Modifier.weight(1f),
+                )
+                if (isOnline) {
+                    TextButton(onClick = {
+                        if (firstDraft != null) {
                             onSyncPendingDraft(firstDraft)
-                            syncConfirmBanner = "Subiendo conteo pendiente…"
-                        }) {
-                            Text("Subir ahora", color = ext.brandRedText)
+                        } else {
+                            onTriggerSyncNow()
                         }
+                        syncConfirmBanner = "Sincronizando pendientes…"
+                    }) {
+                        Text("Subir ahora", color = ext.brandRedText)
                     }
                 }
             }

@@ -183,6 +183,7 @@ enum class ParticipantStatus(val labelEs: String) {
 enum class ImportSourceFormat(val labelEs: String) {
     XLSX("Excel (.xlsx)"),
     XLS("Excel 97-2003 (.xls)"),
+    ODS("OpenDocument (.ods)"),
     CSV("CSV (.csv)");
 }
 
@@ -855,6 +856,12 @@ data class ExtractedLineItemDraft(
     val description: String,
     val expectedQuantity: Int,
     val originalQuantity: Int = expectedQuantity,
+    val decimalQuantity: Double? = null,
+    val originalQuantityText: String? = null,
+    val unitPrice: Double? = null,
+    val lineSubtotal: Double? = null,
+    val lineDiscount: Double? = null,
+    val lineTax: Double? = null,
     val unitOfMeasure: String,
     val originalUnitOfMeasure: String = unitOfMeasure,
     val conversionFactor: Int = 1,
@@ -903,6 +910,8 @@ data class LocalCountDraft(
     val pendingUpload: Boolean = false,
     val markComplete: Boolean = false,
     val savedAtEpochMs: Long,
+    val ownerUid: String = "",
+    val organizationId: String = MATHERRAM_ORG_ID,
 )
 
 @Keep
@@ -1017,6 +1026,10 @@ data class BackendCapabilities(
     val supportsServerCompatibilityCheck: Boolean = false,
     val supportsAdminUnrecoverableDevice: Boolean = false,
     val supportsStrictEvidenceCategory: Boolean = false,
+    val supportsInvoicePagination: Boolean = false,
+    val supportsOperationStatusCheck: Boolean = false,
+    val supportsPerInvoiceDeviceOverride: Boolean = false,
+    val supportsScopedBackups: Boolean = false,
     val checkedAtEpochMs: Long = System.currentTimeMillis(),
 ) {
     val isAudit20261225Ready: Boolean

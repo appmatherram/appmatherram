@@ -81,6 +81,7 @@ import com.example.domain.model.EvidencePhotoRecord
 import com.example.domain.model.LocalCountDraft
 import com.example.domain.model.LocalStorageAllocationDraft
 import com.example.domain.model.ReceptionCalculator
+import com.example.security.toUserFacingErrorMessage
 import com.example.ui.components.ConnectivityBanner
 import com.example.ui.components.EmptyStateBlock
 import com.example.ui.components.HairlineSection
@@ -128,7 +129,7 @@ fun CountCaptureScreen(
     val invoiceEvidencePhotos by viewModel.activeInvoiceEvidencePhotos.collectAsStateWithLifecycle()
     val recentWarehouseIds by viewModel.recentWarehouseIds.collectAsStateWithLifecycle()
     val lockState by viewModel.activeLockState.collectAsStateWithLifecycle()
-    val savedDraft by remember(invoiceId, itemId) {
+    val savedDraft by remember(invoiceId, itemId, viewModel) {
         viewModel.observeCountDraft(invoiceId, itemId)
     }.collectAsStateWithLifecycle(initialValue = null)
 
@@ -226,7 +227,7 @@ fun CountCaptureScreen(
                     }
                 },
                 onFailure = { err ->
-                    viewModel.showMessage(err.message ?: "No se pudo comprimir la foto.")
+                    viewModel.showMessage(toUserFacingErrorMessage(err, "No se pudo comprimir la foto."))
                 },
             )
             compressingAllocId = null

@@ -19,6 +19,7 @@ import com.example.data.local.NetworkMonitor
 import com.example.data.local.PreviewSeedData
 import com.example.data.local.UserLocalPreferences
 import com.example.data.media.EvidencePhotoManager
+import com.example.data.remote.BackupExportResult
 import com.example.data.remote.EmptyFolderCleanupResult
 import com.example.data.remote.FolderCleanupItem
 import com.example.data.remote.OrphanRecoveryResult
@@ -67,6 +68,7 @@ import com.example.domain.model.InvoiceStatus
 import com.example.domain.model.ItemCountStatus
 import com.example.domain.model.LocalCountDraft
 import com.example.domain.model.LocalStorageAllocationDraft
+import com.example.domain.model.MATHERRAM_ORG_ID
 import com.example.domain.model.MasterProduct
 import com.example.domain.model.NotificationItem
 import com.example.domain.model.OperationalSettings
@@ -98,6 +100,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -113,6 +116,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.roundToInt
 
 private const val TAG = "MainViewModel"
 private const val STOP_TIMEOUT_MS = 5000L
@@ -140,6 +145,8 @@ sealed interface PdfImportState {
         val ruleRejectedReason: String? = null,
         val extractionWarnings: List<String> = emptyList(),
         val deletedLinesAudit: List<String> = emptyList(),
+        val failedOcrPages: List<Int> = emptyList(),
+        val incompleteOcrConfirmed: Boolean = false,
     ) : PdfImportState
     data class Error(val message: String) : PdfImportState
 }
@@ -198,7 +205,10 @@ class MainViewModel(
 
     private suspend fun ensureSessionId(): String {
         if (!sessionIdLoaded) {
-            sessionId = withContext(Dispatchers.IO) { preferencesStore.getOrCreateDeviceSessionId() }
+            val activeUid = currentAccount.value?.userId?.takeIf { it.isNotBlank() } ?: currentUserId
+            sessionId = withContext(Dispatchers.IO) {
+                preferencesStore.getOrCreateDeviceSessionId(activeUid)
+            }
             sessionIdLoaded = true
         }
         return sessionId
@@ -233,7 +243,16 @@ class MainViewModel(
     val recentWarehouseIds: StateFlow<List<String>> = preferencesStore.recentWarehouseIds
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
-    val pendingDrafts: StateFlow<List<LocalCountDraft>> = preferencesStore.observeAllPendingDrafts()
+    val currentAccount: StateFlow<UserAccount?> = _staffAccess
+        .map { (it as? StaffAccessResult.Authorized)?.account }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
+
+    val pendingDrafts: StateFlow<List<LocalCountDraft>> = currentAccount
+        .flatMapLatest { acc ->
+            val uid = acc?.userId?.takeIf { it.isNotBlank() } ?: currentUserId
+            val org = acc?.organizationId?.takeIf { it.isNotBlank() } ?: MATHERRAM_ORG_ID
+            preferencesStore.observeAllPendingDrafts(ownerUid = uid, organizationId = org)
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
 
     private val _activeInvoiceId = MutableStateFlow<String?>(null)
@@ -270,6 +289,9 @@ class MainViewModel(
     private val _isBackingUpToDrive = MutableStateFlow(false)
     val isBackingUpToDrive: StateFlow<Boolean> = _isBackingUpToDrive.asStateFlow()
 
+    private val _lastBackupResult = MutableStateFlow<BackupExportResult?>(null)
+    val lastBackupResult: StateFlow<BackupExportResult?> = _lastBackupResult.asStateFlow()
+
     private val _isPruningStorage = MutableStateFlow(false)
     val isPruningStorage: StateFlow<Boolean> = _isPruningStorage.asStateFlow()
 
@@ -277,6 +299,9 @@ class MainViewModel(
         ?: MutableStateFlow(0).asStateFlow()
 
     val conflictSyncOps: StateFlow<List<PendingSyncOp>> = localCache?.conflictSyncOps
+        ?: MutableStateFlow<List<PendingSyncOp>>(emptyList()).asStateFlow()
+
+    val legacyUnownedSyncOps: StateFlow<List<PendingSyncOp>> = localCache?.legacyUnownedSyncOps
         ?: MutableStateFlow<List<PendingSyncOp>>(emptyList()).asStateFlow()
 
     val backendCapabilities: StateFlow<BackendCapabilities?> = supabaseHttp?.backendCapabilities
@@ -339,16 +364,18 @@ class MainViewModel(
         if (invId.isNullOrBlank()) 0 else ops.count { it.invoiceId == invId }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), 0)
 
-    val currentAccount: StateFlow<UserAccount?> = _staffAccess
-        .map { (it as? StaffAccessResult.Authorized)?.account }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
-
     private val _operationalSettings = MutableStateFlow(OperationalSettings())
     val operationalSettings: StateFlow<OperationalSettings> = if (isPreviewMode) {
         previewSettings.asStateFlow()
     } else {
         _operationalSettings.asStateFlow()
     }
+
+    private val _extraInvoices = MutableStateFlow<List<Invoice>>(emptyList())
+    private val _invoicesPaginationChecked = MutableStateFlow(false)
+    private val _invoicesHasMoreExplicit = MutableStateFlow(false)
+    private val _isLoadingMoreInvoices = MutableStateFlow(false)
+    val isLoadingMoreInvoices: StateFlow<Boolean> = _isLoadingMoreInvoices.asStateFlow()
 
     val invoicesState: StateFlow<UiState<List<Invoice>>> = if (isPreviewMode) {
         previewInvoices
@@ -358,11 +385,53 @@ class MainViewModel(
         currentAccount
             .flatMapLatest { account ->
                 if (account == null) flowOf(UiState.Loading)
-                else receptionRepository.observeInvoices()
-                    .map<List<Invoice>, UiState<List<Invoice>>> { UiState.Success(it) }
-                    .catch { error -> emit(unwrapToUiError(error, "No se pudieron cargar las facturas.")) }
+                else combine(
+                    receptionRepository.observeInvoices(),
+                    _extraInvoices,
+                ) { topPage, extraPages ->
+                    val merged = (topPage + extraPages).distinctBy { it.id }
+                    UiState.Success(merged) as UiState<List<Invoice>>
+                }.catch { error -> emit(unwrapToUiError(error, "No se pudieron cargar las facturas.")) }
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Loading)
+    }
+
+    val hasMoreInvoices: StateFlow<Boolean> = combine(
+        invoicesState,
+        _invoicesPaginationChecked,
+        _invoicesHasMoreExplicit,
+    ) { state, checked, explicitHasMore ->
+        when {
+            isPreviewMode -> false
+            checked -> explicitHasMore
+            else -> ((state as? UiState.Success)?.data?.size ?: 0) >= 60
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), false)
+
+    fun loadMoreInvoices() {
+        if (isPreviewMode || !isOnline.value || _isLoadingMoreInvoices.value) return
+        val currentList = (invoicesState.value as? UiState.Success)?.data.orEmpty()
+        if (_invoicesPaginationChecked.value && !_invoicesHasMoreExplicit.value) return
+        viewModelScope.launch {
+            _isLoadingMoreInvoices.value = true
+            try {
+                val offset = currentList.size
+                receptionRepository.fetchInvoicesPage(limit = 60, offset = offset).fold(
+                    onSuccess = { (nextPage, hasMore) ->
+                        _invoicesPaginationChecked.value = true
+                        _invoicesHasMoreExplicit.value = hasMore
+                        if (nextPage.isNotEmpty()) {
+                            _extraInvoices.value = (_extraInvoices.value + nextPage).distinctBy { it.id }
+                        }
+                    },
+                    onFailure = { err ->
+                        showMessage(toUserFacingErrorMessage(err, "No se pudieron cargar más facturas."))
+                    },
+                )
+            } finally {
+                _isLoadingMoreInvoices.value = false
+            }
+        }
     }
 
     private val gatedDetailInvoiceId = combine(_activeInvoiceId, _invoiceDetailListeningActive) { invId, active ->
@@ -640,11 +709,34 @@ class MainViewModel(
             _staffAccess.value = StaffAccessResult.Authorized(PreviewSeedData.previewUser(UserRole.ADMIN))
             _activeInvoiceId.value = "inv_prev_001"
         } else {
+            localCache?.setActiveUserScope(currentUserId, MATHERRAM_ORG_ID)
             refreshStaffAccess()
             observeLiveProfileUpdates()
             viewModelScope.launch(Dispatchers.IO) {
                 ensureSessionId()
-                localCache?.getTotalPendingSyncCount()
+                localCache?.setActiveUserScope(currentUserId, MATHERRAM_ORG_ID)
+                localCache?.getTotalPendingSyncCount(currentUserId, MATHERRAM_ORG_ID)
+            }
+            viewModelScope.launch {
+                var wasOnline = networkMonitor.isCurrentlyOnline()
+                isOnline
+                    .drop(1)
+                    .collect { nowOnline ->
+                        if (!wasOnline && nowOnline) {
+                            val active = currentAccount.value
+                            if (active != null) {
+                                appContext?.let { OfflineSyncWorker.schedule(it, immediate = true) }
+                                launch { revalidateActiveProfileSilently() }
+                                launch { refreshBackendCapabilities(force = false) }
+                                launch { loadOperationalSettingsOnce() }
+                                val activeInv = _activeInvoiceId.value
+                                if (_invoiceDetailListeningActive.value && !activeInv.isNullOrBlank()) {
+                                    realtimeClient?.connectForInvoice(activeInv)
+                                }
+                            }
+                        }
+                        wasOnline = nowOnline
+                    }
             }
             viewModelScope.launch {
                 var previousQueuedInvoiceDeletions = emptySet<String>()
@@ -696,6 +788,12 @@ class MainViewModel(
             _staffAccess.value = null
             val access = userRepository.resolveCurrentStaffAccess()
             _staffAccess.value = access
+            if (access is StaffAccessResult.Authorized) {
+                localCache?.setActiveUserScope(
+                    ownerUid = access.account.userId.ifBlank { currentUserId },
+                    organizationId = access.account.organizationId.ifBlank { MATHERRAM_ORG_ID },
+                )
+            }
             if (access is StaffAccessResult.Authorized && isOnline.value && !FirestoreQuotaGuard.isQuotaCooldownActive()) {
                 launch { refreshBackendCapabilities(force = true) }
                 launch { catalogRepository.syncCatalogIncremental(forceFull = false) }
@@ -707,6 +805,47 @@ class MainViewModel(
                 appContext?.let { ctx -> launch { OfflineSyncWorker.schedule(ctx) } }
             }
         }
+    }
+
+    private suspend fun revalidateActiveProfileSilently() {
+        if (isPreviewMode || !isOnline.value || currentUserId.isBlank()) return
+        val access = runCatching { userRepository.resolveCurrentStaffAccess() }.getOrNull() ?: return
+        _staffAccess.value = access
+        if (access is StaffAccessResult.Authorized) {
+            localCache?.setActiveUserScope(
+                ownerUid = access.account.userId.ifBlank { currentUserId },
+                organizationId = access.account.organizationId.ifBlank { MATHERRAM_ORG_ID },
+            )
+        }
+    }
+
+    fun onAppForegrounded() {
+        if (isPreviewMode) return
+        realtimeClient?.setAppInForeground(true)
+        viewModelScope.launch {
+            if (isOnline.value && !FirestoreQuotaGuard.isQuotaCooldownActive()) {
+                launch { revalidateActiveProfileSilently() }
+                launch { loadOperationalSettingsOnce() }
+                launch {
+                    val activeInv = _activeInvoiceId.value
+                    if (_invoiceDetailListeningActive.value && !activeInv.isNullOrBlank()) {
+                        realtimeClient?.connectForInvoice(activeInv)
+                    }
+                }
+                val activeUid = currentAccount.value?.userId?.takeIf { it.isNotBlank() } ?: currentUserId
+                val pending = withContext(Dispatchers.IO) {
+                    localCache?.getTotalPendingSyncCount(activeUid, MATHERRAM_ORG_ID) ?: 0
+                }
+                if (pending > 0) {
+                    appContext?.let { OfflineSyncWorker.schedule(it, immediate = false) }
+                }
+            }
+        }
+    }
+
+    fun onAppBackgrounded() {
+        if (isPreviewMode) return
+        realtimeClient?.setAppInForeground(false)
     }
 
     fun setInvoiceDetailListeningActive(active: Boolean) {
@@ -770,9 +909,11 @@ class MainViewModel(
         viewModelScope.launch {
             _isRetryingDeletions.value = true
             try {
+                val activeUid = actor.userId.ifBlank { currentUserId }
+                val activeOrg = actor.organizationId.ifBlank { MATHERRAM_ORG_ID }
                 val localOps = withContext(Dispatchers.IO) {
-                    localCache?.resetRetryTimestampsForImmediateRetry()
-                    localCache?.getPendingDeletionOps().orEmpty()
+                    localCache?.resetRetryTimestampsForImmediateRetry(activeUid, activeOrg)
+                    localCache?.getPendingDeletionOps(activeUid, activeOrg).orEmpty()
                 }
                 if (localOps.isNotEmpty()) {
                     context?.let { OfflineSyncWorker.schedule(it, immediate = true) }
@@ -791,7 +932,11 @@ class MainViewModel(
                             folio = "Reintento Drive",
                             driveFilesDeleted = res.driveFilesDeleted,
                             pendingQueueCount = res.pendingCount,
-                            physicalDeletionComplete = res.pendingCount == 0 && res.driveErrors.isEmpty() && totalFoldersPending == 0 && res.folderErrors.isEmpty(),
+                            physicalDeletionComplete = res.pendingCount == 0 &&
+                                res.driveErrors.isEmpty() &&
+                                totalFoldersPending == 0 &&
+                                res.folderErrors.isEmpty() &&
+                                res.foldersPendingReview == 0,
                             warningMessage = firstErr,
                             foldersDeleted = res.foldersDeleted,
                             pendingFolderQueueCount = totalFoldersPending,
@@ -805,9 +950,11 @@ class MainViewModel(
                             if (res.foldersPendingReview > 0) append(" · ${res.foldersPendingReview} por revisar")
                         }
                         val msg = when {
-                            (res.driveFilesDeleted > 0 || res.foldersDeleted > 0) && res.pendingCount == 0 ->
+                            res.foldersPendingReview > 0 && res.pendingCount == 0 && res.driveFilesDeleted == 0 ->
+                                "Hay ${res.foldersPendingReview} carpeta(s) en revisión administrativa."
+                            (res.driveFilesDeleted > 0 || res.foldersDeleted > 0) && res.pendingCount == 0 && res.foldersPendingReview == 0 ->
                                 "Eliminación completada · ${res.driveFilesDeleted} archivo(s)$folderSuffix."
-                            res.pendingCount > 0 ->
+                            res.pendingCount > 0 || res.foldersPendingReview > 0 ->
                                 "Eliminados: ${res.driveFilesDeleted} archivo(s)$folderSuffix · Pendientes: ${res.pendingCount}."
                             localOps.isNotEmpty() ->
                                 "Se inició el reintento de eliminaciones pendientes."
@@ -1032,10 +1179,12 @@ class MainViewModel(
 
     fun triggerManualSyncNow() {
         val ctx = appContext ?: return
+        val activeUid = currentAccount.value?.userId?.takeIf { it.isNotBlank() } ?: currentUserId
+        val activeOrg = currentAccount.value?.organizationId?.takeIf { it.isNotBlank() } ?: MATHERRAM_ORG_ID
         viewModelScope.launch {
             val pending = withContext(Dispatchers.IO) {
-                localCache?.resetRetryTimestampsForImmediateRetry()
-                localCache?.getTotalPendingSyncCount() ?: 0
+                localCache?.resetRetryTimestampsForImmediateRetry(activeUid, activeOrg)
+                localCache?.getTotalPendingSyncCount(activeUid, activeOrg) ?: 0
             }
             val serverDrivePending = _serverPendingDriveDeletions.value.size
             if (pending == 0 && serverDrivePending == 0) {
@@ -1075,17 +1224,50 @@ class MainViewModel(
         }
     }
 
-    fun createBackupInDrive() {
+    fun claimLegacySyncOpToSelf(operationId: String) {
+        val ctx = appContext ?: return
+        val cache = localCache ?: return
+        val actor = currentAccount.value ?: return
+        viewModelScope.launch {
+            val claimed = withContext(Dispatchers.IO) {
+                cache.claimLegacySyncOpToUser(operationId, actor.userId.ifBlank { currentUserId })
+            }
+            if (claimed) {
+                OfflineSyncWorker.schedule(ctx, immediate = true)
+                showMessage("Registro asignado a tu cuenta y programado para sincronización.")
+            } else {
+                showMessage("No se pudo reclamar el registro local.")
+            }
+        }
+    }
+
+    fun discardLegacySyncOp(operationId: String) {
+        val cache = localCache ?: return
+        viewModelScope.launch {
+            val removed = withContext(Dispatchers.IO) {
+                cache.discardLegacySyncOp(operationId)
+            }
+            if (removed) {
+                showMessage("Registro local legado descartado.")
+            }
+        }
+    }
+
+    fun createBackupInDrive(scope: String = "OPERATIONAL") {
         if (isPreviewMode || _isBackingUpToDrive.value) return
         if (!isOnline.value) {
             showMessage("Se requiere conexión con el servidor para generar un respaldo en Drive.")
             return
         }
+        val cleanScope = if (scope.equals("FULL", ignoreCase = true)) "FULL" else "OPERATIONAL"
         viewModelScope.launch {
             _isBackingUpToDrive.value = true
-            userRepository.triggerBackupToDrive().fold(
+            userRepository.triggerBackupToDrive(scope = cleanScope, verifyRoundtrip = true).fold(
                 onSuccess = { bkp ->
-                    showMessage("Respaldo guardado en Google Drive: ${bkp.fileName}")
+                    _lastBackupResult.value = bkp
+                    val scopeLabel = if (bkp.backupScope == "FULL") "completo" else "operativo"
+                    val verifyLabel = if (bkp.verifiedRestoreReady) "verificado" else "guardado"
+                    showMessage("Respaldo $scopeLabel $verifyLabel en Google Drive: ${bkp.fileName}")
                     loadSystemHealthMetrics(force = true)
                 },
                 onFailure = { err ->
@@ -1546,7 +1728,7 @@ class MainViewModel(
                 },
                 onFailure = { error ->
                     _pdfImportState.value = PdfImportState.Error(
-                        error.message ?: "No se pudo interpretar el archivo PDF localmente.",
+                        toUserFacingErrorMessage(error, "No se pudo interpretar el archivo PDF localmente."),
                     )
                 },
             )
@@ -1589,13 +1771,17 @@ class MainViewModel(
                         )
                     },
                     onFailure = { err ->
-                        _pdfImportState.value = PdfImportState.Error(err.message ?: "El XML no pudo interpretarse.")
+                        _pdfImportState.value = PdfImportState.Error(
+                            toUserFacingErrorMessage(err, "El archivo XML no pudo interpretarse."),
+                        )
                     },
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _pdfImportState.value = PdfImportState.Error(e.message ?: "Error al procesar el XML.")
+                _pdfImportState.value = PdfImportState.Error(
+                    toUserFacingErrorMessage(e, "No se pudo procesar el archivo XML."),
+                )
             }
         }
     }
@@ -1626,7 +1812,9 @@ class MainViewModel(
                     )
                 },
                 onFailure = { err ->
-                    _pdfImportState.value = PdfImportState.Error(err.message ?: "No se pudo armar el PDF escaneado.")
+                    _pdfImportState.value = PdfImportState.Error(
+                        toUserFacingErrorMessage(err, "No se pudo generar el PDF escaneado."),
+                    )
                 },
             )
         }
@@ -1827,7 +2015,14 @@ class MainViewModel(
             layoutSignature = localResult?.layoutSignature.orEmpty(),
             appliedRule = localResult?.appliedRule,
             extractionWarnings = warnings,
+            failedOcrPages = localResult?.failedOcrPages.orEmpty(),
+            incompleteOcrConfirmed = false,
         )
+    }
+
+    fun setIncompleteOcrReviewedConfirmed(confirmed: Boolean) {
+        val current = _pdfImportState.value as? PdfImportState.Review ?: return
+        _pdfImportState.value = current.copy(incompleteOcrConfirmed = confirmed)
     }
 
     private suspend fun enrichDraftItemsWithCatalog(
@@ -1916,13 +2111,16 @@ class MainViewModel(
                         pdfFileName = extracted.draft.pdfFileName,
                         localPdfPath = extracted.draft.localPdfPath,
                         pageCount = extracted.draft.pageCount,
+                        extractedSupplierRfc = extracted.draft.supplierRfc,
+                        extractedFolio = extracted.draft.folio,
+                        extractedFiscalUuid = extracted.draft.fiscalUuid,
                     ).fold(
                         onSuccess = { showMessage("PDF visual adjuntado a la factura XML sin duplicar partidas.") },
                         onFailure = { showMessage(toUserFacingErrorMessage(it, "No se pudo adjuntar el PDF.")) },
                     )
                 },
                 onFailure = { err ->
-                    showMessage(err.message ?: "El archivo seleccionado no es un PDF válido.")
+                    showMessage(toUserFacingErrorMessage(err, "El archivo seleccionado no es un PDF válido."))
                 },
             )
         }
@@ -2021,14 +2219,20 @@ class MainViewModel(
         val safeFactor = factor.coerceAtLeast(1)
         val nextItems = current.draft.items.map { item ->
             if (item.tempId == tempId) {
-                val converted = ReceptionCalculator.calculateExpectedPiecesWithConversion(
-                    originalQuantity = item.originalQuantity.coerceAtLeast(1),
-                    conversionFactor = safeFactor,
-                )
+                val baseQty = item.decimalQuantity?.takeIf { it > 0.0 } ?: item.originalQuantity.coerceAtLeast(1).toDouble()
+                val scaled = baseQty * safeFactor
+                val isConvertedExact = abs(scaled - floor(scaled + 1e-6)) < 0.001
+                val converted = scaled.roundToInt().coerceAtLeast(1)
+                val updatedDoubtful = if (item.decimalQuantity != null && item.doubtfulReason?.contains("Cantidad fraccionaria", ignoreCase = true) == true) {
+                    !isConvertedExact || item.productCode.isBlank()
+                } else item.doubtfulData
                 item.copy(
                     conversionFactor = safeFactor,
                     expectedQuantity = converted,
+                    originalQuantity = converted,
                     unitOfMeasure = if (safeFactor > 1) "PZA (conv. x$safeFactor)" else item.originalUnitOfMeasure,
+                    doubtfulData = updatedDoubtful,
+                    doubtfulReason = if (!updatedDoubtful) null else item.doubtfulReason,
                 )
             } else item
         }
@@ -2363,6 +2567,19 @@ class MainViewModel(
             return
         }
         val activeDraftItems = current.draft.items.filter { !it.excludedNonInventory }
+        if (current.failedOcrPages.isNotEmpty() && !current.incompleteOcrConfirmed) {
+            showMessage("Faltaron páginas por leer (${current.failedOcrPages.joinToString(", ")}). Marca la confirmación de revisión manual antes de registrar.")
+            return
+        }
+        val unreviewedFractionalCount = activeDraftItems.count {
+            it.decimalQuantity != null &&
+                abs(it.decimalQuantity - floor(it.decimalQuantity)) > 0.0001 &&
+                it.doubtfulData
+        }
+        if (unreviewedFractionalCount > 0) {
+            showMessage("Hay $unreviewedFractionalCount partida(s) con cantidad fraccionaria en CFDI. Conviértela o edítala antes de confirmar.")
+            return
+        }
         if (!saveAsPendingValidation) {
             val incompatibleCount = activeDraftItems.count { it.associationStatus == ProductAssociationStatus.INCOMPATIBLE }
             if (incompatibleCount > 0) {
@@ -2671,12 +2888,55 @@ class MainViewModel(
         }
     }
 
-    fun observeCountDraft(invoiceId: String, itemId: String) =
-        preferencesStore.observeCountDraft(invoiceId, itemId)
+    fun observeCountDraft(invoiceId: String, itemId: String) = currentAccount.flatMapLatest { acc ->
+        val uid = acc?.userId?.takeIf { it.isNotBlank() } ?: currentUserId
+        val org = acc?.organizationId?.takeIf { it.isNotBlank() } ?: MATHERRAM_ORG_ID
+        preferencesStore.observeCountDraft(invoiceId, itemId, ownerUid = uid, organizationId = org)
+    }
 
     fun saveOfflineCountDraft(draft: LocalCountDraft) {
+        val actor = currentAccount.value
+        val activeUid = actor?.userId?.takeIf { it.isNotBlank() } ?: currentUserId
+        val activeOrg = actor?.organizationId?.takeIf { it.isNotBlank() } ?: MATHERRAM_ORG_ID
+        val stampedDraft = draft.copy(
+            ownerUid = activeUid,
+            organizationId = activeOrg,
+        )
         viewModelScope.launch {
-            preferencesStore.saveCountDraft(draft)
+            if (!isPreviewMode && stampedDraft.pendingUpload && actor != null && localCache != null) {
+                val activeSessionId = ensureSessionId()
+                val label = activeInvoice.value?.folio?.takeIf { it.isNotBlank() }
+                    ?.let { "${it}_${stampedDraft.invoiceId}" }
+                    ?: stampedDraft.invoiceId
+                val queued = receptionRepository.enqueueDurableMovementWithPhotos(
+                    actor = actor,
+                    invoiceId = stampedDraft.invoiceId,
+                    itemId = stampedDraft.itemId,
+                    operationId = stampedDraft.operationId,
+                    receivedQuantity = stampedDraft.receivedQuantity,
+                    shelfQuantity = stampedDraft.shelfQuantity,
+                    allocations = stampedDraft.allocations,
+                    existingInvoicePhotos = activeInvoiceEvidencePhotos.value,
+                    receptionLabel = label,
+                    zeroConfirmed = stampedDraft.receivedQuantity == 0,
+                    observations = stampedDraft.observations,
+                    boxOrLotId = stampedDraft.boxOrLotId,
+                    sessionId = activeSessionId,
+                    markComplete = stampedDraft.markComplete,
+                    scheduleWorker = true,
+                )
+                if (queued.isSuccess) {
+                    preferencesStore.clearCountDraft(
+                        invoiceId = stampedDraft.invoiceId,
+                        itemId = stampedDraft.itemId,
+                        ownerUid = activeUid,
+                        organizationId = activeOrg,
+                    )
+                    showMessage("Conteo y fotografías guardados en cola offline para sincronización automática.")
+                    return@launch
+                }
+            }
+            preferencesStore.saveCountDraft(stampedDraft)
             showMessage("Borrador guardado localmente. Sincroniza en cuanto tengas conexión.")
         }
     }
@@ -2782,37 +3042,93 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
+            val activeUid = actor.userId.ifBlank { currentUserId }
+            val activeOrg = actor.organizationId.ifBlank { MATHERRAM_ORG_ID }
+            val activeSessionId = ensureSessionId()
+            val receptionLabel = activeInvoice.value?.folio
+                ?.takeIf { it.isNotBlank() }
+                ?.let { "${it}_$invoiceId" }
+                ?: invoiceId
+
             if (!isOnline.value || FirestoreQuotaGuard.isQuotaCooldownActive()) {
-                preferencesStore.saveCountDraft(
-                    LocalCountDraft(
-                        invoiceId = invoiceId,
-                        itemId = itemId,
-                        operationId = stableOperationId,
-                        productCode = productCode,
-                        receivedQuantity = receivedQuantity,
-                        shelfQuantity = shelfQuantity,
-                        boxOrLotId = boxOrLotId,
-                        observations = observations,
-                        allocations = allocations,
-                        pendingUpload = true,
-                        markComplete = markComplete,
-                        savedAtEpochMs = System.currentTimeMillis(),
-                    ),
+                val queued = receptionRepository.enqueueDurableMovementWithPhotos(
+                    actor = actor,
+                    invoiceId = invoiceId,
+                    itemId = itemId,
+                    operationId = stableOperationId,
+                    receivedQuantity = receivedQuantity,
+                    shelfQuantity = shelfQuantity,
+                    allocations = allocations,
+                    existingInvoicePhotos = activeInvoiceEvidencePhotos.value,
+                    receptionLabel = receptionLabel,
+                    zeroConfirmed = zeroConfirmed,
+                    observations = observations,
+                    boxOrLotId = boxOrLotId,
+                    sessionId = activeSessionId,
+                    markComplete = markComplete,
+                    scheduleWorker = true,
                 )
-                val reasonPrefix = if (!isOnline.value) "Sin conexión" else "Cuota diaria del servidor alcanzada"
-                showMessage("$reasonPrefix: movimiento guardado en borrador local para sincronizar después.")
-                onConfirmed()
+                if (queued.isSuccess) {
+                    preferencesStore.clearCountDraft(invoiceId, itemId, activeUid, activeOrg)
+                    lockRenewalJob?.cancel()
+                    lockRenewalJob = null
+                    _activeLockState.value = ActiveCountLockState()
+                    val reasonPrefix = if (!isOnline.value) "Sin conexión" else "Cuota del servidor limitada"
+                    showMessage("$reasonPrefix: conteo y fotografías guardados en cola offline para sincronización automática.")
+                    onConfirmed()
+                } else {
+                    preferencesStore.saveCountDraft(
+                        LocalCountDraft(
+                            invoiceId = invoiceId,
+                            itemId = itemId,
+                            operationId = stableOperationId,
+                            productCode = productCode,
+                            receivedQuantity = receivedQuantity,
+                            shelfQuantity = shelfQuantity,
+                            boxOrLotId = boxOrLotId,
+                            observations = observations,
+                            allocations = allocations,
+                            pendingUpload = true,
+                            markComplete = markComplete,
+                            savedAtEpochMs = System.currentTimeMillis(),
+                            ownerUid = activeUid,
+                            organizationId = activeOrg,
+                        ),
+                    )
+                    showMessage(queued.exceptionOrNull()?.message ?: "Guardado en borrador local; verifica las fotos antes de sincronizar.")
+                }
                 return@launch
             }
 
             _activeLockState.value = lock.copy(isSubmitting = true, operationId = stableOperationId)
 
+            // Persiste antes de red para proteger contra cierres abruptos o caídas durante subida de fotos
+            val durablePreQueueOk = receptionRepository.enqueueDurableMovementWithPhotos(
+                actor = actor,
+                invoiceId = invoiceId,
+                itemId = itemId,
+                operationId = stableOperationId,
+                receivedQuantity = receivedQuantity,
+                shelfQuantity = shelfQuantity,
+                allocations = allocations,
+                existingInvoicePhotos = activeInvoiceEvidencePhotos.value,
+                receptionLabel = receptionLabel,
+                zeroConfirmed = zeroConfirmed,
+                observations = observations,
+                boxOrLotId = boxOrLotId,
+                sessionId = activeSessionId,
+                markComplete = markComplete,
+                scheduleWorker = false,
+            ).isSuccess
+
             val resolvedAllocations = mutableListOf<WarehouseStorageAllocation>()
             val evidenceRecords = mutableListOf<EvidencePhotoRecord>()
             val uploadedTempFilesToCleanup = mutableListOf<String?>()
+            val preQueuedPhotoOpIds = mutableListOf<String>()
             var anyUploadFailed = false
             var missingLocalFileWarehouse: String? = null
             val updatedDraftAllocs = allocations.toMutableList()
+            val cleanOpPrefix = stableOperationId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(120)
 
             val activeWarehouseAllocs = allocations.filter { it.quantity > 0 && it.warehouseId.isNotBlank() }
             for ((idx, alloc) in activeWarehouseAllocs.withIndex()) {
@@ -2826,6 +3142,10 @@ class MainViewModel(
                 if (storagePath.isNullOrBlank() && !alloc.compressedPhotoPath.isNullOrBlank()) {
                     val compFile = File(alloc.compressedPhotoPath)
                     val derivedPhotoId = compFile.nameWithoutExtension
+                    val photoOpId = "evop_${cleanOpPrefix.take(24)}_${idx}_$derivedPhotoId"
+                        .replace(Regex("[^a-zA-Z0-9_\\-]"), "_")
+                        .take(120)
+                    preQueuedPhotoOpIds.add(photoOpId)
                     if (compFile.exists()) {
                         val compRes = EvidencePhotoManager.CompressedEvidenceResult(
                             photoId = derivedPhotoId,
@@ -2841,10 +3161,7 @@ class MainViewModel(
                             result = compRes,
                             employeeUid = actor.userId,
                             context = appContext,
-                            receptionLabel = activeInvoice.value?.folio
-                                ?.takeIf { it.isNotBlank() }
-                                ?.let { "${it}_$invoiceId" }
-                                ?: invoiceId,
+                            receptionLabel = receptionLabel,
                         )
                         upRes.fold(
                             onSuccess = { uploaded ->
@@ -2853,6 +3170,17 @@ class MainViewModel(
                                 thumbPath = null
                                 driveFileId = uploaded.driveFileId
                                 sha256Hex = uploaded.sha256Hex
+                                localCache?.attachUploadedEvidenceToPendingMovement(
+                                    movementOperationId = stableOperationId,
+                                    photoId = derivedPhotoId,
+                                    storagePath = uploaded.storagePath,
+                                    driveFileRowId = uploaded.driveFileId.orEmpty(),
+                                    sha256 = uploaded.sha256Hex.orEmpty(),
+                                    byteSize = compFile.length(),
+                                    warehouseId = loc.id,
+                                    storedQuantity = alloc.quantity.toLong(),
+                                )
+                                localCache?.markPendingSyncSuccess(photoOpId)
                                 uploadedTempFilesToCleanup.add(compFile.absolutePath)
                                 uploadedTempFilesToCleanup.add(alloc.localRawPhotoPath)
                                 val draftIdx = updatedDraftAllocs.indexOfFirst { it.id == alloc.id }
@@ -2864,7 +3192,7 @@ class MainViewModel(
                                 }
                             },
                             onFailure = { err ->
-                                Log.w(TAG, "Evidence upload failed; persisting pending upload draft", err)
+                                Log.w(TAG, "Evidence upload failed; keeping durable pending upload queue", err)
                                 anyUploadFailed = true
                             },
                         )
@@ -2947,6 +3275,22 @@ class MainViewModel(
             }
 
             if (anyUploadFailed) {
+                if (missingLocalFileWarehouse == null && durablePreQueueOk) {
+                    preferencesStore.clearCountDraft(invoiceId, itemId, activeUid, activeOrg)
+                    OfflineSyncWorker.schedule(context, immediate = false)
+                    lockRenewalJob?.cancel()
+                    lockRenewalJob = null
+                    _activeLockState.value = ActiveCountLockState()
+                    showMessage("Conexión limitada al subir foto: guardado en cola offline para enviarse automáticamente.")
+                    onConfirmed()
+                    return@launch
+                }
+                if (missingLocalFileWarehouse != null) {
+                    withContext(Dispatchers.IO) {
+                        localCache?.markPendingSyncSuccess(cleanOpPrefix)
+                        preQueuedPhotoOpIds.forEach { localCache?.markPendingSyncSuccess(it) }
+                    }
+                }
                 preferencesStore.saveCountDraft(
                     LocalCountDraft(
                         invoiceId = invoiceId,
@@ -2961,6 +3305,8 @@ class MainViewModel(
                         pendingUpload = true,
                         markComplete = markComplete,
                         savedAtEpochMs = System.currentTimeMillis(),
+                        ownerUid = activeUid,
+                        organizationId = activeOrg,
                     ),
                 )
                 _activeLockState.value = _activeLockState.value.copy(isSubmitting = false)
@@ -2974,7 +3320,6 @@ class MainViewModel(
                 return@launch
             }
 
-            val activeSessionId = ensureSessionId()
             receptionRepository.submitReceptionMovement(
                 actor = actor,
                 invoiceId = invoiceId,
@@ -2991,10 +3336,14 @@ class MainViewModel(
                 markComplete = markComplete,
             ).fold(
                 onSuccess = {
+                    withContext(Dispatchers.IO) {
+                        localCache?.markPendingSyncSuccess(cleanOpPrefix)
+                        preQueuedPhotoOpIds.forEach { localCache?.markPendingSyncSuccess(it) }
+                    }
                     lockRenewalJob?.cancel()
                     lockRenewalJob = null
                     preferencesStore.recordRecentWarehouses(resolvedAllocations.map { it.warehouseId })
-                    preferencesStore.clearCountDraft(invoiceId, itemId)
+                    preferencesStore.clearCountDraft(invoiceId, itemId, activeUid, activeOrg)
                     uploadedTempFilesToCleanup.forEach { EvidencePhotoManager.cleanupLocalPath(it) }
                     _activeLockState.value = ActiveCountLockState()
                     showMessage(
@@ -3007,38 +3356,21 @@ class MainViewModel(
                     onConfirmed()
                 },
                 onFailure = { error ->
-                    if (error is PendingSyncQueuedException) {
+                    if (error is PendingSyncQueuedException || FirestoreQuotaGuard.isTransientFirestoreError(error)) {
+                        OfflineSyncWorker.schedule(context, immediate = false)
                         lockRenewalJob?.cancel()
                         lockRenewalJob = null
                         preferencesStore.recordRecentWarehouses(resolvedAllocations.map { it.warehouseId })
-                        preferencesStore.clearCountDraft(invoiceId, itemId)
+                        preferencesStore.clearCountDraft(invoiceId, itemId, activeUid, activeOrg)
                         uploadedTempFilesToCleanup.forEach { EvidencePhotoManager.cleanupLocalPath(it) }
                         _activeLockState.value = ActiveCountLockState()
-                        showMessage("Guardado en este equipo; se enviará al volver la conexión.")
-                        onConfirmed()
-                    } else if (FirestoreQuotaGuard.isTransientFirestoreError(error)) {
-                        preferencesStore.saveCountDraft(
-                            LocalCountDraft(
-                                invoiceId = invoiceId,
-                                itemId = itemId,
-                                operationId = stableOperationId,
-                                productCode = productCode,
-                                receivedQuantity = receivedQuantity,
-                                shelfQuantity = shelfQuantity,
-                                boxOrLotId = boxOrLotId,
-                                observations = observations,
-                                allocations = updatedDraftAllocs,
-                                pendingUpload = true,
-                                markComplete = markComplete,
-                                savedAtEpochMs = System.currentTimeMillis(),
-                            ),
-                        )
-                        lockRenewalJob?.cancel()
-                        lockRenewalJob = null
-                        _activeLockState.value = ActiveCountLockState()
-                        showMessage("Cuota/red limitada: movimiento respaldado como borrador local para no perder tu conteo.")
+                        showMessage("Guardado en este equipo; se enviará automáticamente al volver la conexión.")
                         onConfirmed()
                     } else {
+                        withContext(Dispatchers.IO) {
+                            localCache?.markPendingSyncSuccess(cleanOpPrefix)
+                            preQueuedPhotoOpIds.forEach { localCache?.markPendingSyncSuccess(it) }
+                        }
                         _activeLockState.value = _activeLockState.value.copy(isSubmitting = false)
                         showMessage(toUserFacingErrorMessage(error, "No se pudo confirmar el movimiento."))
                     }
@@ -3153,12 +3485,15 @@ class MainViewModel(
     }
 
     fun discardLocalDraft(invoiceId: String, itemId: String, draft: LocalCountDraft?) {
+        val actor = currentAccount.value
+        val activeUid = draft?.ownerUid?.takeIf { it.isNotBlank() } ?: actor?.userId ?: currentUserId
+        val activeOrg = draft?.organizationId?.takeIf { it.isNotBlank() } ?: actor?.organizationId ?: MATHERRAM_ORG_ID
         viewModelScope.launch {
             draft?.allocations?.forEach { alloc ->
                 EvidencePhotoManager.cleanupLocalPath(alloc.compressedPhotoPath)
                 EvidencePhotoManager.cleanupLocalPath(alloc.localRawPhotoPath)
             }
-            preferencesStore.clearCountDraft(invoiceId, itemId)
+            preferencesStore.clearCountDraft(invoiceId, itemId, activeUid, activeOrg)
         }
     }
 
@@ -3174,11 +3509,13 @@ class MainViewModel(
             showMessage("Se requiere conexión con el servidor para finalizar tu participación.")
             return
         }
+        val activeUid = actor.userId.ifBlank { currentUserId }
+        val activeOrg = actor.organizationId.ifBlank { MATHERRAM_ORG_ID }
         val invoiceDrafts = pendingDrafts.value.filter { it.invoiceId == invoiceId }
         val pendingUploads = invoiceDrafts.count { it.pendingUpload }
         viewModelScope.launch {
             val pendingQueueCount = withContext(Dispatchers.IO) {
-                localCache?.getPendingSyncCountForInvoice(invoiceId) ?: 0
+                localCache?.getPendingSyncCountForInvoice(invoiceId, activeUid, activeOrg) ?: 0
             }
             operationsRepository.finishMyParticipation(
                 actor = actor,
@@ -4215,7 +4552,7 @@ class MainViewModel(
                     onSuccess()
                 },
                 onFailure = { error ->
-                    showMessage(error.message ?: "No se pudo cambiar la contraseña.")
+                    showMessage(toUserFacingErrorMessage(error, "No se pudo cambiar la contraseña."))
                 },
             )
         }
@@ -4333,11 +4670,19 @@ class MainViewModel(
         _countRecords.value = emptyList()
         _employeeMovementsHistory.value = emptyList()
         _allMovementsReport.value = emptyList()
+        _serverPendingDriveDeletions.value = emptyList()
+        _blockingDeviceHeartbeats.value = emptyList()
+        _lastBackupResult.value = null
         _activeInvoiceId.value = null
+        sessionIdLoaded = false
         realtimeClient?.disconnect()
         withContext(Dispatchers.IO) {
             runCatching { preferencesStore.setLastSelectedInvoiceId(null) }
-            runCatching { localCache?.clearUserScopedOperationalStateOnSignOut() }
+            runCatching {
+                localCache?.clearUserScopedOperationalStateOnSignOut(
+                    signedOutUid = actor?.userId?.takeIf { it.isNotBlank() } ?: currentUserId,
+                )
+            }
         }
     }
 

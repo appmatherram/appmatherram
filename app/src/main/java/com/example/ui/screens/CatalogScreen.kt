@@ -307,7 +307,7 @@ fun CatalogScreen(
                         testTag = "catalog_new_product_button",
                     )
                     MatherramSecondaryButton(
-                        text = "Importar Excel/CSV",
+                        text = "Importar Excel/ODS",
                         icon = MatherramIcons.UploadFile,
                         enabled = isOnline,
                         onClick = {
@@ -315,6 +315,8 @@ fun CatalogScreen(
                                 arrayOf(
                                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                     "application/vnd.ms-excel",
+                                    "application/vnd.oasis.opendocument.spreadsheet",
+                                    "application/x-vnd.oasis.opendocument.spreadsheet",
                                     "text/csv",
                                     "text/comma-separated-values",
                                     "application/csv",
@@ -372,6 +374,8 @@ fun CatalogScreen(
                                             arrayOf(
                                                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                                 "application/vnd.ms-excel",
+                                                "application/vnd.oasis.opendocument.spreadsheet",
+                                                "application/x-vnd.oasis.opendocument.spreadsheet",
                                                 "text/csv",
                                                 "text/comma-separated-values",
                                                 "application/csv",
@@ -422,7 +426,7 @@ fun CatalogScreen(
                 EmptyStateBlock(
                     title = if (searchQuery.isBlank()) "Sin productos aún" else "Sin resultados",
                     description = if (canManage) {
-                        "Agrega un producto manualmente o importa tu archivo Excel/CSV."
+                        "Agrega un producto manualmente o importa tu archivo Excel, ODS o CSV."
                     } else {
                         "No encontramos productos para \"$searchQuery\"."
                     },

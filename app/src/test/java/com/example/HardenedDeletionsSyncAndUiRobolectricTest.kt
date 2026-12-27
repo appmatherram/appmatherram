@@ -200,12 +200,27 @@ class HardenedDeletionsSyncAndUiRobolectricTest {
     }
 
     @Test
-    fun signOutCleanup_clearsUserOperationalStateAndFilesWhilePreserving16kCatalog() {
+    fun signOutCleanup_preservesPendingSyncOpsAndPendingPhotosWhileClearingTransientCaches() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val dbName = "test_signout_${UUID.randomUUID().toString().take(8)}.db"
         val cache = CatalogLocalCache(context, dbName)
         val cachedDriveFile = seedRichCache(context, cache)
 
+        val pendingPhotoFile = File(context.filesDir, "pending_ev_photo_${UUID.randomUUID()}.jpg").apply {
+            writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+        }
+        cache.enqueuePendingSyncOp(
+            PendingSyncOp(
+                operationId = "op_user_photo_1",
+                invoiceId = "inv_1",
+                itemId = "itm_1",
+                opType = SyncOpType.UPLOAD_EVIDENCE_PHOTO,
+                payloadJson = JSONObject().put("localFilePath", pendingPhotoFile.absolutePath).toString(),
+                status = SyncOpStatus.PENDING,
+                ownerUid = empUser.uid,
+                organizationId = MATHERRAM_ORG_ID,
+            ),
+        )
         cache.enqueuePendingSyncOp(
             PendingSyncOp(
                 operationId = "op_user_session_1",
@@ -214,27 +229,138 @@ class HardenedDeletionsSyncAndUiRobolectricTest {
                 opType = SyncOpType.TASK_START,
                 payloadJson = "{}",
                 status = SyncOpStatus.PENDING,
+                ownerUid = empUser.uid,
+                organizationId = MATHERRAM_ORG_ID,
             ),
         )
         assertEquals(1, cache.getProductCount())
         assertEquals(1, cache.getCachedTasks(MATHERRAM_ORG_ID).size)
         assertEquals(1, cache.getCachedAnnouncements(MATHERRAM_ORG_ID).size)
-        assertEquals(1, cache.getTotalPendingSyncCount())
+        assertEquals(2, cache.getTotalPendingSyncCount(empUser.uid, MATHERRAM_ORG_ID))
         assertNotNull(cache.getDriveFileCache("drive://drv_1/f.pdf"))
 
-        cache.clearUserScopedOperationalStateOnSignOut()
+        cache.clearUserScopedOperationalStateOnSignOut(empUser.uid)
 
-        // 1. User-scoped operational state and cached Drive files are cleared
+        // 1. Transient read caches and unreferenced Drive downloads are cleared
         assertEquals(0, cache.getCachedTasks(MATHERRAM_ORG_ID).size)
         assertEquals(0, cache.getCachedAnnouncements(MATHERRAM_ORG_ID).size)
-        assertEquals(0, cache.getTotalPendingSyncCount())
         assertEquals(0, cache.getCachedInboxBadges(empUser.uid).pendingTasks)
         assertEquals(0, cache.getCachedInboxBadges(empUser.uid).pendingConfirmAnnouncements)
         assertNull(cache.getDriveFileCache("drive://drv_1/f.pdf"))
         assertFalse(cachedDriveFile.exists())
 
-        // 2. Product catalog remains untouched to avoid 16k re-downloads
+        // 2. Unsynced user operations AND referenced local photos are strictly preserved on device
+        assertEquals(2, cache.getTotalPendingSyncCount(empUser.uid, MATHERRAM_ORG_ID))
+        assertTrue(pendingPhotoFile.exists())
+
+        // 3. Product catalog remains untouched to avoid 16k re-downloads
         assertEquals(1, cache.getProductCount())
+
+        pendingPhotoFile.delete()
+        cache.close()
+        context.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun multiUserSameDevice_isolatesDraftsPendingOpsAndDeviceSessionIds(): Unit = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "test_multiuser_${UUID.randomUUID().toString().take(8)}.db"
+        val cache = CatalogLocalCache(context, dbName)
+        val prefs = com.example.data.local.LocalPreferencesStore(context)
+
+        val sessionA = prefs.getOrCreateDeviceSessionId("uid_alpha")
+        val sessionB = prefs.getOrCreateDeviceSessionId("uid_beta")
+        assertTrue(sessionA != sessionB)
+        assertEquals(sessionA, prefs.getOrCreateDeviceSessionId("uid_alpha"))
+
+        cache.enqueuePendingSyncOp(
+            PendingSyncOp(
+                operationId = "op_alpha_1",
+                invoiceId = "inv_shared",
+                itemId = "itm_1",
+                opType = SyncOpType.RECORD_MOVEMENT,
+                payloadJson = "{\"a\":1}",
+                ownerUid = "uid_alpha",
+                organizationId = MATHERRAM_ORG_ID,
+            ),
+        )
+        cache.enqueuePendingSyncOp(
+            PendingSyncOp(
+                operationId = "op_beta_1",
+                invoiceId = "inv_shared",
+                itemId = "itm_2",
+                opType = SyncOpType.RECORD_MOVEMENT,
+                payloadJson = "{\"b\":2}",
+                ownerUid = "uid_beta",
+                organizationId = MATHERRAM_ORG_ID,
+            ),
+        )
+        cache.enqueuePendingSyncOp(
+            PendingSyncOp(
+                operationId = "op_legacy_unowned",
+                invoiceId = "inv_shared",
+                itemId = "itm_3",
+                opType = SyncOpType.RECORD_MOVEMENT,
+                payloadJson = "{\"legacy\":true}",
+                ownerUid = "",
+                organizationId = MATHERRAM_ORG_ID,
+            ),
+        )
+
+        val alphaOps = cache.getAllPendingSyncOpsForUser("uid_alpha", MATHERRAM_ORG_ID)
+        val betaOps = cache.getAllPendingSyncOpsForUser("uid_beta", MATHERRAM_ORG_ID)
+        assertEquals(listOf("op_alpha_1"), alphaOps.map { it.operationId })
+        assertEquals(listOf("op_beta_1"), betaOps.map { it.operationId })
+        assertEquals(1, cache.getPendingSyncCountForInvoice("inv_shared", "uid_alpha", MATHERRAM_ORG_ID))
+        assertEquals(1, cache.getPendingSyncCountForInvoice("inv_shared", "uid_beta", MATHERRAM_ORG_ID))
+        assertEquals(listOf("op_legacy_unowned"), cache.getLegacyUnownedSyncOps(MATHERRAM_ORG_ID).map { it.operationId })
+
+        assertTrue(cache.claimLegacySyncOpToUser("op_legacy_unowned", "uid_alpha"))
+        assertEquals(0, cache.getLegacyUnownedSyncOps(MATHERRAM_ORG_ID).size)
+        assertEquals(2, cache.getTotalPendingSyncCount("uid_alpha", MATHERRAM_ORG_ID))
+
+        cache.close()
+        context.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun offlineSyncQueue_supportsOver40OpsPerUserAndKeepsIndependentOpsUnblocked() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "test_over40_${UUID.randomUUID().toString().take(8)}.db"
+        val cache = CatalogLocalCache(context, dbName)
+
+        cache.enqueuePendingSyncOp(
+            PendingSyncOp(
+                operationId = "op_conflict_head",
+                invoiceId = "inv_1",
+                itemId = "itm_conflict",
+                opType = SyncOpType.RECORD_MOVEMENT,
+                payloadJson = "{}",
+                status = SyncOpStatus.CONFLICT,
+                failureReasonCode = "SERVER_CONFLICT",
+                ownerUid = empUser.uid,
+                organizationId = MATHERRAM_ORG_ID,
+            ),
+        )
+        repeat(45) { idx ->
+            cache.enqueuePendingSyncOp(
+                PendingSyncOp(
+                    operationId = "op_bulk_$idx",
+                    invoiceId = "inv_2",
+                    itemId = "itm_$idx",
+                    opType = SyncOpType.RECORD_MOVEMENT,
+                    payloadJson = "{\"idx\":$idx}",
+                    status = SyncOpStatus.PENDING,
+                    ownerUid = empUser.uid,
+                    organizationId = MATHERRAM_ORG_ID,
+                ),
+            )
+        }
+
+        val allOps = cache.getAllPendingSyncOpsForUser(empUser.uid, MATHERRAM_ORG_ID)
+        assertEquals(46, allOps.size)
+        val readyOps = allOps.filter { it.status != SyncOpStatus.CONFLICT && it.failureReasonCode.isNullOrBlank() }
+        assertEquals(45, readyOps.size)
 
         cache.close()
         context.deleteDatabase(dbName)

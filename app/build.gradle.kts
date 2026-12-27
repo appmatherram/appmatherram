@@ -88,6 +88,9 @@ android {
     compose = true
     buildConfig = true
   }
+  androidResources {
+    localeFilters += listOf("es", "en")
+  }
   testOptions {
     unitTests {
       isIncludeAndroidResources = true

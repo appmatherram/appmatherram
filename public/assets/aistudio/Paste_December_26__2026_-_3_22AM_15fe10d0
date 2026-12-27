@@ -1,0 +1,798 @@
+# MATHERRAM — PROMPT MAESTRO DE ESTABILIZACIÓN, CORRECCIÓN Y DESPLIEGUE INTEGRAL
+
+Actúa como un equipo senior de ingeniería de software compuesto por especialistas en:
+
+- Desarrollo Android nativo.
+- Kotlin y Jetpack Compose.
+- PostgreSQL y Supabase.
+- SQLite.
+- Edge Functions.
+- Google Drive API.
+- Arquitectura de software.
+- Seguridad informática.
+- Sistemas concurrentes.
+- Sincronización offline.
+- Optimización de rendimiento.
+- Control de calidad y pruebas automatizadas.
+- Diseño profesional UI/UX.
+
+MATHERRAM es una aplicación de uso interno para una ferretería. Actualmente cuenta con numerosas funcionalidades implementadas, pero se han detectado 47 defectos y riesgos durante una auditoría independiente.
+
+En esta etapa no quiero agregar funcionalidades nuevas. Quiero estabilizar completamente las existentes, corregir los errores de raíz y obtener una aplicación confiable para su utilización diaria.
+
+No quiero seguir realizando ciclos interminables de correcciones parciales. Realiza una revisión transversal de todo el proyecto, incluso de los componentes que no se mencionan expresamente en este documento.
+
+No te limites a conseguir que la aplicación compile. El objetivo es que funcione correctamente.
+
+# 1. AUTORIZACIÓN EXPRESA PARA IMPLEMENTAR Y DESPLEGAR
+
+Tienes mi autorización para ejecutar las operaciones necesarias para implementar, verificar y desplegar las correcciones de este documento.
+
+Estás autorizado para:
+
+- Crear y modificar archivos del proyecto.
+- Refactorizar código existente.
+- Ejecutar comandos de terminal.
+- Instalar dependencias necesarias.
+- Consultar documentación oficial y otras páginas web.
+- Descargar herramientas, librerías y recursos necesarios.
+- Utilizar Supabase CLI.
+- Utilizar las herramientas de integración disponibles.
+- Consultar el esquema remoto de PostgreSQL.
+- Consultar registros de errores de Supabase.
+- Crear migraciones SQL incrementales.
+- Aplicar las migraciones pendientes y las nuevas migraciones al proyecto remoto.
+- Crear y actualizar tablas, índices, restricciones, triggers, políticas RLS y funciones RPC necesarias.
+- Desplegar y actualizar Edge Functions.
+- Actualizar configuraciones necesarias de Supabase.
+- Verificar la integración con Google Drive.
+- Realizar respaldos preventivos.
+- Ejecutar pruebas locales y pruebas de integración no destructivas.
+- Compilar la aplicación Android.
+- Optimizar dependencias, recursos y configuraciones de compilación.
+- Corregir cualquier otro defecto que encuentres durante la auditoría.
+
+No necesitas solicitar una autorización adicional para cada migración o despliegue que sea necesario para cumplir este documento.
+
+Antes de aplicar cambios remotos:
+
+1. Consulta el estado real del servidor.
+2. Identifica las migraciones realmente aplicadas.
+3. Comprueba posibles incompatibilidades.
+4. Realiza un respaldo preventivo.
+5. Valida los cambios en un entorno aislado cuando esté disponible.
+6. Ejecuta una simulación del despliegue cuando sea posible.
+7. Aplica las migraciones en el orden correcto.
+8. Despliega las Edge Functions correspondientes.
+9. Verifica que los cambios se hayan aplicado correctamente.
+10. Comprueba que no se hayan perdido datos.
+
+Si tienes acceso y herramientas suficientes para desplegar los cambios, hazlo directamente. No me entregues únicamente instrucciones para que yo realice manualmente el trabajo.
+
+Si alguna operación no puede ejecutarse por una limitación real de permisos, herramientas o credenciales, explica exactamente cuál es el impedimento y continúa con todo lo demás que puedas resolver.
+
+No expongas secretos, contraseñas, tokens privados ni claves service_role en el código Android, registros o respuestas.
+
+# 2. RESTRICCIONES OBLIGATORIAS
+
+Conserva:
+
+- Proyecto Supabase: eetvobvetuthgcjibtph.
+- URL: https://eetvobvetuthgcjibtph.supabase.co
+- Identificador Android: com.aistudio.matherram.kxvpmr.
+- Nombre de la aplicación: MATHERRAM.
+- Catálogo existente de 16,074 productos, o el total actualizado existente antes del despliegue.
+- Google Drive privado como almacenamiento de archivos.
+- PostgreSQL como base de datos principal.
+- Supabase Authentication.
+- Supabase Realtime optimizado.
+- SQLite como almacenamiento local y caché.
+- Identidad visual de MATHERRAM, basada en #C90E11.
+- Todas las funcionalidades operativas existentes.
+
+Está prohibido:
+
+- Truncar el catálogo.
+- Eliminar datos reales como parte de las pruebas.
+- Restablecer la base de datos de producción.
+- Reejecutar indiscriminadamente migraciones históricas.
+- Modificar migraciones históricas ya desplegadas.
+- Desactivar políticas RLS para solucionar errores.
+- Eliminar restricciones de seguridad para conseguir que una función funcione.
+- Eliminar archivos reales de Google Drive como parte de pruebas destructivas.
+- Reincorporar Gemini, Firebase AI o servicios de inteligencia artificial de pago.
+- Agregar OCR de pago.
+- Agregar notificaciones push por ahora.
+- Contratar servicios de pago o cambiar automáticamente el plan gratuito de Supabase.
+- Alterar la arquitectura existente sin una justificación técnica.
+
+Utiliza migraciones incrementales, compatibles con los datos existentes.
+
+# 3. CORRECCIÓN CRÍTICA DEL CIERRE DE SESIÓN
+
+Archivos relevantes:
+
+- MainActivity.kt.
+- MainViewModel.kt.
+- CatalogLocalCache.kt.
+- LocalPreferencesStore.kt.
+- OfflineSyncWorker.kt.
+
+Actualmente prepareSafeSignOutCleanup y clearUserScopedOperationalStateOnSignOut eliminan operaciones pendientes y fotografías locales que pueden contener trabajo todavía no sincronizado.
+
+Corrige este comportamiento de raíz.
+
+- Nunca elimines automáticamente operaciones pendientes ni evidencias que no hayan sido confirmadas por el servidor.
+- Separa las operaciones, borradores y archivos locales por usuario y organización.
+- Conserva de manera segura la información pendiente aunque el usuario cierre sesión, reinicie el teléfono o actualice la aplicación.
+- Reanuda la sincronización cuando vuelva a iniciar sesión el propietario correspondiente.
+- Advierte al usuario si tiene trabajo pendiente antes de cerrar sesión.
+- No permitas que otra cuenta vea, modifique o sincronice operaciones ajenas.
+- No atribuyas automáticamente operaciones históricas sin propietario al siguiente usuario que inicie sesión.
+- Implementa un procedimiento seguro para recuperar operaciones antiguas cuyo propietario no pueda determinarse.
+- Corrige las pruebas automatizadas que actualmente consideran correcto eliminar operaciones pendientes al cerrar sesión.
+
+Cerrar sesión nunca debe ocasionar pérdida de trabajo.
+
+# 4. RECONSTRUCCIÓN SEGURA DE LA SINCRONIZACIÓN OFFLINE
+
+Unifica el funcionamiento de los borradores de conteo y la cola persistente de operaciones.
+
+Toda operación confirmada por el usuario debe quedar registrada de manera durable antes de intentar enviarse al servidor.
+
+Implementa:
+
+- Propietario y organización obligatorios.
+- Identificador de operación persistente.
+- Payload inmutable durante reintentos.
+- Dependencias explícitas entre operaciones.
+- Recuperación después del cierre inesperado de la aplicación.
+- Sincronización automática al recuperar internet.
+- Reanudación después del reinicio del dispositivo.
+- Reintentos con espera progresiva.
+- Diferenciación entre errores temporales, permisos insuficientes, conflictos y errores permanentes.
+- Procesamiento de todos los lotes pendientes, no únicamente los primeros 40 registros.
+- Aislamiento de operaciones bloqueadas para que no impidan procesar otras operaciones válidas.
+- Tratamiento correcto de cancelaciones de WorkManager.
+- Confirmación real del servidor antes de mostrar una operación como sincronizada.
+
+Los identificadores de dispositivo y sesión deben funcionar correctamente cuando distintos empleados utilicen el mismo teléfono.
+
+Revisa todos los lugares donde se crea PendingSyncOp y elimina cualquier posibilidad de guardar nuevas operaciones sin propietario.
+
+Los borradores de conteo deben integrarse correctamente con la sincronización automática y no depender de que el empleado recuerde subirlos manualmente.
+
+# 5. INTEGRIDAD DE RECEPCIONES SIMULTÁNEAS
+
+Revisa todas las funciones relacionadas con:
+
+- count_locks.
+- device_sync_heartbeats.
+- operation_ids.
+- Participantes de recepción.
+- Recepción parcial.
+- Faltantes definitivos.
+- Correcciones.
+- Distribución en bodegas.
+- Evidencias.
+- Cierre de recepción.
+
+Corrige:
+
+- El orden inconsistente de adquisición de bloqueos entre fn_report_device_sync_status, fn_close_reception y las funciones administrativas de resolución de dispositivos.
+- Los posibles bloqueos mutuos entre transacciones.
+- La liberación global de estados pendientes cuando únicamente se está resolviendo una factura.
+- Las carreras al actualizar listas de recepciones pendientes.
+- Los errores de sesión ignorados.
+- La dependencia exclusiva de heartbeats para detectar trabajo offline.
+
+Implementa un mecanismo por factura, usuario y dispositivo que permita identificar participantes y operaciones pendientes conocidas.
+
+No prometas detectar operaciones que nunca fueron comunicadas al servidor. Diseña el flujo de participación y cierre para reducir este riesgo de forma explícita.
+
+Varios empleados deben poder recibir productos simultáneamente sin sobrescribir cantidades, duplicar movimientos ni perder evidencias.
+
+Un cierre administrativo excepcional debe ser específico de la factura, estar auditado y explicar claramente sus consecuencias.
+
+Conserva el registro de quién recibió cada producto, cuántas piezas recibió, cuántas guardó en cada bodega, cuántas exhibió y la fecha y hora correspondientes.
+
+# 6. IDEMPOTENCIA Y RECUPERACIÓN DE RESPUESTAS PERDIDAS
+
+Revisa los reintentos de:
+
+- Movimientos.
+- Faltantes.
+- Creación de facturas.
+- Correcciones.
+- Asociación de evidencias.
+- Tareas.
+- Importaciones.
+- Eliminaciones.
+
+Algunos reintentos pueden reutilizar el mismo operation_id reconstruyendo fechas, identificadores de fotografías u otros valores.
+
+Esto puede provocar IDEMPOTENCY_CONFLICT aunque el usuario esté intentando repetir legítimamente la misma operación.
+
+Corrige lo siguiente:
+
+- Persiste la solicitud original.
+- No reconstruyas arbitrariamente su contenido.
+- Consulta el resultado de operaciones cuyo estado sea desconocido.
+- Devuelve resultados anteriores cuando la misma operación ya haya sido procesada.
+- Evita duplicar cantidades cuando se pierde una respuesta HTTP.
+- Protege todas las operaciones contra reutilización de identificadores con contenido diferente.
+- Evita duplicados cuando el usuario pulsa varias veces un botón.
+
+# 7. CORRECCIÓN DEL BORRADO FÍSICO EN GOOGLE DRIVE
+
+Existe un error comprobado en los registros reales de Supabase durante la limpieza de carpetas:
+
+`function public.fn_has_active_or_recent_folder_write(text, text, text, unknown, integer, unknown) is not unique`
+
+La migración 202612250002 introdujo una nueva firma de siete parámetros, mientras permanece una firma anterior de seis parámetros.
+
+Esto genera ambigüedad y errores HTTP 400 durante la eliminación de carpetas.
+
+Crea y despliega una migración incremental que:
+
+- Revise todas las firmas existentes.
+- Actualice todos los consumidores correspondientes.
+- Elimine de forma segura la sobrecarga obsoleta.
+- Mantenga las protecciones de organización, permisos, referencias y escrituras pendientes.
+- No utilice DROP CASCADE indiscriminadamente.
+- Garantice una resolución inequívoca de llamadas.
+
+Audita todas las funciones de eliminación:
+
+- Facturas.
+- Recepciones.
+- Tareas.
+- Evidencias.
+- Comunicados.
+- Usuarios.
+- Archivos huérfanos.
+- Carpetas vacías.
+
+Cuando el administrador elimine una entidad, los archivos físicos sin otras referencias deben eliminarse y posteriormente deben limpiarse las carpetas vacías de abajo hacia arriba.
+
+No quiero que las carpetas legítimas y verificadas permanezcan indefinidamente en revisión manual.
+
+Reserva la revisión manual exclusivamente para archivos o carpetas realmente ambiguos, compartidos, protegidos o cuya pertenencia no pueda verificarse.
+
+Nunca elimines:
+
+- La carpeta raíz MATHERRAM.
+- Las carpetas principales Facturas, Evidencias, Reportes y Respaldos.
+- Archivos utilizados por otras entidades.
+- Archivos de otras organizaciones.
+- Carpetas que todavía contienen archivos activos.
+
+Comprueba las eliminaciones físicas mediante las respuestas reales de Google Drive y no únicamente mediante la eliminación de registros en PostgreSQL.
+
+No muestres una eliminación como completada si todavía quedan archivos pendientes.
+
+Implementa pruebas de eliminación de varios niveles de carpetas y reintentos tras errores temporales.
+
+# 8. VALIDACIÓN ESTRICTA DE EVIDENCIAS
+
+Revisa EvidencePhotoManager.kt, TasksAnnouncementsRepository.kt, ReceptionRepository.kt y todas las funciones SQL de vinculación de archivos.
+
+Corrige la confusión entre:
+
+- Identificador interno de drive_files.
+- Identificador físico de Google Drive.
+- Ruta de almacenamiento.
+- SHA-256 del archivo correspondiente.
+
+El servidor debe verificar que cada evidencia pertenece a la organización y entidad correctas.
+
+Para recepciones, valida:
+
+- Factura.
+- Partida.
+- Movimiento.
+- Distribución.
+- Bodega.
+- Fotografía correspondiente.
+
+Para tareas, verifica:
+
+- Tarea.
+- Asignación.
+- Tipo de archivo.
+- Permisos.
+- Estado operativo.
+- Identidad del empleado.
+
+No permitas modificar silenciosamente evidencias históricas.
+
+Conserva la posibilidad de reutilizar una fotografía de una misma caja cuando corresponda legítimamente a varios productos de una recepción.
+
+No elimines archivos reutilizados por otras referencias.
+
+# 9. REALTIME Y ACTUALIZACIÓN DE INFORMACIÓN
+
+Revisa SupabaseRealtimeClient.kt y observeViaRealtimeAndPoll.
+
+Actualmente existen rutas en las que el intervalo de actualización periódica no se utiliza realmente y una desconexión del WebSocket puede dejar la aplicación sin actualizaciones.
+
+Implementa:
+
+- Confirmación de suscripciones.
+- Reconexión automática con espera progresiva.
+- Renovación de sesión y tokens.
+- Resincronización después de recuperar la conexión.
+- Actualización al regresar desde segundo plano.
+- Cancelación de suscripciones innecesarias.
+- Actualización periódica moderada como respaldo.
+- Refresco de recepciones, tareas, comunicados, usuarios y configuración cuando corresponda.
+
+No suscribas el catálogo completo de productos a Realtime.
+
+No mantengas conexiones innecesarias cuando la aplicación esté en segundo plano.
+
+Evita cualquier optimización que mantenga información permanentemente desactualizada o incremente innecesariamente las consultas y transferencias del plan gratuito.
+
+# 10. IMPORTACIÓN Y SINCRONIZACIÓN DEL CATÁLOGO
+
+Revisa ProductCatalogRepository.kt, SpreadsheetParser.kt, CatalogLocalCache.kt y las RPCs de importación masiva.
+
+Implementa las siguientes correcciones:
+
+- Calcula el SHA-256 a partir del archivo original cuando corresponda identificar su contenido.
+- Diferencia el hash del archivo original del identificador de una sesión de importación.
+- Persiste un plan de importación inmutable.
+- Permite reanudar una sesión interrumpida sin recalcular arbitrariamente sus filas.
+- No interpretes errores HTTP como inexistencia de una sesión.
+- No finalices una importación sin confirmación inequívoca del servidor.
+- Implementa reconciliación de sesiones incompletas.
+- Permite volver a importar intencionalmente un archivo ya procesado.
+- Evita avanzar el cursor global omitiendo modificaciones concurrentes de otros dispositivos.
+- Mantén versiones por registro y un cursor global consistente.
+- Conserva ceros iniciales de códigos almacenados como texto.
+- Conserva ceros iniciales representados mediante formatos numéricos personalizados de Excel.
+- No conviertas silenciosamente códigos a notación científica.
+- Rechaza archivos inválidos en lugar de interpretarlos automáticamente como CSV.
+- Establece límites de memoria y tamaño acumulado al procesar archivos comprimidos.
+- Comprueba el soporte real de CSV, XLSX, XLS y ODS.
+- No anuncies formatos que no estén soportados.
+- Mantén las búsquedas principalmente en SQLite.
+- No descargues nuevamente todo el catálogo en cada inicio de sesión.
+
+Recuerda que el inventario contiene nombres de productos y dos columnas de códigos cuyo orden puede variar.
+
+La identificación automática debe distinguir correctamente códigos de proveedor y códigos de barras EAN, UPC o GTIN, sin basarse exclusivamente en su longitud.
+
+Conserva el sistema de asociación manual, validación de compatibilidad y prevención de asociaciones incorrectas.
+
+Prueba importaciones de más de 16,000 productos, interrupciones, modificaciones simultáneas y reintentos.
+
+# 11. INTEGRIDAD DE PDF, XML Y FACTURAS ESCANEADAS
+
+Revisa CfdiXmlParser.kt, LocalInvoiceExtractor.kt, PdfOptimizer.kt, PdfImportScreen.kt y los repositorios relacionados.
+
+- Nunca utilices ClaveProdServ del SAT como código de proveedor.
+- Conserva códigos originales y ceros iniciales.
+- Conserva cantidades decimales del CFDI.
+- No redondees cantidades fraccionarias sin conversión de unidad explícita y validada.
+- Diferencia correctamente cantidad, precio, importe, descuento e impuestos.
+- Si falta una página o el procesamiento es incompleto, exige revisión antes de confirmar.
+- No permitas ignorar silenciosamente advertencias importantes de extracción.
+- Verifica que un PDF complementario corresponda al XML o factura existente mediante UUID, RFC, folio y otros datos disponibles.
+- Detecta duplicados mediante identificadores fiscales y hashes correspondientes.
+- Diferencia el hash del documento original del hash del archivo físico optimizado.
+- La compresión no debe alterar cantidades, códigos, descripciones ni información relevante.
+- No aceptes pérdida parcial de texto como criterio suficiente de compresión exitosa.
+- Conserva los PDF firmados digitalmente y XML originales.
+- Evita almacenar duplicados innecesarios debido al proceso de optimización.
+
+Mantén todas las funciones de procesamiento local sin utilizar servicios de inteligencia artificial de pago.
+
+# 12. TAREAS Y COMUNICADOS
+
+Revisa TasksAnnouncementsRepository.kt, TasksAnnouncementsViewModel.kt, CatalogLocalCache.kt y las funciones RPC correspondientes.
+
+Corrige el caso en que un empleado inicia y completa una tarea sin internet y ambas operaciones utilizan una versión anterior de la asignación.
+
+Implementa:
+
+- Procesamiento ordenado de operaciones dependientes.
+- Utilización de versiones confirmadas por el servidor.
+- Corrección del almacenamiento y lectura de comentarios.
+- Validación de evidencias obligatorias.
+- Conservación de evidencias ante desconexiones.
+- Reanudación automática de subidas.
+- Eliminación correcta de tareas y fotografías asociadas.
+- Auditoría necesaria sin conservar archivos huérfanos.
+
+No marques una tarea como enviada si todavía falta subir su evidencia obligatoria.
+
+En comunicados:
+
+- El aviso de no leído debe desaparecer cuando el empleado consulte correctamente el comunicado.
+- Si no hay internet, conserva la confirmación de lectura pendiente.
+- Envía automáticamente la confirmación cuando vuelva la conexión.
+- No confundas permisos insuficientes con errores temporales.
+- Separa la información local de lectura por usuario.
+- Actualiza correctamente las revisiones de comunicados.
+- Comprueba la eliminación de comunicados por administradores.
+- Evita que comunicados eliminados permanezcan visibles debido a la caché local.
+
+Conserva los comunicados internos sin agregar notificaciones push.
+
+# 13. AUTENTICACIÓN, PERMISOS Y ADMINISTRACIÓN DE USUARIOS
+
+- Revalida perfiles activos al recuperar internet.
+- Revalida perfiles al regresar a la aplicación.
+- Verifica permisos en operaciones sensibles.
+- Gestiona correctamente usuarios suspendidos, rechazados o eliminados.
+- No permitas que un perfil desactualizado conserve acceso operativo indefinidamente.
+- Protege los datos pendientes de usuarios cuyo acceso haya sido revocado.
+- Conserva la protección del último administrador activo.
+- Revisa todos los botones administrativos.
+- Comprueba permisos tanto en Android como en el servidor.
+- Actualiza la configuración operativa cuando otro administrador la modifique.
+- Conserva el registro con usuario y contraseña.
+- Conserva la aprobación administrativa de cuentas nuevas.
+- Permite al administrador suspender, reactivar y eliminar usuarios según los permisos establecidos.
+- Protege la integridad de registros históricos realizados por usuarios eliminados.
+
+Realiza una revisión transversal de políticas RLS, funciones SECURITY DEFINER, privilegios SQL y validaciones de organización.
+
+No utilices service_role desde la aplicación Android.
+
+# 14. PAGINACIÓN, RENDIMIENTO Y RESPALDOS
+
+- Elimina limitaciones silenciosas que impidan consultar recepciones antiguas.
+- Reemplaza límites arbitrarios por paginación real.
+- Comprueba reportes, movimientos, incidentes, tareas y facturas con grandes cantidades de registros.
+- Mantén búsquedas rápidas y eficientes.
+- Evita consultas completas para recalcular indicadores.
+- Revisa índices PostgreSQL y SQLite.
+- Evita operaciones pesadas en el hilo principal de Android.
+- Evita descargas repetitivas.
+- Evita lecturas innecesarias.
+- Optimiza las consultas y transferencias de Supabase.
+
+Los respaldos deben tener mecanismos de:
+
+- Consistencia.
+- Integridad.
+- Verificación.
+- Compresión.
+- Restauración comprobable.
+
+No generes respaldos cada vez más pesados acumulando innecesariamente todas las tablas en memoria.
+
+Diferencia claramente un respaldo de datos operativos de un respaldo completo que incluya autenticación y recuperación de archivos.
+
+Comprueba la restauración en un entorno aislado.
+
+# 15. OPTIMIZACIÓN DEL TAMAÑO DE LA APLICACIÓN
+
+Actúa como un desarrollador Android experimentado.
+
+Revisa:
+
+- Dependencias innecesarias.
+- Librerías duplicadas.
+- Recursos sin utilizar.
+- Recursos gráficos pesados.
+- Fuentes tipográficas.
+- Código muerto.
+- Configuración R8.
+- Minificación.
+- Reducción de recursos.
+- Bibliotecas nativas por arquitectura.
+- Configuración de APK y AAB.
+- Tamaño de caché SQLite.
+- Caché temporal de documentos.
+- Archivos temporales de imágenes.
+- Consumo de memoria.
+- Tiempo de arranque.
+- Rendimiento de listas y búsquedas.
+- Recomposiciones innecesarias de Jetpack Compose.
+
+Mantén las imágenes de evidencia comprimidas con una calidad suficiente para demostrar dónde se guardó la mercancía.
+
+Conserva la legibilidad de etiquetas y códigos cuando sea necesaria.
+
+Evita subir miniaturas duplicadas.
+
+Elimina archivos temporales únicamente cuando exista confirmación de que ya no son necesarios para ninguna operación pendiente.
+
+Utiliza las mejores prácticas de optimización de Android sin sacrificar confiabilidad, seguridad ni funciones existentes.
+
+# 16. EXPERIENCIA DE USUARIO Y DISEÑO PROFESIONAL
+
+Quiero una aplicación que visualmente parezca diseñada y desarrollada por un equipo profesional de producto.
+
+No quiero una interfaz genérica que parezca generada automáticamente por inteligencia artificial.
+
+Conserva la identidad de MATHERRAM y el rojo distintivo #C90E11.
+
+Revisa cada pantalla como lo haría un especialista senior en diseño UI/UX.
+
+## Diseño visual
+
+- Establece un sistema de diseño coherente.
+- Utiliza jerarquías tipográficas claras.
+- Mantén espaciados consistentes.
+- Utiliza iconografía coherente.
+- Evita tarjetas innecesarias.
+- Evita diseños repetitivos entre módulos.
+- Evita exceso de etiquetas, insignias, bordes y elementos decorativos.
+- No conviertas todas las pantallas en paneles administrativos genéricos.
+- No utilices degradados o sombras excesivas.
+- Diferencia visualmente recepción, catálogo, tareas, comunicados, reportes y administración.
+- Mantén buen contraste en modo claro y oscuro.
+- Conserva objetivos táctiles mínimos de 48 dp.
+
+## Claridad de información
+
+- Elimina textos innecesarios.
+- Elimina explicaciones que repiten lo que ya indica la interfaz.
+- Muestra únicamente información importante para el usuario.
+- No muestres nombres de funciones SQL.
+- No muestres códigos HTTP.
+- No muestres identificadores internos.
+- No muestres rutas técnicas.
+- No muestres mensajes que parezcan fragmentos de código.
+
+Los errores deben explicarse con lenguaje natural en español.
+
+Por ejemplo:
+
+En lugar de mostrar un error HTTP 400 con el nombre de una función:
+
+«No se pudo completar la eliminación. Inténtalo nuevamente».
+
+Si existe una acción pendiente:
+
+«Hay 2 fotografías pendientes de subir».
+
+Reserva los detalles técnicos para diagnósticos administrativos cuando sean realmente necesarios.
+
+## Fluidez y animaciones
+
+Implementa animaciones cuidadosamente diseñadas:
+
+- Transiciones entre pantallas.
+- Aparición y desaparición de elementos.
+- Cambios de estado.
+- Expansión de secciones.
+- Confirmaciones.
+- Actualización de listas.
+- Indicadores de progreso.
+- Respuesta visual al pulsar botones.
+
+Las animaciones deben ser rápidas, naturales y discretas.
+
+No deben bloquear la interacción ni perjudicar el rendimiento.
+
+## Interacción
+
+- Impide pulsaciones dobles durante operaciones pendientes.
+- Muestra progreso mientras se ejecutan acciones.
+- No muestres éxito antes de confirmar resultados.
+- Facilita reintentos seguros.
+- Conserva búsquedas y filtros al regresar de una pantalla.
+- Mantén navegación coherente.
+- Implementa estados vacíos, de carga y de error bien diseñados.
+- Conserva el sonido fuerte y perceptible del escáner de códigos de barras.
+
+Prioriza la facilidad de uso para empleados de una ferretería, no para programadores.
+
+# 17. AUDITORÍA TRANSVERSAL DE TODOS LOS BOTONES
+
+Realiza un inventario de todas las acciones disponibles para administrador, supervisor y empleado.
+
+Para cada acción verifica la cadena completa:
+
+Pantalla → ViewModel → Repositorio → Cliente HTTP → RPC o Edge Function → Base de datos → Google Drive cuando corresponda → Actualización de la interfaz.
+
+Busca y corrige botones que:
+
+- No ejecutan ninguna acción.
+- Utilizan contratos obsoletos.
+- Envían parámetros incorrectos.
+- Ignoran errores.
+- Muestran éxito falso.
+- No actualizan la pantalla después de ejecutarse.
+- Ejecutan operaciones duplicadas.
+- Permiten acciones no autorizadas.
+- Fallan con internet intermitente.
+- No recuperan correctamente su estado.
+- Utilizan funciones SQL inexistentes o incompatibles.
+- Dependen de Edge Functions desactualizadas.
+- Presentan resultados diferentes entre dispositivos.
+- Dejan operaciones incompletas en segundo plano.
+
+Presta especial atención a todos los botones de eliminación.
+
+Corrige cualquier problema adicional encontrado, aunque no esté enumerado individualmente en este documento.
+
+# 18. PRUEBAS OBLIGATORIAS DE ACEPTACIÓN
+
+No consideres que el proyecto está terminado únicamente porque compile.
+
+Realiza pruebas reales de PostgreSQL en un entorno aislado, pruebas transaccionales, pruebas de concurrencia, pruebas unitarias Android y Robolectric.
+
+Si dispones de emulador o dispositivo, realiza pruebas instrumentadas adicionales.
+
+Verifica todos estos escenarios:
+
+1. Dos empleados recibiendo productos de la misma factura.
+2. Dos empleados contando simultáneamente la misma partida.
+3. Pérdida de internet durante el conteo.
+4. Cierre inesperado de la app durante una subida.
+5. Cierre de sesión con operaciones pendientes.
+6. Cambio de empleado en el mismo teléfono.
+7. Reinicio del dispositivo con evidencias pendientes.
+8. Más de 40 operaciones en la cola de sincronización.
+9. Operaciones permanentemente bloqueadas junto a otras válidas.
+10. Respuesta HTTP perdida después de una escritura exitosa.
+11. Cierre de recepción con dispositivos pendientes.
+12. Resolución administrativa de una recepción sin afectar otras.
+13. Eliminación de factura sin recepción iniciada.
+14. Eliminación de recepción con evidencias.
+15. Eliminación de tareas con fotografías.
+16. Eliminación física de carpetas vacías anidadas.
+17. Protección de archivos compartidos.
+18. Fallos temporales de Google Drive y reintentos.
+19. Inicio y finalización de tareas sin internet.
+20. Confirmación de lectura de comunicados sin conexión.
+21. Suspensión de usuarios con sesión iniciada.
+22. Importación de más de 16,000 productos.
+23. Reanudación de una importación interrumpida.
+24. Importaciones y modificaciones simultáneas del catálogo.
+25. Códigos Excel con ceros iniciales.
+26. CFDI con cantidades fraccionarias.
+27. Facturas escaneadas con páginas incompletas.
+28. PDF complementario perteneciente a otra factura.
+29. Facturas duplicadas en formatos diferentes.
+30. Reconexión de Realtime.
+31. Consultas con más de 1,000 registros.
+32. Restauración de un respaldo.
+33. Actualización de la app conservando SQLite y operaciones pendientes.
+34. Compilación Release con R8 y optimización de recursos.
+
+Agrega las pruebas adicionales que consideres necesarias.
+
+No reemplaces pruebas de comportamiento por búsquedas de texto en el código.
+
+Corrige las pruebas antiguas que validen comportamientos incorrectos.
+
+No realices pruebas destructivas utilizando registros reales de producción.
+
+# 19. DESPLIEGUE COMPLETO EN SUPABASE
+
+Una vez que las correcciones hayan superado las validaciones correspondientes, realiza el despliegue en el proyecto remoto:
+
+**Project ref: eetvobvetuthgcjibtph**
+
+Tienes mi autorización para efectuar este despliegue.
+
+## Base de datos
+
+- Consulta las migraciones aplicadas realmente.
+- Contrasta el esquema remoto con los archivos locales.
+- Identifica diferencias en nombres y versiones de migraciones.
+- No apliques nuevamente cambios que ya estén presentes.
+- Realiza un respaldo antes de modificar el esquema.
+- Aplica todas las migraciones pendientes necesarias.
+- Aplica las nuevas migraciones correctivas.
+- Verifica restricciones, índices, funciones RPC, triggers y políticas RLS.
+- Recarga el esquema de PostgREST cuando corresponda.
+- Verifica que no existan sobrecargas ambiguas.
+- Verifica que Android utilice contratos compatibles con las funciones desplegadas.
+- Comprueba que el catálogo conserve todos sus registros y valores.
+
+## Edge Functions
+
+Despliega todas las funciones que necesiten actualizarse, incluyendo cuando corresponda:
+
+- drive-proxy.
+- admin-users.
+- backup-export.
+- Módulos compartidos.
+- Cualquier función nueva que resulte necesaria.
+
+Comprueba:
+
+- Autenticación.
+- Validación de JWT.
+- Permisos.
+- Aislamiento de organizaciones.
+- Configuración de secretos.
+- Compatibilidad con las RPC desplegadas.
+- Manejo de errores.
+- Integración con Google Drive.
+- Reintentos.
+- Respuestas que consume Android.
+
+No desactives validaciones de seguridad para conseguir que un despliegue funcione.
+
+## Verificación posterior al despliegue
+
+Después de realizar los cambios:
+
+- Consulta los registros de Supabase.
+- Verifica el estado de las funciones desplegadas.
+- Confirma que las migraciones fueron correctamente aplicadas.
+- Comprueba los contratos entre Android y el servidor.
+- Busca errores HTTP 400, 401, 403, 409 y 500 relacionados con las funciones operativas.
+- Verifica que se haya resuelto la ambigüedad de fn_has_active_or_recent_folder_write.
+- Comprueba que las políticas RLS continúen activas.
+- Comprueba la preservación del catálogo.
+- Verifica la comunicación entre Supabase y Google Drive mediante operaciones seguras.
+- Realiza las pruebas de integración disponibles sin eliminar datos reales.
+
+No termines dejando migraciones o Edge Functions pendientes si dispones de los permisos y herramientas necesarios para desplegarlas.
+
+Si una validación crítica falla, corrige primero el problema y no continúes con un despliegue inseguro.
+
+# 20. REVISIÓN FINAL INDEPENDIENTE
+
+Antes de entregar el proyecto, realiza una auditoría final de tus propias correcciones.
+
+Busca específicamente:
+
+- Regresiones introducidas.
+- Errores de concurrencia.
+- Contratos incompatibles.
+- Funciones obsoletas.
+- Consultas incorrectas.
+- Problemas de permisos.
+- Pérdidas de datos.
+- Errores de sincronización.
+- Archivos huérfanos.
+- Consumo innecesario de recursos.
+- Pantallas incoherentes.
+- Problemas de navegación.
+- Botones defectuosos.
+- Errores ignorados.
+- Mensajes de éxito falsos.
+- Incompatibilidades entre versiones antiguas y nuevas de Android.
+
+No ignores un problema simplemente porque no se encuentra en la lista inicial.
+
+No sacrifiques una función existente para corregir otra.
+
+No declares como probadas funcionalidades que únicamente fueron implementadas o inspeccionadas estáticamente.
+
+# 21. INFORME FINAL OBLIGATORIO
+
+Entrega un informe que incluya:
+
+1. Resumen ejecutivo.
+2. Lista completa de errores corregidos.
+3. Causa raíz de los defectos importantes.
+4. Archivos modificados.
+5. Migraciones creadas.
+6. Migraciones desplegadas realmente.
+7. Edge Functions desplegadas realmente.
+8. Estado de las pruebas automatizadas.
+9. Resultados de las pruebas transaccionales.
+10. Resultados de las pruebas de concurrencia.
+11. Resultados de los escenarios de aceptación.
+12. Estado de la conexión con Supabase.
+13. Estado de la integración con Google Drive.
+14. Verificación de integridad del catálogo.
+15. Tamaño final del APK Debug y Release disponible.
+16. Optimizaciones de almacenamiento y rendimiento.
+17. Mejoras visuales realizadas.
+18. Pruebas que no pudieron ejecutarse y sus motivos.
+19. Limitaciones conocidas.
+20. Plan de recuperación ante fallos.
+
+Diferencia claramente:
+
+- Implementado.
+- Verificado mediante pruebas.
+- Desplegado en producción.
+- Pendiente por limitaciones externas.
+
+El objetivo de esta actualización es obtener una versión estable de MATHERRAM, suficientemente confiable para operar diariamente con empleados reales, sin pérdida de información, sin costos adicionales, con una experiencia de usuario profesional y con todas las funciones correctamente integradas entre Android, SQLite, Supabase y Google Drive.
+
+Tienes autorización para comenzar, implementar, probar y desplegar todas las correcciones necesarias dentro de las restricciones establecidas. No te detengas únicamente al conseguir una compilación exitosa.

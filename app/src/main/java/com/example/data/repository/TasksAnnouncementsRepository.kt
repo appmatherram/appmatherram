@@ -142,7 +142,7 @@ class TasksAnnouncementsRepository(
     ): Result<List<TaskItem>> = withContext(Dispatchers.IO) {
         val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
         if (!isRemoteConfigured() || (_backendMigrationPending.value && !forceProbe)) {
-            val cached = localCache.getCachedTasks(orgId, limit + offset, 0)
+            val cached = localCache.getCachedTasks(orgId, limit + offset, 0, userId = account.uid)
             _tasks.value = cached
             _hasMoreTasks.value = false
             return@withContext Result.success(cached)
@@ -173,7 +173,7 @@ class TasksAnnouncementsRepository(
 
             val parsed = TasksAnnouncementsMappers.parseTasksArray(arr)
             _tasks.value = if (offset <= 0) {
-                if (shouldReplace) localCache.getCachedTasks(orgId, limit, 0) else parsed
+                if (shouldReplace) localCache.getCachedTasks(orgId, limit, 0, userId = account.uid) else parsed
             } else {
                 (_tasks.value + parsed).distinctBy { it.id }
             }
@@ -181,7 +181,7 @@ class TasksAnnouncementsRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val cached = localCache.getCachedTasks(orgId, limit + offset, 0)
+            val cached = localCache.getCachedTasks(orgId, limit + offset, 0, userId = account.uid)
             _tasks.value = cached
             _hasMoreTasks.value = false
             if (isMissingSchemaError(e)) {
@@ -367,11 +367,13 @@ class TasksAnnouncementsRepository(
             return@withContext Result.failure(IllegalArgumentException("El empleado solo puede iniciar o enviar a revisión."))
         }
 
+        val orgId = actor.organizationId.ifBlank { MATHERRAM_ORG_ID }
+        val userOpsForAssignment = localCache.getAllPendingSyncOpsForUser(actor.uid, orgId)
+            .filter { it.itemId == assignmentId }
+
         if (targetStatus == TaskAssignmentStatus.SUBMITTED && task.requiresPhotoEvidence) {
             val totalPhotos = assignment.evidences.size +
-                localCache.getPendingSyncOps(100).count {
-                    it.opType == SyncOpType.TASK_UPLOAD_EVIDENCE && it.itemId == assignmentId
-                }
+                userOpsForAssignment.count { it.opType == SyncOpType.TASK_UPLOAD_EVIDENCE }
             if (totalPhotos == 0) {
                 return@withContext Result.failure(
                     IllegalStateException("Esta tarea exige adjuntar al menos una fotografía comprimida antes de enviarla."),
@@ -379,20 +381,26 @@ class TasksAnnouncementsRepository(
             }
         }
 
+        val hasPendingStartForAssignment = targetStatus == TaskAssignmentStatus.SUBMITTED &&
+            userOpsForAssignment.any { it.opType == SyncOpType.TASK_START }
+        val effectiveExpectedVersion = expectedVersion + if (hasPendingStartForAssignment) 1 else 0
+
         val opId = "tskop_${UUID.randomUUID().toString().replace("-", "").take(20)}"
         val opType = if (targetStatus == TaskAssignmentStatus.IN_PROGRESS) SyncOpType.TASK_START else SyncOpType.TASK_SUBMIT
         val params = JSONObject().apply {
             put("p_assignment_id", assignmentId)
             put("p_target_status", targetStatus.name)
             if (!comment.isNullOrBlank()) put("p_comment", comment.trim()) else put("p_comment", JSONObject.NULL)
-            put("p_expected_version", expectedVersion)
+            put("p_expected_version", effectiveExpectedVersion)
             put("p_operation_id", opId)
         }
 
-        val hasPendingUploadsForAssignment = localCache.getPendingSyncOps(100).any {
-            it.itemId == assignmentId &&
-                (it.opType == SyncOpType.TASK_UPLOAD_EVIDENCE || it.opType == SyncOpType.TASK_START)
-        }
+        val blockingDepOpId = if (targetStatus == TaskAssignmentStatus.SUBMITTED) {
+            userOpsForAssignment.lastOrNull {
+                it.opType == SyncOpType.TASK_UPLOAD_EVIDENCE || it.opType == SyncOpType.TASK_START
+            }?.operationId
+        } else null
+        val hasPendingUploadsForAssignment = blockingDepOpId != null
 
         if (!isRemoteConfigured() || _backendMigrationPending.value || (targetStatus == TaskAssignmentStatus.SUBMITTED && hasPendingUploadsForAssignment)) {
             localCache.enqueuePendingSyncOp(
@@ -403,9 +411,12 @@ class TasksAnnouncementsRepository(
                     opType = opType,
                     payloadJson = params.toString(),
                     status = SyncOpStatus.PENDING,
+                    ownerUid = actor.uid,
+                    organizationId = orgId,
+                    dependsOnOpId = blockingDepOpId,
                 ),
             )
-            _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            _tasks.value = localCache.getCachedTasks(orgId, userId = actor.uid)
             if (!_backendMigrationPending.value) {
                 OfflineSyncWorker.schedule(appContext, immediate = true)
             }
@@ -433,9 +444,12 @@ class TasksAnnouncementsRepository(
                         payloadJson = params.toString(),
                         status = SyncOpStatus.PENDING,
                         lastError = e.message,
+                        ownerUid = actor.uid,
+                        organizationId = orgId,
+                        dependsOnOpId = blockingDepOpId,
                     ),
                 )
-                _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+                _tasks.value = localCache.getCachedTasks(orgId)
                 OfflineSyncWorker.schedule(appContext)
                 Result.success(
                     TaskActionOutcome.QueuedOffline("Sin conexión estable: cambio guardado en cola local pendiente."),
@@ -455,9 +469,12 @@ class TasksAnnouncementsRepository(
                     payloadJson = params.toString(),
                     status = SyncOpStatus.PENDING,
                     lastError = e.message,
+                    ownerUid = actor.uid,
+                    organizationId = orgId,
+                    dependsOnOpId = blockingDepOpId,
                 ),
             )
-            _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            _tasks.value = localCache.getCachedTasks(orgId)
             OfflineSyncWorker.schedule(appContext)
             Result.success(
                 TaskActionOutcome.QueuedOffline("Guardado localmente como pendiente de sincronización."),
@@ -501,7 +518,12 @@ class TasksAnnouncementsRepository(
             put("operationId", opId)
         }
 
-        if (!isRemoteConfigured() || _backendMigrationPending.value) {
+        val orgId = actor.organizationId.ifBlank { MATHERRAM_ORG_ID }
+        val pendingTaskStartDep = localCache.getAllPendingSyncOpsForUser(actor.uid, orgId)
+            .lastOrNull { it.itemId == assignmentId && it.opType == SyncOpType.TASK_START }
+            ?.operationId
+
+        if (!isRemoteConfigured() || _backendMigrationPending.value || pendingTaskStartDep != null) {
             localCache.enqueuePendingSyncOp(
                 PendingSyncOp(
                     operationId = opId,
@@ -510,9 +532,15 @@ class TasksAnnouncementsRepository(
                     opType = SyncOpType.TASK_UPLOAD_EVIDENCE,
                     payloadJson = queuePayload.toString(),
                     status = SyncOpStatus.PENDING,
+                    ownerUid = actor.uid,
+                    organizationId = orgId,
+                    dependsOnOpId = pendingTaskStartDep,
                 ),
             )
-            _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            _tasks.value = localCache.getCachedTasks(orgId)
+            if (!_backendMigrationPending.value) {
+                OfflineSyncWorker.schedule(appContext, immediate = false)
+            }
             return@withContext Result.success(
                 TaskActionOutcome.QueuedOffline(
                     "Foto optimizada (${compressed.compressedBytes / 1024} KB, EXIF limpio) en cola local.",
@@ -563,9 +591,12 @@ class TasksAnnouncementsRepository(
                     payloadJson = queuePayload.toString(),
                     status = SyncOpStatus.PENDING,
                     lastError = e.message,
+                    ownerUid = actor.uid,
+                    organizationId = orgId,
+                    dependsOnOpId = pendingTaskStartDep,
                 ),
             )
-            _tasks.value = localCache.getCachedTasks(actor.organizationId.ifBlank { MATHERRAM_ORG_ID })
+            _tasks.value = localCache.getCachedTasks(orgId)
             OfflineSyncWorker.schedule(appContext)
             Result.success(
                 TaskActionOutcome.QueuedOffline(
@@ -617,7 +648,7 @@ class TasksAnnouncementsRepository(
     ): Result<List<AnnouncementItem>> = withContext(Dispatchers.IO) {
         val orgId = account.organizationId.ifBlank { MATHERRAM_ORG_ID }
         if (!isRemoteConfigured() || (_backendMigrationPending.value && !forceProbe)) {
-            val cached = localCache.getCachedAnnouncements(orgId, limit + offset, 0)
+            val cached = localCache.getCachedAnnouncements(orgId, limit + offset, 0, userId = account.uid)
             _announcements.value = cached
             _hasMoreAnnouncements.value = false
             return@withContext Result.success(cached)
@@ -638,13 +669,13 @@ class TasksAnnouncementsRepository(
             val hasMore = root.optBoolean("has_more", arr.length() >= limit)
             _hasMoreAnnouncements.value = hasMore
             localCache.saveAnnouncementsPageCache(arr, orgId, replaceExistingForOrg = (offset == 0))
-            val list = localCache.getCachedAnnouncements(orgId, limit + offset, 0)
+            val list = localCache.getCachedAnnouncements(orgId, limit + offset, 0, userId = account.uid)
             _announcements.value = list
             Result.success(list)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val cached = localCache.getCachedAnnouncements(orgId, limit + offset, 0)
+            val cached = localCache.getCachedAnnouncements(orgId, limit + offset, 0, userId = account.uid)
             _announcements.value = cached
             _hasMoreAnnouncements.value = false
             if (isMissingSchemaError(e)) {
@@ -833,7 +864,7 @@ class TasksAnnouncementsRepository(
             confirm = effectiveConfirm,
             nowIso = nowIso,
         )
-        _announcements.value = localCache.getCachedAnnouncements(orgId)
+        _announcements.value = localCache.getCachedAnnouncements(orgId, userId = actor.uid)
         _badges.value = localCache.getCachedInboxBadges(actor.uid)
 
         if (!isRemoteConfigured() || _backendMigrationPending.value) {
@@ -845,9 +876,11 @@ class TasksAnnouncementsRepository(
                     opType = SyncOpType.ANNOUNCEMENT_READ,
                     payloadJson = offlinePayload.toString(),
                     status = SyncOpStatus.PENDING,
+                    ownerUid = actor.uid,
+                    organizationId = orgId,
                 ),
             )
-            _announcements.value = localCache.getCachedAnnouncements(orgId)
+            _announcements.value = localCache.getCachedAnnouncements(orgId, userId = actor.uid)
             return@withContext Result.success(TaskActionOutcome.QueuedOffline("Lectura guardada localmente."))
         }
 
@@ -861,13 +894,23 @@ class TasksAnnouncementsRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: SupabaseException) {
+            val isPermissionOrAuthError = e.httpStatus == 403 ||
+                e.httpStatus == 401 ||
+                e.category == com.example.data.remote.SupabaseErrorCategory.PERMISSION_DENIED ||
+                e.category == com.example.data.remote.SupabaseErrorCategory.SUSPENDED_ACCOUNT ||
+                e.category == com.example.data.remote.SupabaseErrorCategory.EXPIRED_SESSION
+            if (isPermissionOrAuthError) {
+                refreshAnnouncements(actor)
+                refreshInboxBadges(actor)
+                return@withContext Result.failure(e)
+            }
             val isDeleted = e.message.contains("TOMBSTONE_DELETED", ignoreCase = true) ||
                 e.httpStatus == 404 ||
                 e.httpStatus == 410 ||
                 (e.httpStatus == 400 && (e.message.contains("eliminado", ignoreCase = true) || e.message.contains("no encontrado", ignoreCase = true)))
             if (isDeleted && !e.isSchemaMissing) {
                 localCache.removeAnnouncementFromCache(announcement.id)
-                _announcements.value = localCache.getCachedAnnouncements(orgId)
+                _announcements.value = localCache.getCachedAnnouncements(orgId, userId = actor.uid)
                 refreshInboxBadges(actor)
                 return@withContext Result.failure(IllegalStateException("Este comunicado ya fue eliminado por administración."))
             }
@@ -881,9 +924,11 @@ class TasksAnnouncementsRepository(
                     payloadJson = offlinePayload.toString(),
                     status = SyncOpStatus.PENDING,
                     lastError = e.message,
+                    ownerUid = actor.uid,
+                    organizationId = orgId,
                 ),
             )
-            _announcements.value = localCache.getCachedAnnouncements(orgId)
+            _announcements.value = localCache.getCachedAnnouncements(orgId, userId = actor.uid)
             if (!_backendMigrationPending.value) {
                 OfflineSyncWorker.schedule(appContext)
             }
@@ -900,9 +945,11 @@ class TasksAnnouncementsRepository(
                     payloadJson = offlinePayload.toString(),
                     status = SyncOpStatus.PENDING,
                     lastError = e.message,
+                    ownerUid = actor.uid,
+                    organizationId = orgId,
                 ),
             )
-            _announcements.value = localCache.getCachedAnnouncements(orgId)
+            _announcements.value = localCache.getCachedAnnouncements(orgId, userId = actor.uid)
             if (!_backendMigrationPending.value) {
                 OfflineSyncWorker.schedule(appContext)
             }

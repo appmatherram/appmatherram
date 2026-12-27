@@ -137,6 +137,7 @@ class ProductCatalogRepository(
     private val auth: FirebaseAuth = Firebase.auth,
     private val localCache: CatalogLocalCache? = null,
     private val appContext: Context? = null,
+    private val httpClientOverride: SupabaseHttpClient? = null,
 ) {
     constructor(context: Context) : this(
         db = FirebaseFirestore.getInstance(
@@ -147,10 +148,10 @@ class ProductCatalogRepository(
     )
 
     private val useSupabase: Boolean
-        get() = SupabaseConfig.isConfigured && appContext != null
+        get() = httpClientOverride != null || (SupabaseConfig.isConfigured && appContext != null)
 
     private fun supabaseHttp(): SupabaseHttpClient =
-        SupabaseHttpClient.getInstance(requireNotNull(appContext))
+        httpClientOverride ?: SupabaseHttpClient.getInstance(requireNotNull(appContext))
 
     private fun requireUserId(): String =
         if (useSupabase) {

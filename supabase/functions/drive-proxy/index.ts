@@ -38,6 +38,29 @@ function decodeBase64(b64: string): Uint8Array {
   return bytes;
 }
 
+function sanitizeEdgeError(rawMessage: unknown, fallback = "No se pudo completar la operación en Drive. Inténtalo nuevamente."): string {
+  const msg = String(rawMessage ?? "").trim();
+  if (!msg) return fallback;
+  const lower = msg.toLowerCase();
+  if (lower.includes("is not unique") || lower.includes("42725") || lower.includes("fn_")) {
+    return "No se pudo completar la operación por una actualización pendiente del servidor. Inténtalo nuevamente.";
+  }
+  if (lower.includes("permission denied") || lower.includes("42501") || lower.includes("rls")) {
+    return "No tienes permisos suficientes para realizar esta acción.";
+  }
+  if (
+    lower.includes("sqlstate") ||
+    lower.includes("relation \"") ||
+    lower.includes("column \"") ||
+    lower.includes("constraint \"") ||
+    lower.includes("pgrst") ||
+    lower.includes("postgres")
+  ) {
+    return fallback;
+  }
+  return msg.length > 260 ? `${msg.slice(0, 257)}...` : msg;
+}
+
 Deno.serve(async (req: Request) => {
   try {
     const authResult = await requireStaffUser(req);
@@ -1351,7 +1374,7 @@ Deno.serve(async (req: Request) => {
         p_operation_id: operationId || null,
       });
       if (rpcErr) {
-        return jsonResponse({ error: rpcErr.message }, 400);
+        return jsonResponse({ error: sanitizeEdgeError(rpcErr.message, "No se pudo eliminar la factura.") }, 400);
       }
 
       const driveFileIds = Array.isArray(rpcRes?.drive_file_ids_to_delete)
@@ -1528,7 +1551,7 @@ Deno.serve(async (req: Request) => {
         p_operation_id: operationId || null,
       });
       if (rpcErr) {
-        return jsonResponse({ error: rpcErr.message }, 400);
+        return jsonResponse({ error: sanitizeEdgeError(rpcErr.message, "No se pudo eliminar la recepción.") }, 400);
       }
 
       const driveFileIds = Array.isArray(rpcRes?.drive_file_ids_to_delete)
@@ -1703,7 +1726,7 @@ Deno.serve(async (req: Request) => {
         p_actor_uid: staff.userId,
       });
       if (rpcErr) {
-        return jsonResponse({ error: rpcErr.message }, 400);
+        return jsonResponse({ error: sanitizeEdgeError(rpcErr.message, "No se pudo eliminar la tarea.") }, 400);
       }
 
       const driveFileIds = Array.isArray(rpcRes?.drive_file_ids_to_delete)
@@ -1847,7 +1870,7 @@ Deno.serve(async (req: Request) => {
         p_reason: reason,
       });
       if (verifyErr) {
-        return jsonResponse({ error: verifyErr.message }, 400);
+        return jsonResponse({ error: sanitizeEdgeError(verifyErr.message, "No se pudieron verificar los archivos seleccionados.") }, 400);
       }
 
       const allowedIds = Array.isArray(verifyRes?.allowed_ids) ? (verifyRes.allowed_ids as string[]) : [];
@@ -1934,7 +1957,7 @@ Deno.serve(async (req: Request) => {
         : null;
 
       const queueResult = await processDriveDeletionQueue(targetIds, force);
-      // After retrying file deletions, also recover/enqueue any newly discovered parent folders and drain pending empty folder cleanups
+      // After retrying file deletions, also recover/enqueue any newly discovered parent folders
       if (queueResult.discoveredParentIds.length > 0) {
         const extraFolders = await resolveAndExpandCandidateFolders([], queueResult.discoveredParentIds);
         if (extraFolders.length > 0) {
@@ -1952,6 +1975,60 @@ Deno.serve(async (req: Request) => {
             });
           } catch {
             // Best-effort enqueue
+          }
+        }
+      }
+
+      // Inspect existing MANUAL_REVIEW folder items, recover verifiable ownership, and requeue recovered items
+      const { data: reviewRowsForRetry } = await adminClient
+        .from("drive_folder_deletion_queue")
+        .select("drive_folder_id, folder_path, folder_name, parent_drive_id, depth, source_invoice_id")
+        .eq("organization_id", staff.organizationId)
+        .eq("status", "MANUAL_REVIEW")
+        .limit(50);
+
+      if (Array.isArray(reviewRowsForRetry) && reviewRowsForRetry.length > 0) {
+        const reviewCandidates: Array<Record<string, unknown>> = [];
+        const oauthConfiguredForRetry = isDriveOAuthConfigured();
+        for (const r of reviewRowsForRetry) {
+          const fid = String(r.drive_folder_id ?? "").trim();
+          if (!fid) continue;
+          let liveMeta = null;
+          if (oauthConfiguredForRetry) {
+            try {
+              liveMeta = await inspectDriveFolderMetadataForScan(fid);
+            } catch {
+              liveMeta = null;
+            }
+          }
+          if (liveMeta) {
+            reviewCandidates.push({
+              ...liveMeta,
+              ...(r.source_invoice_id ? { source_invoice_id: String(r.source_invoice_id) } : {}),
+            });
+          } else {
+            reviewCandidates.push({
+              drive_folder_id: fid,
+              folder_path: String(r.folder_path ?? ""),
+              name: String(r.folder_name ?? ""),
+              parent_drive_id: r.parent_drive_id ?? null,
+              depth: Number(r.depth ?? 0),
+              ...(r.source_invoice_id ? { source_invoice_id: String(r.source_invoice_id) } : {}),
+            });
+          }
+        }
+        if (reviewCandidates.length > 0) {
+          const recovery = await recoverAndPatchFolderOwnership(reviewCandidates);
+          if (recovery.recoveredIds.size > 0) {
+            try {
+              await adminClient.rpc("fn_requeue_recovered_review_folders", {
+                p_org_id: staff.organizationId,
+                p_drive_folder_ids: Array.from(recovery.recoveredIds),
+                p_actor_uid: staff.userId,
+              });
+            } catch {
+              // Best-effort requeue; processDriveFolderCleanupQueue still preserves unverified folders safely
+            }
           }
         }
       }
@@ -1978,6 +2055,11 @@ Deno.serve(async (req: Request) => {
         .order("depth", { ascending: false })
         .limit(50);
 
+      const sanitizedPendingRows = (pendingRows ?? []).map((row: Record<string, unknown>) => ({
+        ...row,
+        last_error: row.last_error ? sanitizeEdgeError(row.last_error, "Pendiente de reintento en Drive.") : null,
+      }));
+
       const mappedFolderItems = (pendingFolderRows ?? []).map((f: Record<string, unknown>) => ({
         id: String(f.id ?? ""),
         drive_file_id: `folder:${formatFriendlyFolderName(String(f.folder_name ?? ""), String(f.folder_path ?? ""))}`,
@@ -1985,12 +2067,14 @@ Deno.serve(async (req: Request) => {
         source_folio: String(f.source_folio ?? "CARPETA"),
         status: String(f.status ?? "PENDING"),
         retry_count: Number(f.retry_count ?? 0),
-        last_error: f.review_reason ?? f.last_error ?? null,
+        last_error: (f.review_reason ?? f.last_error)
+          ? sanitizeEdgeError(f.review_reason ?? f.last_error, "Carpeta pendiente de verificación.")
+          : null,
         next_retry_at: f.next_retry_at ?? null,
         updated_at: f.updated_at ?? null,
       }));
 
-      const filesPendingCount = pendingRows?.length ?? queueResult.pendingQueueCount;
+      const filesPendingCount = sanitizedPendingRows.length || queueResult.pendingQueueCount;
       const autoPendingFolders = (pendingFolderRows ?? []).filter((r: Record<string, unknown>) => r.status !== "MANUAL_REVIEW");
       const manualReviewFolders = (pendingFolderRows ?? []).filter((r: Record<string, unknown>) => r.status === "MANUAL_REVIEW");
       const foldersPendingCount = autoPendingFolders.length;
@@ -2005,13 +2089,13 @@ Deno.serve(async (req: Request) => {
         pendingFilesCount: filesPendingCount,
         pendingFolderCount: foldersPendingCount,
         pendingCount: filesPendingCount + foldersPendingCount,
-        driveErrors: queueResult.driveErrors,
-        folderErrors: folderResult.folderErrors,
+        driveErrors: queueResult.driveErrors.map((e) => sanitizeEdgeError(e, "No se pudo eliminar un archivo en Drive.")),
+        folderErrors: folderResult.folderErrors.map((e) => sanitizeEdgeError(e, "No se pudo verificar una carpeta en Drive.")),
         deletedFolderPaths: folderResult.deletedFolderPaths,
         deletedFolderItems: folderResult.deletedFolderItems,
         manualReviewFolderPaths: folderResult.manualReviewPaths,
         manualReviewItems: folderResult.manualReviewItems,
-        items: [...(pendingRows ?? []), ...mappedFolderItems],
+        items: [...sanitizedPendingRows, ...mappedFolderItems],
       }, 200);
     }
 
@@ -2027,7 +2111,7 @@ Deno.serve(async (req: Request) => {
         .order("created_at", { ascending: false })
         .limit(50);
       if (qErr) {
-        return jsonResponse({ error: qErr.message }, 400);
+        return jsonResponse({ error: sanitizeEdgeError(qErr.message, "No se pudo consultar la cola de eliminación.") }, 400);
       }
       const { data: pendingFolderRows } = await adminClient
         .from("drive_folder_deletion_queue")
@@ -2096,7 +2180,7 @@ Deno.serve(async (req: Request) => {
         p_reason: reason,
       });
       if (classifyErr) {
-        return jsonResponse({ error: classifyErr.message }, 400);
+        return jsonResponse({ error: sanitizeEdgeError(classifyErr.message, "No se pudieron analizar archivos sin factura.") }, 400);
       }
 
       const orphanDriveIds = Array.isArray(classifyRes?.orphan_drive_ids)
@@ -2255,7 +2339,7 @@ Deno.serve(async (req: Request) => {
         p_reason: reason,
       });
       if (classifyErr) {
-        return jsonResponse({ error: classifyErr.message }, 400);
+        return jsonResponse({ error: sanitizeEdgeError(classifyErr.message, "No se pudieron analizar carpetas vacías.") }, 400);
       }
 
       const emptyFolderIds = Array.isArray(classifyRes?.empty_folder_ids)
@@ -2386,8 +2470,8 @@ Deno.serve(async (req: Request) => {
 
     return jsonResponse({ error: "Acción no soportada." }, 400);
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Error interno en drive-proxy.";
-    console.error("[drive-proxy]", message);
-    return jsonResponse({ error: message }, 500);
+    const rawMessage = err instanceof Error ? err.message : "Error interno en drive-proxy.";
+    console.error("[drive-proxy]", rawMessage);
+    return jsonResponse({ error: sanitizeEdgeError(rawMessage, "No se pudo completar la operación en Google Drive. Inténtalo nuevamente.") }, 500);
   }
 });

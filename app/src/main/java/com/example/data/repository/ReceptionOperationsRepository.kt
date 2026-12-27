@@ -136,24 +136,12 @@ class ReceptionOperationsRepository(
         return try {
             core.requireUserId()
             if (core.useSupabase) {
-                val arr = core.supabaseHttp().restGet(
-                    "reception_movements",
-                    mapOf(
-                        "organization_id" to "eq.$MATHERRAM_ORG_ID",
-                        "employee_uid" to "eq.$employeeUid",
-                        "order" to "created_at.desc",
-                        "limit" to pageSize.toString(),
-                        "offset" to offset.toString(),
-                    ),
-                )
-                val items = List(arr.length()) { arr.optJSONObject(it).toReceptionMovement() }
-                return Result.success(
-                    PagedResult(
-                        items = items,
-                        lastSnapshot = null,
-                        hasMore = items.size >= pageSize.toInt(),
-                        nextOffset = offset + items.size,
-                    ),
+                val safeLimit = pageSize.toInt().coerceIn(1, 200)
+                val safeOffset = offset.coerceAtLeast(0)
+                return fetchMovementsPage(
+                    employeeUid = employeeUid,
+                    limit = safeLimit,
+                    offset = safeOffset,
                 )
             }
             var q = db.collection("receptionMovements")
@@ -1570,12 +1558,12 @@ class ReceptionOperationsRepository(
             }
             val effectivePendingOffline = maxOf(
                 pendingOfflineSyncCountForInvoice,
-                effectiveLocalCache()?.getPendingSyncCountForInvoice(invoiceId) ?: 0,
+                effectiveLocalCache()?.getPendingSyncCountForInvoice(invoiceId, ownerUid = uid) ?: 0,
             )
 
             if (core.useSupabase) {
                 val cache = effectiveLocalCache()
-                val conflictOps = cache?.getConflictSyncOps(uid).orEmpty()
+                val conflictOps = cache?.getConflictSyncOps(uid, MATHERRAM_ORG_ID).orEmpty()
                 val conflictForInvoice = conflictOps.count { it.invoiceId == invoiceId }
                 require(pendingUploadCountForInvoice == 0) {
                     "Aún hay $pendingUploadCountForInvoice evidencias fotográficas pendientes de subir."
@@ -1594,9 +1582,9 @@ class ReceptionOperationsRepository(
                     check = { it.supportsDeviceSyncHeartbeats && it.supportsDefinitiveShortage },
                     featureName = "Cierre validado multi-dispositivo y faltantes definitivos",
                 )
-                val allPendingOps = cache?.getPendingSyncOps(limit = 100, ownerUid = uid, organizationId = MATHERRAM_ORG_ID).orEmpty()
+                val allPendingOps = cache?.getAllPendingSyncOpsForUser(uid, MATHERRAM_ORG_ID).orEmpty()
                 val deviceSessionId = core.appContext?.let { ctx ->
-                    runCatching { LocalPreferencesStore(ctx).getOrCreateDeviceSessionId() }.getOrNull()
+                    runCatching { LocalPreferencesStore(ctx).getOrCreateDeviceSessionId(uid) }.getOrNull()
                 }.orEmpty().ifBlank { "dev_$uid" }
                 http.reportDeviceSyncStatus(
                     sessionId = deviceSessionId,
@@ -1898,7 +1886,8 @@ class ReceptionOperationsRepository(
             }
             if (core.useSupabase) {
                 val cache = effectiveLocalCache()
-                if (cache?.isDeletionQueuedForInvoice(invoiceId) == true) {
+                val orgId = actor.organizationId.ifBlank { MATHERRAM_ORG_ID }
+                if (cache?.isDeletionQueuedForInvoice(invoiceId, ownerUid = uid, organizationId = orgId) == true) {
                     return Result.success(
                         DeleteReceptionResult(
                             invoiceId = invoiceId,
@@ -1923,7 +1912,7 @@ class ReceptionOperationsRepository(
                         cache?.clearInvoiceLocalArtifacts(invoiceId, res.storagePathsDeleted)
                     }
                     core.appContext?.let { ctx ->
-                        runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId) }
+                        runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId, ownerUid = uid, organizationId = orgId) }
                     }
                     if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty() ||
                         res.pendingFolderDeletions > 0 || res.pendingFolderQueueCount > 0 || res.folderErrors.isNotEmpty()
@@ -1932,7 +1921,7 @@ class ReceptionOperationsRepository(
                         val totalPending = res.pendingQueueCount + res.pendingFolderQueueCount
                         cache?.enqueueDeletionSyncOp(
                             PendingSyncOp(
-                                operationId = "retry_drive_deletions",
+                                operationId = "retry_drive_deletions_$uid",
                                 invoiceId = "",
                                 itemId = "",
                                 opType = SyncOpType.RETRY_DRIVE_DELETIONS,
@@ -1941,6 +1930,8 @@ class ReceptionOperationsRepository(
                                 lastError = firstErr
                                     ?: "$totalPending elemento(s) pendientes por limpiar en Drive",
                                 nextRetryAtMs = System.currentTimeMillis() + 15_000L,
+                                ownerUid = uid,
+                                organizationId = orgId,
                             ),
                         )
                         core.appContext?.let { OfflineSyncWorker.schedule(it, immediate = false) }
@@ -1970,6 +1961,8 @@ class ReceptionOperationsRepository(
                             retryCount = 1,
                             lastError = errMsg,
                             nextRetryAtMs = System.currentTimeMillis() + 15_000L,
+                            ownerUid = uid,
+                            organizationId = orgId,
                         ),
                     ) ?: opId
                     core.appContext?.let { OfflineSyncWorker.schedule(it, immediate = false) }
@@ -2058,7 +2051,7 @@ class ReceptionOperationsRepository(
     ): Result<DeleteReceptionResult> {
         val path = "invoices/$invoiceId"
         return try {
-            core.requireUserId()
+            val uid = core.requireUserId()
             require(actor.isOperational && actor.roleEnum.canDeleteStartedOrClosedReceptions()) {
                 "Solo el Administrador puede eliminar recepciones y sus archivos."
             }
@@ -2066,10 +2059,11 @@ class ReceptionOperationsRepository(
             require(cleanReason.length >= 4) {
                 "Ingresa un motivo breve (mínimo 4 caracteres) para registrar la eliminación en auditoría."
             }
+            val orgId = actor.organizationId.ifBlank { MATHERRAM_ORG_ID }
 
             if (core.useSupabase) {
                 val cache = effectiveLocalCache()
-                if (cache?.isDeletionQueuedForInvoice(invoiceId) == true) {
+                if (cache?.isDeletionQueuedForInvoice(invoiceId, ownerUid = uid, organizationId = orgId) == true) {
                     return Result.success(
                         DeleteReceptionResult(
                             invoiceId = invoiceId,
@@ -2094,7 +2088,7 @@ class ReceptionOperationsRepository(
                         cache?.clearInvoiceLocalArtifacts(invoiceId, res.storagePathsDeleted)
                     }
                     core.appContext?.let { ctx ->
-                        runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId) }
+                        runCatching { LocalPreferencesStore(ctx).clearCountDraftsForInvoice(invoiceId, ownerUid = uid, organizationId = orgId) }
                     }
                     if (res.pendingDriveDeletions > 0 || res.pendingQueueCount > 0 || res.driveErrors.isNotEmpty() ||
                         res.pendingFolderDeletions > 0 || res.pendingFolderQueueCount > 0 || res.folderErrors.isNotEmpty()
@@ -2103,7 +2097,7 @@ class ReceptionOperationsRepository(
                         val totalPending = res.pendingQueueCount + res.pendingFolderQueueCount
                         cache?.enqueueDeletionSyncOp(
                             PendingSyncOp(
-                                operationId = "retry_drive_deletions",
+                                operationId = "retry_drive_deletions_$uid",
                                 invoiceId = "",
                                 itemId = "",
                                 opType = SyncOpType.RETRY_DRIVE_DELETIONS,
@@ -2112,6 +2106,8 @@ class ReceptionOperationsRepository(
                                 lastError = firstErr
                                     ?: "$totalPending elemento(s) pendientes por limpiar en Drive",
                                 nextRetryAtMs = System.currentTimeMillis() + 15_000L,
+                                ownerUid = uid,
+                                organizationId = orgId,
                             ),
                         )
                         core.appContext?.let { OfflineSyncWorker.schedule(it, immediate = false) }
@@ -2142,6 +2138,8 @@ class ReceptionOperationsRepository(
                             retryCount = 1,
                             lastError = errMsg,
                             nextRetryAtMs = System.currentTimeMillis() + 15_000L,
+                            ownerUid = uid,
+                            organizationId = orgId,
                         ),
                     ) ?: opId
                     core.appContext?.let { OfflineSyncWorker.schedule(it, immediate = false) }

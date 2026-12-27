@@ -59,6 +59,7 @@ import com.example.domain.model.UserRole
 import com.example.domain.model.isStrongEnoughPassword
 import com.example.domain.model.isValidUsernameFormat
 import com.example.domain.model.normalizeUsername
+import com.example.security.toUserFacingErrorMessage
 import com.example.ui.components.MatherramEmblem
 import com.example.ui.components.MatherramPrimaryButton
 import com.example.ui.components.MatherramSecondaryButton
@@ -211,7 +212,7 @@ fun AuthScreen(
                     },
                     onFailure = { err ->
                         isLoading = false
-                        errorMessage = err.message ?: "No se pudo enviar la solicitud."
+                        errorMessage = toUserFacingErrorMessage(err, "No se pudo enviar la solicitud.")
                     },
                 )
             } finally {

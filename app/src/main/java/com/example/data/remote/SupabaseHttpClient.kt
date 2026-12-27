@@ -323,10 +323,32 @@ class SupabaseHttpClient private constructor(
                     category = SupabaseErrorCategory.EXPIRED_SESSION,
                 )
             }
-            val refreshedJson = executeAuthRequest(
-                "/auth/v1/token?grant_type=refresh_token",
-                JSONObject().apply { put("refresh_token", latest.refreshToken) }.toString(),
-            )
+            val refreshedJson = try {
+                executeAuthRequest(
+                    "/auth/v1/token?grant_type=refresh_token",
+                    JSONObject().apply { put("refresh_token", latest.refreshToken) }.toString(),
+                )
+            } catch (e: SupabaseException) {
+                if (e.httpStatus in setOf(400, 401, 403)) {
+                    // Limpia únicamente el token de autenticación sin tocar la cola local de operaciones pendientes.
+                    saveSession(null)
+                    throw SupabaseException(
+                        httpStatus = if (e.httpStatus == 403) 403 else 401,
+                        message = if (e.category == SupabaseErrorCategory.SUSPENDED_ACCOUNT || e.httpStatus == 403) {
+                            "Tu cuenta fue suspendida o perdió autorización. Tus datos pendientes siguen seguros en este teléfono."
+                        } else {
+                            "Tu sesión venció. Inicia sesión nuevamente para continuar."
+                        },
+                        isAuthExpired = true,
+                        category = if (e.category == SupabaseErrorCategory.SUSPENDED_ACCOUNT) {
+                            SupabaseErrorCategory.SUSPENDED_ACCOUNT
+                        } else {
+                            SupabaseErrorCategory.EXPIRED_SESSION
+                        },
+                    )
+                }
+                throw e
+            }
             val updated = parseAuthSession(refreshedJson)
             if (sessionGeneration.get() != observedGen || _session.value == null) {
                 throw SupabaseException(
@@ -386,6 +408,10 @@ class SupabaseHttpClient private constructor(
                     supportsServerCompatibilityCheck = obj.optBoolean("supports_server_compatibility_check", false),
                     supportsAdminUnrecoverableDevice = obj.optBoolean("supports_admin_unrecoverable_device", false),
                     supportsStrictEvidenceCategory = obj.optBoolean("supports_strict_evidence_category", false),
+                    supportsInvoicePagination = obj.optBoolean("supports_invoice_pagination", false),
+                    supportsOperationStatusCheck = obj.optBoolean("supports_operation_status_check", false),
+                    supportsPerInvoiceDeviceOverride = obj.optBoolean("supports_per_invoice_device_override", false),
+                    supportsScopedBackups = obj.optBoolean("supports_scoped_backups", false),
                     checkedAtEpochMs = System.currentTimeMillis(),
                 )
                 _backendCapabilities.value = caps
@@ -755,6 +781,12 @@ class SupabaseHttpClient private constructor(
                 extractedMsg.contains(code, ignoreCase = true) || rawBody.contains(code, ignoreCase = true)
             }
 
+            fun safeUiMsg(fallback: String): String {
+                val candidate = extractedMsg.trim()
+                if (candidate.isBlank()) return fallback
+                return com.example.security.sanitizeTechnicalErrorText(candidate, fallback)
+            }
+
             return when (statusCode) {
                 540, 503 -> SupabaseException(
                     httpStatus = statusCode,
@@ -766,7 +798,7 @@ class SupabaseHttpClient private constructor(
                 429 -> SupabaseException(
                     httpStatus = statusCode,
                     message = if (isEmailRateLimit) {
-                        extractedMsg
+                        safeUiMsg("Se alcanzó el límite temporal de envíos de acceso.")
                     } else {
                         "Se alcanzó temporalmente el límite de solicitudes. Tus capturas se guardan localmente para reintentar."
                     },
@@ -776,7 +808,7 @@ class SupabaseHttpClient private constructor(
                 )
                 401 -> SupabaseException(
                     httpStatus = statusCode,
-                    message = extractedMsg.ifBlank { "Tu sesión expiró o las credenciales son incorrectas." },
+                    message = safeUiMsg("Tu sesión expiró o las credenciales son incorrectas."),
                     isAuthExpired = true,
                     category = SupabaseErrorCategory.EXPIRED_SESSION,
                     errorCode = structuredErrorCode,
@@ -787,20 +819,20 @@ class SupabaseHttpClient private constructor(
                         extractedMsg.contains("inactiva", ignoreCase = true)
                     SupabaseException(
                         httpStatus = statusCode,
-                        message = extractedMsg.ifBlank { "Acceso denegado: verifica que tu cuenta siga activa y autorizada." },
+                        message = safeUiMsg("Acceso denegado: verifica que tu cuenta siga activa y autorizada."),
                         category = if (suspended) SupabaseErrorCategory.SUSPENDED_ACCOUNT else SupabaseErrorCategory.PERMISSION_DENIED,
                         errorCode = structuredErrorCode,
                     )
                 }
                 409 -> SupabaseException(
                     httpStatus = statusCode,
-                    message = extractedMsg.ifBlank { "Otro usuario actualizó este registro al mismo tiempo. Refresca e intenta de nuevo." },
+                    message = safeUiMsg("Otro usuario actualizó este registro al mismo tiempo. Refresca e intenta de nuevo."),
                     category = SupabaseErrorCategory.VERSION_CONFLICT,
                     errorCode = structuredErrorCode,
                 )
                 400, 422 -> SupabaseException(
                     httpStatus = statusCode,
-                    message = extractedMsg.ifBlank { "Los datos enviados no son válidos para completar la operación." },
+                    message = safeUiMsg("No se pudo completar la operación con los datos actuales."),
                     isSchemaMissing = isSchemaMissing,
                     category = if (isSchemaMissing) SupabaseErrorCategory.SCHEMA_MISSING else SupabaseErrorCategory.VALIDATION_ERROR,
                     errorCode = structuredErrorCode,
@@ -808,9 +840,9 @@ class SupabaseHttpClient private constructor(
                 404 -> SupabaseException(
                     httpStatus = statusCode,
                     message = if (isSchemaMissing) {
-                        "La función solicitada requiere compatibilidad local mientras se aplican las actualizaciones pendientes del servidor."
+                        "La función solicitada requiere una actualización del servidor para completarse."
                     } else {
-                        extractedMsg.ifBlank { "El servicio no está disponible temporalmente. Intenta de nuevo en unos momentos." }
+                        safeUiMsg("El servicio no está disponible temporalmente. Intenta de nuevo en unos momentos.")
                     },
                     isSchemaMissing = isSchemaMissing,
                     category = if (isSchemaMissing) SupabaseErrorCategory.SCHEMA_MISSING else SupabaseErrorCategory.SERVER_UNREACHABLE,
@@ -818,7 +850,7 @@ class SupabaseHttpClient private constructor(
                 )
                 else -> SupabaseException(
                     httpStatus = statusCode,
-                    message = extractedMsg.ifBlank { "No se pudo completar la operación en el servidor." },
+                    message = safeUiMsg("No se pudo completar la operación en el servidor."),
                     isSchemaMissing = isSchemaMissing,
                     category = if (statusCode >= 500) SupabaseErrorCategory.SERVER_UNREACHABLE else SupabaseErrorCategory.UNKNOWN,
                     errorCode = structuredErrorCode,
